@@ -446,6 +446,10 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg.enable_pmu = reader.i32()
     cfg.enable_dep_gen = bool(reader.i32())
     cfg.enable_scope_stats = bool(reader.i32())
+    # Mirrors remote_wire.cpp, which puts flow_id between enable_scope_stats and
+    # output_prefix. Omitting it leaves the id's four bytes unread and the frame
+    # fails as "trailing bytes after RemoteTaskArgs".
+    cfg.flow_id = reader.i32()
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
     return cfg
