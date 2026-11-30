@@ -34,7 +34,9 @@
 #include <functional>
 #include <mutex>
 #include <new>
+#include <memory>
 #include <optional>
+#include <utility>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,6 +44,7 @@
 #include "common/chip_swimlane_extension.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_runs.h"
+#include "host/host_phase_records.h"
 #include "host/collected_record.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
@@ -90,6 +93,17 @@ struct ReadyBufferInfo {
     void *dev_buffer_ptr;   // Device address of the full buffer
     void *host_buffer_ptr;  // Host-mapped address (sim: same as dev)
     uint32_t buffer_seq;    // Sequence number for ordering
+    /**
+     * Identity the producer published with the hand-off, not read back from the
+     * payload. It survives a payload this host cannot read, which is the whole
+     * reason it travels in the descriptor.
+     *
+     * Zero means no identity reached this host: either the producer published
+     * none, or it did not declare the hand-off schema and its bytes were
+     * refused. Both are statements about the hand-off, never a run id.
+     */
+    uint32_t record_count;  // Records the producer says this buffer carries
+    uint64_t run_epoch;     // Run that produced them; 0 = no identity published
 };
 
 struct ChipSwimlaneModule {
@@ -122,6 +136,31 @@ struct ChipSwimlaneModule {
     // Producers are the scheduler threads (task / sched-phase records) plus the
     // orchestrator (orch-phase records) — one per AICPU thread.
     static constexpr int kMaxCollectorThreads = PLATFORM_MAX_AICPU_THREADS;
+
+    /**
+     * How many retained runs this collector's storage is *built* for, and how
+     * many transport cuts may be armed beside them.
+     *
+     * Swimlane's own ceiling, deliberately not `dfx::runs::kMaxOpenEpochs`:
+     * that constant is shared with five other collector families, and every one
+     * of them sizes an array and a fixed-budget term from it. Raising it there
+     * would change their approved limits; raising it here changes only this
+     * collector.
+     *
+     * The ceiling is what the arrays are sized to. How many of those slots a
+     * given collector may actually use is `active_epoch_limit()`, which a
+     * backend grants once before this collector is initialized and which
+     * defaults to `dfx::runs::kMaxOpenEpochs` — so a collector nobody grants
+     * anything to behaves exactly as it does today.
+     *
+     * Cuts match epochs because a cut is armed at `run_close` and released only
+     * once the writer reaches a terminal verdict: with N runs admitted, N may
+     * be closed and unpublished at once. Fewer cuts than epochs would not
+     * refuse — `cut_arm` returning -1 downgrades that run to `CutUnknown` —
+     * so the two counts are kept equal rather than tuned.
+     */
+    static constexpr size_t kMaxOpenEpochs = 3;
+    static constexpr size_t kMaxCutSlots = kMaxOpenEpochs;
 
     /**
      * Startup-only batch allocation size for proactive_replenish. Sched and
@@ -187,6 +226,29 @@ struct ChipSwimlaneModule {
 
     static DataHeader *header_from_shm(void *shm) { return get_chip_swimlane_header(shm); }
 
+    /**
+     * Pull the producer's schema declaration into the host view.
+     *
+     * Required, not an optimisation: on a platform whose host shadow is a
+     * separate allocation the host zeroes it and nothing else on the drain path
+     * refreshes this field, so without this read a current producer reads as an
+     * undeclared one and every hand-off loses its identity.
+     *
+     * Reports the read, not a policy: a transfer that failed answers `kFailed`
+     * and leaves the field as it was, because a read that did not happen is
+     * evidence about the link and none at all about what the producer declared.
+     * The caller is what decides when to ask and what an answer licenses.
+     */
+    template <typename Mgr>
+    static profiling_common::HandoffSchemaRead refresh_handoff_schema(Mgr &mgr, DataHeader *header) {
+        if (mgr.read_range_from_device(&header->handoff_schema, sizeof(header->handoff_schema)) != 0) {
+            return profiling_common::HandoffSchemaRead::kFailed;
+        }
+        rmb();
+        return header->handoff_schema == kChipSwimlaneHandoffSchema ? profiling_common::HandoffSchemaRead::kDeclared :
+                                                                      profiling_common::HandoffSchemaRead::kUndeclared;
+    }
+
     template <typename Mgr>
     static void refresh_replenish_metadata(Mgr &mgr, DataHeader *header) {
         mgr.read_range_from_device(&header->num_sched_phase_threads, sizeof(header->num_sched_phase_threads));
@@ -199,8 +261,22 @@ struct ChipSwimlaneModule {
      * or orch-phase state, or per-core AICore state. Returns nullopt for
      * out-of-range kind or core_index.
      */
+    /** Records the buffer behind each kind can hold. */
+    static uint32_t payload_record_capacity(ChipSwimlaneBufferKind kind) {
+        switch (kind) {
+        case ChipSwimlaneBufferKind::AicpuTask:
+            return static_cast<uint32_t>(PLATFORM_PROF_BUFFER_SIZE);
+        case ChipSwimlaneBufferKind::AicoreTask:
+            return static_cast<uint32_t>(PLATFORM_AICORE_BUFFER_SIZE);
+        case ChipSwimlaneBufferKind::AicpuSchedPhase:
+        case ChipSwimlaneBufferKind::AicpuOrchPhase:
+            return static_cast<uint32_t>(PLATFORM_PHASE_RECORDS_PER_THREAD);
+        }
+        return 0;
+    }
+
     static std::optional<profiling_common::EntrySite<ChipSwimlaneModule>>
-    resolve_entry(void *shm, DataHeader *header, int /*q*/, const ReadyEntry &entry) {
+    resolve_entry(void *shm, DataHeader *header, int /*q*/, const ReadyEntry &entry, bool identity_trusted) {
         const int num_cores = static_cast<int>(header->num_cores);
         const ChipSwimlaneBufferKind kind = entry.kind;
 
@@ -237,6 +313,29 @@ struct ChipSwimlaneModule {
         site.info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
         site.info.host_buffer_ptr = nullptr;  // filled by ProfilerAlgorithms
         site.info.buffer_seq = entry.buffer_seq;
+        // Read only once this host has seen the producer declare the schema.
+        // The decision is passed in rather than re-read here: the declaration
+        // field has one writer, and a reader on another drain shard must not
+        // race it. A build that predates the identity fields leaves those bytes
+        // as whatever the storage last held, so an undeclared producer yields
+        // "no identity published" rather than a wrong one.
+        site.info.record_count = identity_trusted ? entry.record_count : 0;
+        site.info.run_epoch = identity_trusted ? entry.run_epoch : 0;
+
+        // A count larger than the buffer this entry selects cannot have come
+        // from a correct producer, and believing it would invent records for a
+        // run that never wrote them -- on the very path where the payload is
+        // unreadable and nothing else can contradict it. The whole entry is
+        // rejected rather than the count clamped: a field this wrong is
+        // evidence about the descriptor, not about the count alone.
+        const uint32_t capacity = payload_record_capacity(kind);
+        if (identity_trusted && entry.record_count > capacity) {
+            LOG_ERROR(
+                "ChipSwimlaneModule: entry claims %u records for a kind=%u buffer that holds at most %u",
+                entry.record_count, static_cast<uint32_t>(kind), capacity
+            );
+            return std::nullopt;
+        }
 
         switch (kind) {
         case ChipSwimlaneBufferKind::AicpuTask: {
@@ -363,6 +462,10 @@ public:
 
     ChipSwimlaneCollector() = default;
     ~ChipSwimlaneCollector();
+    /** Join host readers without a final device drain. */
+    void stop_for_device_failure();
+    /** Forget backing only after confirmed reset and host-reader stop. */
+    void abandon_after_device_reset();
 
     ChipSwimlaneCollector(const ChipSwimlaneCollector &) = delete;
     ChipSwimlaneCollector &operator=(const ChipSwimlaneCollector &) = delete;
@@ -382,13 +485,9 @@ public:
      * @param device_id                Device ID (forwarded to register_cb)
      * @param chip_swimlane_level   Collection granularity (DISABLED / TASK_TIMING
      *                                 / SCHEDULE_TIMING / SCHED_PHASES / ORCH_PHASES).
-     *                                 Written into
-     *                                 `ChipSwimlaneDataHeader::chip_swimlane_level`
-     *                                 so AICPU can promote it in
-     *                                 `chip_swimlane_aicpu_init`, AND cached on the
-     *                                 collector so `export_swimlane_json()`
-     *                                 can gate phase sections and stamp the
-     *                                 JSON `version`.
+     *                                 Sets the initial pool layout and the collector's
+     *                                 export level. The device consumes its own
+     *                                 invocation's Runtime descriptor level.
      * @param alloc_cb                 Device memory allocation callback
      * @param register_cb              Memory registration callback (nullptr for
      *                                 simulation and non-SVM platforms)
@@ -416,29 +515,20 @@ public:
     int initialize(
         int num_aicore, int aicpu_thread_num, int device_id, ChipSwimlaneLevel chip_swimlane_level,
         const ChipSwimlaneAllocCallback &alloc_cb, ChipSwimlaneRegisterCallback register_cb,
-        const ChipSwimlaneFreeCallback &free_cb
+        const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb = nullptr
     );
 
     /**
-     * Start a run's collection window: bind its artifact configuration, drop the
-     * previous run's records, counters, and runtime extensions, and — once the
-     * region exists — republish the level the device reads.
-     *
-     * The collector initializes once and serves every run, so this is the only
-     * point at which a run's records, counters and device level are established;
-     * initialize() establishes none of them. Skip it and this run's artifact
-     * carries the records every earlier run collected, reconcile compares an
-     * accumulated collected count against one run's device total, and the device
-     * stays on whichever level the first run asked for.
-     *
-     * Before the first initialize() there is no region and no shard storage yet;
-     * reset_collector_shards() is then a no-op over empty extents and
-     * publish_run_config() has no header to write.
+     * Open a host collection window: clear previous export records, counters
+     * and receipts, and bind this run's output prefix and level. Device level
+     * selection belongs to the invocation descriptor; this operation writes no
+     * device configuration or producer counters.
      */
     void begin_run(const std::string &output_prefix, ChipSwimlaneLevel chip_swimlane_level) {
         output_prefix_ = output_prefix;
         chip_swimlane_level_ = chip_swimlane_level;
         json_extensions_.fill({});
+        reset_host_phase_records();
         // The previous run's live figures are not this run's; a comparison must
         // report unknown until this run's reconcile has produced its own.
         live_counters_ = LiveTaskCounters{};
@@ -449,10 +539,32 @@ public:
         handoff_report_ = HandoffReport{};
         transport_retired_buffers_ = 0;
         reset_collector_shards();
-        publish_run_config();
+        validate_run_pool();
     }
 
-    bool set_json_extension(ChipSwimlaneExtensionSection section, const std::string &json_value);
+    /**
+     * One host-side JSON section, published by the run that produced it.
+     *
+     * The epoch is the publication's identity, not a hint. Under retention a
+     * successor is admitted while its predecessor still executes, so the
+     * predecessor publishes *after* the `begin_run`-equivalent that would have
+     * cleared a resident slot — one shared slot therefore belongs to no run,
+     * and the section goes into the bucket this epoch holds. A publication
+     * naming a run this collector does not hold open is refused; so is a second
+     * publication of the same section by the same run.
+     *
+     * Non-retained mode keeps the resident slots, where one run reaches the
+     * device at a time and `begin_run` clears them per run.
+     *
+     * Charged to that run's own host budget before the copy is made — measured
+     * from the caller's bytes, so a payload the budget refuses is never
+     * materialized here — and accepted only while that run's bucket is still
+     * `Admitting`, which is the window between its `run_begin` and its
+     * `run_close`. After the close the bucket's storage belongs to the writer.
+     */
+    bool set_json_extension(
+        uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+    );
 
     /**
      * Per-buffer callback invoked by ProfilerBase's poll loop. Dispatches on
@@ -461,6 +573,19 @@ public:
      * phase-record vector.
      */
     void on_buffer_collected(const ReadyBufferInfo &info, int collector_shard);
+
+    /**
+     * One hand-off the drain path retired without delivering it.
+     *
+     * Called on a drain shard, before that queue's consumed count advances, so
+     * a cut cannot complete over a loss that is not yet recorded. Charges the
+     * run whose identity the producer published with the descriptor; a
+     * hand-off whose descriptor did not validate, whose epoch is absent, or
+     * whose epoch names no open run is counted as unattributable and charged to
+     * nobody — attributing it to whichever run is executing is the error this
+     * whole mechanism exists to remove.
+     */
+    void on_handoff_retired(const profiling_common::RetiredHandoff<ChipSwimlaneModule> &retired);
 
     /**
      * Per-shard AICore records as collected, each with the run it came from.
@@ -580,9 +705,9 @@ public:
      *
      * The order is the contract: a seal waits on the reader shards'
      * acknowledgement that they hold no reference, so the writer has to finish
-     * while those shards are still running. Idempotent, and the sole owner of
-     * the writer's lifetime — no close path joins it, and the only place it is
-     * spawned is the preparation that gives it something to seal.
+     * while those shards are still running. Idempotent; fatal shutdown also
+     * joins the writer before the readers. Preparation starts the writer when
+     * it has something to seal.
      */
     void stop() {
         stop_run_writer();
@@ -620,9 +745,9 @@ public:
      */
     void read_phase_header_metadata();
 
-    // Push the run's level into the device-visible header. A no-op before the
-    // region exists, and a single narrow field write once it does.
-    void publish_run_config();
+    // Check that the requested level has a device orch pool, without changing
+    // shared configuration or producer-owned state.
+    void validate_run_pool();
 
     /**
      * Sum per-core / per-thread total_record_count and dropped_record_count
@@ -730,6 +855,80 @@ public:
      * it. Entries start zeroed by the region's initialization memset.
      */
     void *arm_run_terminal_bank(uint32_t bank_index, uint64_t run_epoch);
+
+    /**
+     * Take a terminal bank for `run_epoch`, or report that none is free.
+     *
+     * The banks are a fixed device resource and a run is not: a bank is held by
+     * whichever epoch acquired it until that run's report releases it, so the
+     * mapping is by epoch and not by the set a run happens to borrow. Asking
+     * again for an epoch that already holds one answers with the same bank,
+     * which is what makes arming idempotent across a re-prepare.
+     *
+     * Returns the bank index, or -1 when every bank is held. A caller that gets
+     * -1 has not lost its diagnostic: the banks come back as runs retire, so
+     * the question is asked again next round rather than answered once.
+     */
+    int acquire_run_terminal_bank(uint64_t run_epoch);
+
+    /** Which bank `run_epoch` holds, or -1 when it holds none. */
+    int run_terminal_bank_of(uint64_t run_epoch) const;
+
+    /**
+     * Whether `run_epoch` could take a terminal bank right now.
+     *
+     * The question a scheduling round asks before ordering a further diagnostic
+     * run behind the ones already open: a run with no bank would publish no
+     * snapshot, so it waits for one instead of launching without it. Asked
+     * again every round, and the banks come back as runs retire.
+     */
+    bool can_take_run_terminal_bank(uint64_t run_epoch) const;
+
+    /**
+     * Give back the bank `run_epoch` held, so another run may take it.
+     *
+     * Only for a run whose bank is proved finished with: its snapshot has been
+     * consumed — reported, or copied into the epoch's own bucket — or it never
+     * submitted anything, so no producer can be holding the address. Those are
+     * the proofs that the *data* is done with; `discard_run_terminal_bank` adds
+     * the one for a run whose data is worthless but whose producers are proved
+     * gone. A run whose completion is merely unobserved is quarantined instead.
+     */
+    void release_run_terminal_bank(uint64_t run_epoch);
+
+    /**
+     * Give back the bank `run_epoch` held without reading it, on proof that
+     * every producer that could write into it has terminated.
+     *
+     * The failed-run counterpart of `release_run_terminal_bank`. What the bank
+     * holds is not this run's accounting — the run never reached its terminal
+     * publication, so the entries are whatever its producers managed before the
+     * failure, mixed with whatever the previous occupant left. None of it is
+     * read: no consumer is waiting on it, the host never copies it, and an entry
+     * that outlives this epoch is counted as foreign by the next occupant's
+     * snapshot, which compares each entry's own stamp. So the storage is free
+     * and saying so costs nothing but the bytes.
+     *
+     * The proof is the caller's and it is about producers, not about success:
+     * a simulated device's producers are host threads, and joining them
+     * establishes that none remains. A real device's do not become observable
+     * this way — there the answer is `quarantine_run_terminal_bank`.
+     */
+    void discard_run_terminal_bank(uint64_t run_epoch);
+
+    /**
+     * Withdraw the bank `run_epoch` held, without returning it.
+     *
+     * For a run that reached the device and whose producers could not be proved
+     * stopped. The AICPU may still be writing into that bank, so handing it to
+     * another run would let two producers share it and would publish one run's
+     * accounting as another's. A quarantined bank is never reissued; it comes
+     * back only when the region itself goes, at `finalize`.
+     */
+    void quarantine_run_terminal_bank(uint64_t run_epoch);
+
+    /** How many banks are withdrawn, for a caller reporting degraded capacity. */
+    int quarantined_run_terminal_banks() const;
 
     /**
      * Read back the snapshot armed for `run_epoch` at `bank_index`.
@@ -896,6 +1095,95 @@ public:
     /** This run's handoff report, as `report_run_terminal_snapshot` produced it. */
     HandoffReport handoff_report_for_test() const { return handoff_report_; }
 
+    /** This epoch's charged transport loss: {buffers, records}. */
+    std::pair<uint64_t, uint64_t> transport_loss_for_test(uint64_t run_epoch) const {
+        for (const auto &bucket : retained_runs_) {
+            std::lock_guard<std::mutex> lk(bucket.loss_mu);
+            if (bucket.loss_state == LossState::Free || bucket.loss_epoch != run_epoch) continue;
+            return {bucket.transport_retired, bucket.transport_retired_records};
+        }
+        return {0, 0};
+    }
+
+    /**
+     * Run just before a charge takes a bucket's accounting lock.
+     *
+     * Lets a test park a charge in the window a reset, a seal or a release
+     * races, which is the only window the exclusion has to survive: once the
+     * lock is taken, validation and both writes are one critical section.
+     * Holding no lock here is what lets the racing thread make progress.
+     *
+     * The callable is held behind a shared pointer and the charging thread
+     * takes its own reference before invoking it, so replacing or clearing the
+     * hook while it is executing cannot destroy the callable under its caller.
+     */
+    void set_pre_charge_hook_for_test(std::function<void()> hook) {
+        auto next = hook ? std::make_shared<std::function<void()>>(std::move(hook)) : nullptr;
+        std::lock_guard<std::mutex> lk(pre_charge_hook_mu_);
+        pre_charge_hook_ = std::move(next);
+    }
+
+    uint64_t unattributable_handoffs_for_test() const {
+        return unattributable_handoffs_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * Substitute how the run writer's thread is obtained.
+     *
+     * `start_run_writer()` has exactly one construction point, and this is it.
+     * A factory that throws there is the only way to reach the preparation's
+     * rollback: no caller can make a thread fail to spawn, and the rollback is
+     * what keeps a collector whose writer never started from claiming to
+     * retain. Unset in production, where the writer is the same plain
+     * `std::thread` it has always been.
+     *
+     * Read on the lane that prepares retention, so it must be set before the
+     * first admission and not moved while one is in flight.
+     */
+    void set_writer_thread_factory_for_test(std::function<std::thread(std::function<void()>)> factory) {
+        writer_thread_factory_ = std::move(factory);
+    }
+
+    /** One open epoch's run-local metadata, as its admission captured it. */
+    struct PendingRunMetadata {
+        bool found{false};
+        std::vector<CoreType> core_types;
+        bool host_orchestrated{false};
+    };
+    /**
+     * Inspection only, and only for an epoch this caller has admitted and not
+     * yet closed.
+     *
+     * `run_close` hands the bucket to the writer, which may publish it and
+     * return the slot to `Free` at any moment after that; `retained_mu_` makes
+     * one bucket's read internally consistent but does not extend its life. So
+     * an epoch is readable here strictly between its `run_begin` and its
+     * `run_close` -- after the close, a run's own artifact is what says what it
+     * recorded.
+     */
+    PendingRunMetadata pending_metadata_for_test(uint64_t run_epoch) const {
+        PendingRunMetadata out;
+        std::lock_guard<std::mutex> lk(retained_mu_);
+        for (const auto &bucket : retained_runs_) {
+            if (bucket.state.load(std::memory_order_acquire) == static_cast<int>(EpochState::Free)) continue;
+            if (bucket.epoch.load(std::memory_order_acquire) != run_epoch) continue;
+            out.found = true;
+            out.core_types = bucket.pending.core_types;
+            out.host_orchestrated = bucket.pending.host_orchestrated;
+            break;
+        }
+        return out;
+    }
+
+    /**
+     * The host bytes retention reserves before it admits anything.
+     *
+     * Fixed once the collector is sized, so it is meaningful only between
+     * `initialize()` and the first admission -- which is where a caller choosing
+     * a budget needs it.
+     */
+    size_t retained_fixed_overhead_for_test() const { return retained_fixed_overhead(); }
+
     /**
      * One completed run's diagnostic data, owned by that run.
      *
@@ -954,6 +1242,18 @@ public:
         // byte-for-byte, which is what makes the default path unchanged.
         std::string artifact_path;
         simpler::dfx::runs::CollectionVerdict collection{};
+        /**
+         * The submission this run's records belong to.
+         *
+         * Owned here, inside the bucket's export, because the writer publishes
+         * from `bucket.pending` and must not reach back into any caller's
+         * storage. An all-zero `owner_instance_id` means the admitting caller
+         * stated no identity, which is the only state a reader may not match on.
+         */
+        NativeRunArtifactIdentity artifact_identity{};
+        bool recorded_window{false};
+        bool legacy_destination{false};
+        HandoffReport handoff{};
     };
 
     /**
@@ -993,6 +1293,7 @@ public:
     }
 
 private:
+    friend struct ChipSwimlaneCollectorTestPeer;
     static constexpr size_t kProducerClasses = 4;  // indexed by ProfBufferType
 
     /**
@@ -1126,7 +1427,7 @@ private:
         RecordsByCollector<CollectedRecord<ChipSwimlaneAicpuOrchPhaseRecord>> orch_phase;
         std::vector<CollectorShardCounters> counters;
     };
-    std::array<EpochStore, simpler::dfx::runs::kMaxOpenEpochs> epoch_stores_{};
+    std::array<EpochStore, ChipSwimlaneModule::kMaxOpenEpochs> epoch_stores_{};
 
     EpochStore &store(size_t slot) { return epoch_stores_[slot < epoch_stores_.size() ? slot : 0]; }
     const EpochStore &store(size_t slot) const { return epoch_stores_[slot < epoch_stores_.size() ? slot : 0]; }
@@ -1205,6 +1506,20 @@ private:
     // verdict rather than inheriting the previous run's identity.
     uint64_t armed_run_epoch_{0};
 
+    // Which run holds each terminal bank, or 0 for a free one. The banks are a
+    // fixed device resource and a run is not, so a bank is keyed by the epoch
+    // that acquired it and comes back when that run's snapshot has been
+    // reported, or when its producers are proved stopped and the snapshot is
+    // discarded. Keyed by epoch rather than by the run-resource set a run
+    // borrows: the sets are as many as the grant allows and the banks are
+    // three, so the two counts do not have to agree for either to be correct.
+    uint64_t bank_epoch_[PLATFORM_RUN_TERMINAL_BANKS]{};
+    // A bank whose holder could not prove its device work finished *and* could
+    // not prove its producers stopped. Never reissued: a producer may still be
+    // writing into it, and the host cannot tell from here. Cleared only by
+    // `finalize`, where the region goes away.
+    bool bank_quarantined_[PLATFORM_RUN_TERMINAL_BANKS]{};
+
     // Per-class handoff receipt, summed from the shards at merge time.
     HandoffReceipt merged_receipt_[kProducerClasses]{};
     uint64_t merged_presented_buffers_{0};
@@ -1212,6 +1527,48 @@ private:
     // What the drain path retired before it could be presented, captured in
     // reconcile because `report_drain_drops()` consumes the counter.
     uint64_t transport_retired_buffers_{0};
+    /**
+     * Retired hand-offs this collector could not attribute to any run.
+     *
+     * Collector-lifetime and never reset by a run boundary: the loss outlives
+     * the run that was open when it happened, and no later observation can
+     * decide whose it was. Published on every run sealed while it is non-zero,
+     * as a completeness statement about that run rather than a count of its
+     * own losses.
+     *
+     * Cleared exactly once, at the first successful retention setup, so losses
+     * counted before this collector ever retained a run cannot downgrade the
+     * artifacts of runs it retains afterwards. See `ever_retained_`.
+     */
+    std::atomic<uint64_t> unattributable_handoffs_{0};
+    /**
+     * Whether retention setup has ever completed successfully on this
+     * collector -- not whether an artifact was written, and not whether
+     * retention is configured on right now.
+     *
+     * It is the error-reporting policy boundary. While false, a hand-off this
+     * collector cannot charge is counted and logged and nothing is made sticky:
+     * a run that never retained answers for its own loss through its own
+     * artifact, and a later flush has nothing to add. Once true it stays true
+     * through disable, finalize, rebuild and every subsequent default-mode run,
+     * because a sticky failure recorded under retention has to remain
+     * observable after the configuration that produced it is gone.
+     *
+     * Published with release under `retained_mu_` at the tail of
+     * `ensure_retained_runs_ready`, after the writer has started -- readiness
+     * alone is not enough, because the writer spawn can still throw and take
+     * the whole preparation back down.
+     */
+    std::atomic<bool> ever_retained_{false};
+    /** Reported once: this transport delivers hand-offs with no identity. */
+    std::atomic<bool> unverified_handoff_reported_{false};
+    mutable std::mutex pre_charge_hook_mu_;
+    std::shared_ptr<std::function<void()>> pre_charge_hook_;
+    /** The hook as of now, kept alive for as long as the caller holds it. */
+    std::shared_ptr<std::function<void()>> pre_charge_hook() const {
+        std::lock_guard<std::mutex> lk(pre_charge_hook_mu_);
+        return pre_charge_hook_;
+    }
     HandoffReport handoff_report_{};
 
     // What `report_run_terminal_snapshot` read and concluded for this run, kept
@@ -1234,6 +1591,17 @@ private:
     };
 
     /**
+     * Whether a bucket's loss counters may still be charged, and by whom.
+     *
+     * `Free` is a refusal, not an absence of information: the slot holds no
+     * run, so a descriptor naming one has named a run this collector does not
+     * hold and its records are unattributed. A bucket reaches `Free` through
+     * every release path -- a sealed run's publication and a withdrawn run's
+     * rollback alike -- so neither leaves counters a later charge can reach.
+     */
+    enum class LossState : uint8_t { Free, Open, Sealed };
+
+    /**
      * One open epoch. Slots are the capacity bound: a bucket occupies one in
      * every state except `Free`, and only publication (or a terminal release
      * that proved its references gone) hands it back.
@@ -1245,12 +1613,24 @@ private:
         // records are not kept, and the artifact says so.
         std::atomic<bool> retain{true};
         bool target_installed{false};
+        bool recorded_window{false};
         int cut_slot{-1};
         // The capture request this run's cut published. Every question about
         // that cut is asked against it, because an acknowledgement of a later
         // request says nothing about this capture.
         uint64_t cut_request{0};
         std::chrono::steady_clock::time_point closed_at{};
+        /**
+         * The directory this run's artifact is published into.
+         *
+         * Reserved for this run alone, from its own output prefix, at
+         * admission: a Worker that changes its prefix between submissions
+         * writes each run where that run asked, and every artifact sits beside
+         * the dispatch companions its own submission produced. One run owns it
+         * outright, so withdrawing that run can give it back without consulting
+         * any other. Empty means nothing is reserved and nothing is owed.
+         */
+        std::string artifact_dir;
         // Everything the writer needs, captured at run_close while the device
         // state is still this run's.
         RunExport pending{};
@@ -1258,7 +1638,49 @@ private:
         AicoreAccounting aicore{};
         RunTerminalSnapshot terminal{};
         bool terminal_ok{false};
+        /**
+         * Whether this run's caller-sized metadata was kept in full.
+         *
+         * Cleared when the budget refused the core-type copy at `run_begin`, or
+         * refused a section this run published through `set_json_extension`. It
+         * has to be remembered rather than re-derived at close: the close-time
+         * charge is a different allocation, and a sibling bucket publishing in
+         * between can credit enough for it to succeed. Without this the
+         * artifact would claim complete metadata for a run whose core types, or
+         * whose published section, were dropped.
+         */
+        bool admission_metadata_complete{true};
+        /**
+         * Guards this bucket's loss accounting as one unit: the identity it is
+         * being charged against, what that identity may still accept, and the
+         * two counters.
+         *
+         * A drain shard validates the identity and performs both additions
+         * while holding it; `run_begin` resets the counters and installs the
+         * new identity while holding it; the close takes its snapshot and marks
+         * the bucket sealed while holding it; `release_run_slot` retires the
+         * identity while holding it. Those four are the only writers, so a
+         * charge can never straddle a reset, a seal or a release -- which an
+         * atomic label and a later re-check cannot prevent, because the
+         * re-check only observes corruption it has already caused.
+         *
+         * Leaf lock. Taken under `retained_mu_` by the run-table writers and on
+         * its own by a drain shard; never held across device I/O, a
+         * reference-release wait, or an error callback.
+         */
+        mutable std::mutex loss_mu;
+        /** Identity these counters belong to. Guarded by `loss_mu`. */
+        uint64_t loss_epoch{0};
+        /**
+         * What that identity may still accept. Guarded by `loss_mu` and moved
+         * in the same critical section as `loss_epoch`, so a charge decides
+         * generation and authority from one consistent pair rather than from a
+         * state word it read outside the lock.
+         */
+        LossState loss_state{LossState::Free};
         uint64_t transport_retired{0};
+        // Records inside those buffers, from the descriptors that named them.
+        uint64_t transport_retired_records{0};
         // Host bytes this epoch holds, charged before each retained allocation
         // by whichever collector shard made it and credited when the storage is
         // actually released.
@@ -1279,7 +1701,7 @@ private:
             int slot{-1};
             bool retain{true};
         };
-        std::array<Entry, simpler::dfx::runs::kMaxOpenEpochs> entries{};
+        std::array<Entry, ChipSwimlaneModule::kMaxOpenEpochs> entries{};
         size_t count{0};
 
         int slot_for(uint64_t epoch, bool *retain_out) const {
@@ -1337,8 +1759,71 @@ public:
      */
     void configure_retained_runs(bool retain_across_runs, size_t budget_bytes);
 
+    /**
+     * Raise how many runs this collector may hold open at once.
+     *
+     * Returns false and changes **nothing** unless every condition holds: the
+     * limit is between the shared default and this module's ceiling, the
+     * collector has not been initialized, no reader or writer thread has been
+     * started, retention has not been prepared, and no slot holds a run. Those
+     * are checked before the single write, so a refusal leaves the previous
+     * grant, the budget and the arrays exactly as they were — a caller that
+     * reaches this through the C API cannot resize a collector that is already
+     * serving runs, and does not have to be trusted to call it early.
+     *
+     * Granting more does not open a wider launch: it answers what this
+     * collector can hold, and the backend decides separately whether a run may
+     * be ordered behind another.
+     */
+    bool set_retained_epoch_limit(size_t limit);
+
+    /** How many runs this collector may hold open at once. */
+    size_t active_epoch_limit() const { return active_epoch_limit_; }
+
     /** Whether this collector is configured to hold a run past its boundary. */
     bool retains_runs() const { return retain_across_runs_; }
+
+    /** Explicit model windows share this table without changing ordinary policy. */
+    bool has_retained_run_table() const { return retained_ready_.load(std::memory_order_acquire); }
+    bool recorded_window_open(uint64_t run_epoch) const;
+
+    /**
+     * Whether this collector has ever completed retention setup.
+     *
+     * The reporting-policy boundary, not a configuration read: it never goes
+     * back to false, so a caller that consults a sticky failure gate must use
+     * this rather than `retains_runs()`, which a rebuild can turn off while the
+     * failure it hid is still unreported.
+     */
+    bool ever_retained() const { return ever_retained_.load(std::memory_order_acquire); }
+
+    /**
+     * Whether this collector is ready to admit a retained run right now.
+     *
+     * Readiness, fatality and free capacity are three separate facts and a
+     * caller that wants to know whether a run may be admitted needs all of
+     * them. `can_admit_retained_run()` answers the conjunction under the one
+     * mutex that makes it consistent.
+     */
+    bool can_admit_retained_run() const;
+
+    /**
+     * Whether this collector holds no unpublished retained run.
+     *
+     * True without an admitted ordinary or explicit model window, and once
+     * every admitted run's writer has published. A writer may still be reading
+     * this collector's pools — which outlives a run's native retirement.
+     */
+    bool retained_runs_idle() const;
+
+    /**
+     * Tell the owning context that this collector's capacity may have moved.
+     *
+     * Set once by the runner after init. Over-notifying is free — a woken
+     * admission re-attempts and parks again — while under-notifying costs a
+     * blocked run its whole deadline.
+     */
+    void set_credit_release_notifier(std::function<void()> notifier) { credit_notifier_ = std::move(notifier); }
 
     /**
      * Open one run's window on a collector that retains runs.
@@ -1354,8 +1839,19 @@ public:
      * refusal as "take the single-run path" would run `begin_run()`, whose
      * reset drops the records a predecessor is still publishing. So a refusal
      * fails the run.
+     *
+     * `core_types` and `host_orchestrated` are this run's own, taken at
+     * admission rather than at close. The resident copies a close would read
+     * are written by whichever run launched last, so under an early-enqueued
+     * successor a predecessor's close would publish its successor's core types;
+     * the bucket owns them from here instead. `core_types` may be empty when
+     * the caller has none, in which case the bucket keeps none.
      */
-    bool run_begin(uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level);
+    bool run_begin(
+        uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+        int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity = nullptr,
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr
+    );
 
     /**
      * Install this run's target and hand it to the writer.
@@ -1363,8 +1859,39 @@ public:
      * Called on the teardown thread while the run still holds its execution
      * claim, which is what makes the per-queue capture consistent: the device
      * has stopped and the successor has not launched.
+     *
+     * The terminal bank is resolved from `run_epoch` here rather than taken as
+     * an argument: a bank is held by the epoch that acquired it, so no caller
+     * can be in a position to name the right index, and one passing a run's
+     * resource-set index would read another run's accounting. This also settles
+     * the bank, and the two facts it settles it on are separate:
+     * `device_execution_complete` decides whether the snapshot is *valid* to
+     * read, and `device_producers_stopped` decides whether the bank is *safe*
+     * to hand on. A completed run is both. A failed run whose every producer is
+     * proved terminated — which a simulated device can establish by joining the
+     * threads that are its producers, and a real one cannot — reads nothing and
+     * still returns the bank. Only a run that is neither is quarantined.
      */
-    void run_close(uint64_t run_epoch, uint32_t bank_index, bool device_execution_complete);
+    void run_close(uint64_t run_epoch, bool device_execution_complete, bool device_producers_stopped = false);
+
+    /**
+     * Hold one recorded node's receipts and one prepared metadata snapshot.
+     * This does not change the ordinary retention policy. Device record arrays
+     * in `metadata` must be empty; the collector receives those from its pools.
+     */
+    bool begin_recorded_window(
+        uint64_t run_epoch, const RunExport &metadata, const CoreType *core_types = nullptr, int core_type_count = 0,
+        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr,
+        simpler::dfx::runs::AdmissionRefusal *why = nullptr
+    );
+
+    /**
+     * Close after the caller proves every use of the recorded node quiescent.
+     * Waits for reader references and the transport cut to retire, independently
+     * of file publication. A pending processing cut can retry with the same
+     * owner; failed reader/cut retirement retains storage until reader join.
+     */
+    bool close_recorded_window(uint64_t run_epoch, int timeout_ms);
 
     /**
      * Withdraw a run that was admitted and never launched.
@@ -1413,9 +1940,12 @@ public:
      * Wait until every run up to the current close watermark is published.
      *
      * Returns false and fills `error` when any of them ended without a file, or
-     * when the wait ran out. A published partial is a verdict, not a failure.
+     * when the wait ran out. Ordinary published partials keep their existing
+     * verdict-only policy; a recorded window with known loss fails quality.
+     * A nonzero epoch follows that admitted run's run_close and waits only for
+     * its publication. The owning execution claim prevents identity reuse.
      */
-    bool flush_retained_runs(int timeout_ms, std::string *error);
+    bool flush_retained_runs(int timeout_ms, std::string *error, uint64_t run_epoch = 0);
 
     /** Collector-shard hook called by ProfilerBase's poll loop. */
     void refresh_retained_run_view(int collector_shard);
@@ -1461,19 +1991,36 @@ public:
     RetainedRunStats retained_run_stats_for_test() const;
 
 private:
+    /**
+     * Take one unused `swimlane-<k>` under `output_root`, by exclusive creation.
+     *
+     * `mkdir` fails EEXIST without a window, so two processes sharing a root
+     * take different directories by construction and no index is derived from
+     * a pid, which repeats. One run owns what this reserves: `run_begin` calls
+     * it once per admission, so a withdrawal can give the directory back
+     * without asking whether another run is publishing into it.
+     */
     bool reserve_artifact_directory(const std::string &output_root, std::string *reserved_dir);
 
     /**
      * Take everything retaining a run needs, on the first run that needs it.
      *
-     * Lazy because `initialize()` is given no output prefix, and reserving a
-     * directory for a run that arms and then fails to launch would leave one
-     * behind. Readiness is the single `retained_ready_` latch and it is
-     * published last: every step before it either succeeded or undid itself,
-     * and a step that fails after the latch undoes the whole preparation, so
-     * no half-prepared collector can be mistaken for a prepared one.
+     * Lazy because `initialize()` is given no output prefix and the budget this
+     * takes is sized against one. It reserves no directory: that is per run, in
+     * `run_begin`, under the prefix that run itself named. Readiness is the
+     * single `retained_ready_` latch and it is published last: every step
+     * before it either succeeded or undid itself, and a step that fails after
+     * the latch undoes the whole preparation, so no half-prepared collector can
+     * be mistaken for a prepared one.
      */
     bool ensure_retained_runs_ready(const std::string &output_root);
+    bool begin_run_window(
+        uint64_t run_epoch, const std::string &output_prefix, ChipSwimlaneLevel level, const CoreType *core_types,
+        int core_type_count, bool host_orchestrated, const NativeRunArtifactIdentity *artifact_identity,
+        simpler::dfx::runs::AdmissionRefusal *why, const RunExport *recorded_metadata,
+        const simpler::dfx::HostPhaseRecordStore *host_records = nullptr
+    );
+    void install_run_cut(size_t slot);
 
     /**
      * Spawn the writer. A no-op before a run can be retained, and idempotent.
@@ -1501,7 +2048,9 @@ private:
     void writer_main();
     void service_retained_runs();
     void finish_retained_run(size_t slot, simpler::dfx::runs::Verdict verdict, const char *detail);
-    bool seal_and_publish_run(size_t slot, simpler::dfx::runs::Verdict verdict);
+    bool seal_run_for_export(size_t slot, simpler::dfx::runs::Verdict verdict);
+    bool publish_sealed_run(size_t slot);
+    std::mutex seal_mutex_;
     int publish_run_file(RunExport &data, const std::string &path);
     /**
      * Publish the collector's fatal state and wake every waiter, allocating
@@ -1612,14 +2161,33 @@ private:
     std::atomic<bool> retained_ready_{false};
     std::atomic<bool> fatal_{false};
     std::string fatal_reason_;
-    std::string artifact_dir_;
+    // Labels this collector incarnation in every artifact it writes. Each run's
+    // directory is its own and lives on its bucket; this is not a path.
     uint64_t artifact_dir_index_{0};
-    std::array<EpochBucket, simpler::dfx::runs::kMaxOpenEpochs> retained_runs_{};
+    std::array<EpochBucket, ChipSwimlaneModule::kMaxOpenEpochs> retained_runs_{};
+    /**
+     * How many of `retained_runs_` this collector may use.
+     *
+     * The arrays above are built to the module ceiling; this is the bound every
+     * admission, capacity answer, budget term and preparation loop reads. It
+     * stays at the shared default until a backend grants more through
+     * `set_retained_epoch_limit`, so an ungranted collector allocates, reserves
+     * and admits exactly what it does today — including never sizing the slots
+     * past it, which is what keeps the ceiling off the heap.
+     *
+     * Written once, before this collector is initialized and before any reader
+     * or writer thread exists; read without a lock everywhere after that.
+     */
+    size_t active_epoch_limit_{simpler::dfx::runs::kMaxOpenEpochs};
     std::array<ShardEpochView, profiling_common::BufferPoolManager<ChipSwimlaneModule>::kMaxCollectorShards>
         shard_views_{};
+    std::function<void()> credit_notifier_;
     mutable std::mutex retained_mu_;
     std::condition_variable retained_cv_;
     std::thread writer_thread_;
+    // Null in production: `start_run_writer()` then constructs the writer
+    // directly, as it always has. See `set_writer_thread_factory_for_test`.
+    std::function<std::thread(std::function<void()>)> writer_thread_factory_;
     // The writer's own loop condition, not a record of whether one exists:
     // `writer_thread_.joinable()` is that record, and the two are set and
     // cleared together so a failed spawn leaves neither.
@@ -1659,8 +2227,28 @@ private:
     size_t normalize_collector_shard(int collector_shard) const;
     bool producer_index_in_range(ProfBufferType type, uint32_t index) const;
     bool read_buffer_identity(
-        const ReadyBufferInfo &info, uint64_t *epoch_out, uint32_t *count_out, uint32_t *capacity_out
+        const ReadyBufferInfo &info, uint64_t *epoch_out, uint32_t *count_out, uint32_t *capacity_out,
+        uint32_t *local_seq_out = nullptr
     ) const;
+
+    /**
+     * Whether the hand-off's two statements of identity agree.
+     *
+     * The descriptor and the payload are written by the same producer while it
+     * still owns the buffer, so epoch, sequence and record count must match. A
+     * disagreement is evidence that the hand-off or the buffer's reuse went
+     * wrong between them; preferring either side would publish one run's
+     * records under another's name. `reason_out` names the field that differed.
+     */
+    /** Add without wrapping past the maximum. Caller holds `loss_mu`. */
+    static void saturating_add(uint64_t &counter, uint64_t amount) {
+        counter = amount > UINT64_MAX - counter ? UINT64_MAX : counter + amount;
+    }
+
+    static bool handoff_identity_agrees(
+        const ReadyBufferInfo &info, uint64_t buffer_epoch, uint32_t buffer_count, uint32_t buffer_seq,
+        const char **reason_out
+    );
     void note_buffer_observed(const ReadyBufferInfo &info, int collector_shard, size_t slot, uint64_t expected_epoch);
 
     /**
@@ -1686,16 +2274,16 @@ private:
     );
     HandoffReport build_handoff_report(const RunTerminalSnapshot &snapshot, size_t slot);
     void reset_collector_shards();
+    void reset_host_phase_records();
     void merge_collector_shards();
 
     /**
      * Give the device orch-phase pool its buffers when this run's level needs
      * them and no earlier run built them.
      *
-     * The pool's existence is the one thing initialize() derives from the level,
-     * and the level is the one part of a run's configuration that begin_run()
-     * re-publishes every run. Since initialize() returns early while the region
-     * is held, a run that escalates past ORCH_PHASES would otherwise publish a
+     * The pool's existence is the one thing initialize() derives from the level.
+     * Since initialize() returns early while the region is held, an invocation
+     * that escalates to ORCH_PHASES would otherwise publish a
      * level the pool cannot serve and the device would emit nothing — no error,
      * no reconcile gap, just an empty orch section.
      *
@@ -1746,4 +2334,27 @@ private:
      * since `slot_for` is consulted first and answers for it.
      */
     void record_run_tombstone(uint64_t run_epoch);
+
+    /**
+     * Count one hand-off this collector cannot charge to a run, and say whether
+     * the caller owes a sticky error for it.
+     *
+     * The single policy decision point. Every write to
+     * `unattributable_handoffs_` goes through here, so the boundary between
+     * "this collector has never retained a run" and "it has" is one place and
+     * one lock rather than a condition repeated at each loss site.
+     *
+     * The decision is taken under `retained_mu_`, which is also what the first
+     * successful retention setup holds while it clears the counter and
+     * publishes the latch. A loss being counted therefore lands wholly before
+     * that clear or wholly after the transition; it can neither be erased
+     * halfway nor survive into the new policy uncounted.
+     *
+     * Returns false before the boundary: the loss is counted and the caller
+     * logs it, and nothing is recorded that a later flush would report. Returns
+     * true after it, and the caller records the sticky error itself -- outside
+     * this lock, because `ErrorSummary` has its own and a bucket's `loss_mu` is
+     * a leaf beneath neither.
+     */
+    bool charge_unattributable_handoff();
 };

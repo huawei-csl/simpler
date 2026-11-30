@@ -29,9 +29,14 @@ Runtime::Runtime() {
     // because the CApi functions don't exist when compiled for device.
 
     // Initialize the device-copied descriptor (`dev`).
-    memset(dev.workers, 0, sizeof(dev.workers));
+    memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
+    dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
     dev.worker_count = 0;
+    dev.chip_swimlane_level = 0;
+    dev.pmu_event_type = 0;
+    dev.dump_args_level = 0;
     dev.aicpu_thread_num = 1;
+    dev.ccu_workspace_addr = 0;
     memset(dev.aicpu_allowed_cpus, 0, sizeof(dev.aicpu_allowed_cpus));
     dev.aicpu_allowed_cpu_count = 0;
     dev.aicpu_launch_count = 0;
@@ -126,9 +131,9 @@ uint32_t Runtime::callable_table_len() const { return dev.callable_table_len_; }
 // trb's device image is just the `dev` descriptor (the rest of Runtime is
 // host-only). A steady-state run re-publishes it up to the handshake region:
 // the AICore writes its report there and the AICPU the task pointer it answers
-// with, so no host value is consumed. A5 has no post-close gate array, so the
-// initialized prefix and the device extent coincide; all three entry points
-// exist so the shared host paths need no per-runtime branch.
+// with, so no host value is consumed. The first publication also initializes
+// the handshake region. Return gates form the AICPU-initialized tail and are
+// included in the device extent, outside the host-initialized prefix.
 //
 // The length stops inside the entry args, after the tensor slots this run
 // filled, which is why it is the one length that depends on the run rather than
@@ -164,6 +169,8 @@ LaunchEntryArgsVerdict classify_launch_entry_args(
     return LaunchEntryArgsVerdict::Adopt;
 }
 
+uint32_t runtime_graph_section_bytes(const Runtime &) { return 0; }
+
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt) {
     const simpler::tmr::EntryArgsStorage &entry = rt.get_orch_args();
     const int32_t tensors = entry.tensor_count();
@@ -192,9 +199,9 @@ LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt) {
     return plan;
 }
 
-// The first publication onto an allocation adds the handshake region, so it
-// starts from the ctor-zeroed host copy rather than from whatever rtMalloc
-// left. This runtime has no host-uninitialized tail, so that reaches the end.
+// Shared worker state is initialized independently of the descriptor.
 size_t runtime_device_initialized_prefix_size(const Runtime &) { return sizeof(DeviceRuntimeLaunchDesc); }
 
 size_t runtime_device_extent_size(const Runtime &) { return sizeof(DeviceRuntimeLaunchDesc); }
+
+size_t runtime_device_launch_size(const Runtime &) { return RUNTIME_LAUNCH_DESCRIPTOR_BYTES; }

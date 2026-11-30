@@ -31,6 +31,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "aicore_teardown.h"
 #include "aicpu/cache_maintenance.h"
 #include "common/platform_config.h"
 
@@ -120,22 +121,65 @@ void write_reg(uint64_t reg_base_addr, RegId reg, uint64_t value);
  * Initialize AICore registers after core discovery
  *
  * This function performs platform-agnostic register initialization that works
- * for both a5 and a5sim, including enabling fast path control and clearing
- * dispatch registers.
+ * for both a5 and a5sim. Writing the dispatch register to idle is what opens
+ * the core's window: there is no separate window-enable control on a5.
  *
  * @param reg_addr  Register base address of the AICore
  */
 void platform_init_aicore_regs(uint64_t reg_addr);
 
-/**
- * Deinitialize AICore registers before termination
- *
- * This function sends exit signal and closes fast path control.
- *
- * @param reg_addr  Register base address of the AICore
- * @return 0 if the core acknowledged exit, non-zero on timeout
- */
-int32_t platform_deinit_aicore_regs(uint64_t reg_addr);
+// Signal one core to exit, without waiting for its acknowledgement. The store is
+// posted -- the window is Device-nGnRE, see docs/hardware/mmio-performance.md --
+// so a caller signalling several cores owes one wmb() before it starts polling.
+void platform_signal_aicore_exit(uint64_t reg_addr);
+
+// One absolute timeout deadline shared by a group of exiting cores.
+uint64_t platform_aicore_exit_deadline();
+
+#define SIMPLER_HAS_AICORE_SOC_SRAM_LIFECYCLE 1
+void publish_aicore_lifecycle_word(volatile uint32_t *word, uint32_t value);
+
+// Quiesce a core whose COND the caller has already observed as EXITED: dispatch
+// back to idle, with that posted store read back so it is complete. The readback
+// targets DATA_MAIN_BASE, the register just written: nR orders accesses within
+// one peripheral, and DATA_MAIN_BASE (0xD0) and COND (0x5108) do not share a
+// 4 KB granule, so a COND load would not order against this store. Issues no
+// fence of its own -- a caller closing several windows owes one rmb() after the
+// last call and before it publishes anything those closes must precede.
+void platform_close_aicore_window(uint64_t reg_addr);
+
+struct AicoreExitTarget {
+    uint64_t reg_addr;
+    AicoreTeardownControl *teardown;
+    bool uses_dispatch_register{true};  // False when EXIT was broadcast through SoC SRAM.
+    bool retain_until_all_ack{false};   // A peer can still write this core until its own EXIT ACK.
+};
+
+// Enable exit signalling without releasing a core into normal initialization.
+void platform_open_aicore_exit_window(uint64_t reg_addr);
+
+// Retires one exclusively claimed set of cores. Callers using the SoC SRAM
+// lifecycle gate have already signalled EXIT and leave dispatch untouched. Each target's request and
+// release gate must be reset before READY or any EXIT; Native and unstamped
+// launches use the same reserved COND nonce protocol. Each core echoes its
+// current request once after quiescence and makes no subsequent SPR writes.
+//
+// Publish requests, broadcast EXIT to the group, and collect matching COND
+// values against one shared deadline. Close/read back every acknowledged
+// window, drain the closes, then release only those cores. An unacknowledged
+// core is neither closed nor released; it remains owned by host recovery.
+// For a target retained by peer writers, a partial group ACK also holds its return gate.
+// ACK arriving after return does not run another close/release pass. A failed
+// group remains retained until device-owner recovery proves it safe to retire;
+// repeating a kernel or publishing another request is not that proof.
+//
+// `released`, when non-null, receives one flag per target on every return,
+// including rejection. A count above PLATFORM_MAX_CORES is rejected and only
+// PLATFORM_MAX_CORES entries are filled. Return 0 if all targets were released,
+// otherwise -1. Concurrent callers must never claim the same core.
+int32_t platform_retire_aicore_group(
+    const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released = nullptr
+);
 
 /**
  * Variant-specific AICore deinit wait timeout, in ticks of get_sys_cnt_aicpu.

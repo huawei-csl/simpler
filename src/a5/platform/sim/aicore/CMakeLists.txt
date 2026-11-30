@@ -80,7 +80,7 @@ target_compile_definitions(aicore_kernel PRIVATE __CPU_SIM)
 # the dlsym'd set_platform_tracr_aicore_data_base the sim host calls. Without
 # this the whole block compiles out and the host's lookup fails at load with an
 # undefined symbol -- which no build catches, because the build is what omits it.
-include(${CMAKE_CURRENT_SOURCE_DIR}/../../../../../tools/tracr.cmake)
+include("${SIMPLER_CMAKE_DIR}/tracr.cmake")
 tracr_enable(aicore_kernel)
 # Include directories
 target_include_directories(aicore_kernel

@@ -79,7 +79,7 @@ Two platform implementations exist under `src/platform/`, sharing a common inter
 | --------- | ----------- |
 | `device_runner.cpp` | Uses `std::thread` to simulate AICPU/AICore |
 | `memory_allocator.cpp` | Wraps `malloc`/`free` |
-| `aicore/kernel.cpp` | `aicore_execute_wrapper` sets `g_sim_reg_base` per core |
+| `aicore/kernel.cpp` | `aicore_execute_wrapper_checked` sets the borrowed register-base cell per core |
 | `upload_chip_callable_buffer` | Copy ChipCallable bytes to a host scratch, `dlopen` each child SO, `dlsym` "kernel_entry", patch the scratch's `resolved_addr_` with the function pointer |
 
 ### 2.3 Platform Constants (`platform_config.h`)
@@ -102,7 +102,7 @@ that its runs reuse. This is always on for TRB — an internal allocation
 optimization, not user-facing configuration.
 
 The buffer is owned per pipeline slot, not per runner: TRB's task args are
-`HOST_PER_RUN`, so two runs holding different slot leases stage through
+`DELIVERED`, so two runs holding different slot leases stage through
 different buffers even though they share arena bank 0 for device scratch.
 
 The platform side is deliberately thin: `DeviceRunnerBase` only remembers a
@@ -647,7 +647,7 @@ Public surface (called from `AicpuExecutor::init/run/deinit`):
 | `post_handshake_init(runtime)` | leader, after barrier | Build worker-id lists in core order, assign cores to threads |
 | `bind_runtime(rt)` | device-orch only | Wire `sched_` to `rt->scheduler` once the orchestrator thread creates `rt` |
 | `resolve_and_dispatch(runtime, thread_idx)` | per scheduler thread | Main dispatch loop |
-| `shutdown(thread_idx)` | per thread on exit | `platform_deinit_aicore_regs` for this thread's cores |
+| `shutdown(thread_idx)` | per thread on exit | Claim the published retirement group, finalize PMU on healthy runs, then retire the group |
 | `on_orchestration_done(runtime, rt, thread_idx, total_tasks)` | orchestrator thread | Publish core assignments, latch task count, fold inline-completed tasks, flip `orchestrator_done_`, and run `emergency_shutdown` on fatal |
 | `deinit()` | once per run | Reset every scheduler-owned field to its post-construction default |
 | Read-only accessors | various | `aic_count()` / `aiv_count()` / `is_completed()` / `completed_tasks_count()` |
@@ -745,7 +745,7 @@ edge (#1405).
 #### a5 platform notes
 
 - `RUNTIME_MAX_WORKER = 108` — doorbell table / `staged_core_mask` words must cover 108 cores.
-- AICore index fields are `s_block_idx` / `s_block_num` (not a2a3 `block_idx` / `block_num`).
+- AICore `LocalContext` uses `block_idx` / `block_num` for logical blocks, matching A2/A3.
 - DMB MMIO offset is **`0xD0`** (a2a3 uses `0xA0`). Ready dispatch writes the low 32 bits;
   early release rings high 32 via 64-bit STR `(token<<32)|token`. AICore gated path spins on
   `read_dmb_high32() == task_id` before ACK.

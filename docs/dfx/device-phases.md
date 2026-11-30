@@ -51,7 +51,16 @@ deep-dive — see [l2-timing.md](l2-timing.md).
 
 * Host allocates one fixed buffer with layout `DevicePhaseBufferHeader |
   AicpuPhaseRecord[] | TaskTimingRecord[]`. Both record regions are
-  **thread-major**. It resets the whole buffer each run and publishes its address
+  **thread-major**. Onboard preparation snapshots the full reset beside the run's
+  pending launch metadata. Launch copies it asynchronously from slot-owned pinned
+  memory on the AICPU stream before the descriptor and entry fork; both kernels
+  follow that reset. An enqueue failure rejects launch, retains the DMA source
+  until completion or quarantine, and suppresses timing readback. The simulator
+  resets its host mirror directly. With timing enabled, each slot retains an
+  additional reset-sized pinned source: 2,512 bytes on A2/A3 or 5,840 bytes on A5
+  (`16 + max_threads * (10 + 16) * 16`). The source shares descriptor staging;
+  no additional pinned allocation is made once that slot has sufficient capacity.
+  Both paths publish the buffer address
   into the AICPU SO via `set_platform_phase_base()` — a plain global + `extern "C"`
   setter, exactly like `set_platform_dump_base` / `set_platform_chip_swimlane_base`
   (onboard: `kernel.cpp` from `KernelArgs::device_wall_data_base`; sim: the host
@@ -172,8 +181,7 @@ trivial example) is simply not emitted.
 
 ## Selective task-timing slots (implemented)
 
-A lightweight way to measure a specific task's (or an interval's) AICPU
-dispatch→finish window **without** enabling the chip swimlane — no collector
+A lightweight way to measure a specific task's window **without** enabling the chip swimlane — no collector
 threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
 [l2-timing.md](l2-timing.md) for how it relates to the swimlane's `finish_time`.
 
@@ -194,14 +202,18 @@ threads, no per-task AICore records, works in `SIMPLER_DFX=0`. See
   The tail is a distinct record type (dispatch/finish, not start/end) reduced by
   **min(dispatch) / max(finish)**, not an `AicpuPhase`
   (those fire once per run/thread; a slot takes many block/subtask events).
-* **Boundaries (match the chip swimlane).** `dispatch` = the earliest Scheduler
+* **AICPU scheduler boundaries.** `dispatch` = the earliest Scheduler
   publication of `DATA_MAIN_BASE` (after payload publish, immediately before the
   register write; the initial gated publication for early/speculative dispatch,
   not the doorbell release). `finish` = the latest Scheduler FIN observation
   across every required block/subtask (after the COND load + `rmb()`, before
-  fanin/fanout/**deferred-completion** processing) — not the AICore kernel-end.
-* **Aggregation is intentional.** For each slot the host reduces
-  `min(dispatch)` / `max(finish)` across Scheduler threads. **Reusing one slot**
+  fanin/fanout/**deferred-completion** processing).
+* **A5 HBG calendar boundaries.** Each tagged execution contributes its
+  AICore kernel entry and return cycles. Each lane owns its slot records.
+  The final AICPU thread reduces them into the device-phase tail once all
+  lanes have acknowledged retirement.
+* **Aggregation is intentional.** Each slot uses
+  `min(dispatch)` / `max(finish)` across the contributing executions. **Reusing one slot**
   for several tagged tasks yields the window from the earliest tagged dispatch to
   the latest tagged finish (**duplicate-slot** = merged window). **Distinct
   slots** keep each task's own window, so tooling recovers

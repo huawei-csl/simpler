@@ -81,17 +81,8 @@ public:
      * node E will depend on.
      */
     static bool result_read_ok(const DeviceRunnerBase &runner, uint32_t pipeline_slot, uint64_t run_epoch) {
-        return runner.device_run_result_reads_.state(pipeline_slot, run_epoch) == RunRecordRead::Ok;
+        return runner.device_run_result_read_status(pipeline_slot, run_epoch) == RunRecordRead::Ok;
     }
-
-    /**
-     * The streams this runner's runs submit on.
-     *
-     * Per arch because the two do not agree on what owns them: a2a3 hands each
-     * run a `RunStreamPair`, a5 submits every run on the persistent bootstrap
-     * streams created at device bring-up.
-     */
-    static void run_streams(DeviceRunnerBase &runner, rtStream_t *aicpu, rtStream_t *aicore);
 
     /**
      * Release whatever this arch makes a successor's launch wait for, using
@@ -111,13 +102,13 @@ public:
     /**
      * Make `prepared` the run this arch's ordinary drain will accept.
      *
-     * a5 gates poll and drain on one runner-wide slot id that the successor's
-     * launch overwrites and no path restores, so its predecessor becomes
-     * undrainable through the ordinary entry. Restoring it is fixture cleanup
-     * and nothing else: it runs only after the successor has fully drained, so
-     * it never stands in for two concurrently drainable runs — which is the
-     * misuse that would make the whole measurement invalid. a2a3 keys the same
-     * decisions on the submitting run's own pointer and needs nothing here.
+     * Both arches key poll and drain on the submitting run's own identity — a5
+     * on the run epoch its resource set records, a2a3 on the run's pointer — so
+     * a successor's launch takes nothing a predecessor needs and neither arch
+     * has anything to restore. The hook is kept because it is an arch question,
+     * not a settled property: an arch whose drain accepted only one run at a
+     * time would need it, and a fixture that stopped asking would silently
+     * depend on today's answer.
      */
     static void adopt_drain_ownership(DeviceRunnerBase &runner, const PreparedExecution &prepared);
 };

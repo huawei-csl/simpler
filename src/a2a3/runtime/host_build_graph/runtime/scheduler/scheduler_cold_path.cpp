@@ -8,18 +8,20 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "graph_image_view.h"
 #include "scheduler_context.h"
 
 #include <cinttypes>
 #include <cstdio>
+#include <new>
 
-#include <tracr/tracr.hpp>
 #include <tracr_simpler_markers.hpp>
 
 #include "assert_compat.h"
 #include "common/unified_log.h"
 #include "aicpu/aicpu_device_config.h"
 #include "aicpu/device_time.h"
+#include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/platform_regs.h"
@@ -40,25 +42,17 @@
 // Cold-path helpers for the main dispatch loop (noinline to reduce hot-loop icache)
 // =============================================================================
 
-static void latch_scheduler_error(SharedMemoryHeader *header, int32_t thread_idx, int32_t error_code) {
-    if (header == nullptr || error_code == SIMPLER_ERROR_NONE) {
-        return;
-    }
-    // The first error code/thread pair wins; the bitmap cumulatively records all reporting threads.
-    int32_t expected = SIMPLER_ERROR_NONE;
-    if (header->sched_error_code.compare_exchange_strong(expected, error_code, std::memory_order_acq_rel)) {
-        header->sched_error_thread.store(thread_idx, std::memory_order_release);
-    }
-    if (thread_idx >= 0 && thread_idx < 32) {
-        header->sched_error_bitmap.fetch_or(1U << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+void SchedulerContext::stop_failed_scheduler(Runtime *runtime) {
+    if (!completed_.exchange(true, std::memory_order_acq_rel)) {
+        emergency_shutdown(runtime);
     }
 }
 
 void SchedulerContext::fail_scheduler(Runtime *runtime, int32_t thread_idx, int32_t error_code) {
-    latch_scheduler_error(sched_ == nullptr ? nullptr : sched_->sm_header, thread_idx, error_code);
-    if (!completed_.exchange(true, std::memory_order_acq_rel)) {
-        emergency_shutdown(runtime);
+    if (sched_ != nullptr && sched_->sm_header != nullptr) {
+        report_scheduler_error(*sched_->sm_header, thread_idx, error_code);
     }
+    stop_failed_scheduler(runtime);
 }
 
 LoopAction
@@ -73,9 +67,7 @@ SchedulerContext::check_latched_sched_error(int32_t thread_idx, SharedMemoryHead
             "completed_tasks=%d, total_tasks=%d",
             thread_idx, sched_err, completed_tasks_.load(std::memory_order_relaxed), total_tasks_
         );
-        if (!completed_.exchange(true, std::memory_order_acq_rel)) {
-            emergency_shutdown(runtime);
-        }
+        stop_failed_scheduler(runtime);
         return LoopAction::BREAK_LOOP;
     }
     return LoopAction::NONE;
@@ -88,8 +80,9 @@ LoopAction SchedulerContext::check_exit_conditions(
         return LoopAction::BREAK_LOOP;
     }
 
+    // Runtime initialization publishes the host-built final count before dispatch.
     task_count = total_tasks_;
-    if (task_count > 0 && completed_tasks_.load(std::memory_order_relaxed) >= task_count) {
+    if (completed_tasks_.load(std::memory_order_relaxed) >= task_count) {
         completed_.store(true, std::memory_order_release);
         LOG_INFO(
             "Thread %d: completed tasks %d/%d", thread_idx, completed_tasks_.load(std::memory_order_relaxed), task_count
@@ -229,7 +222,7 @@ void SchedulerContext::log_stall_diagnostics(
     // T0 owns the task-table scan; printing it from other threads would
     // produce identical TASK lines once per scheduler thread.
     if (thread_idx == 0) {
-        int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0;
+        int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0;
         SharedMemoryTaskHeader &tasks = *sched_->task_view.tasks;
         // `task_count` is the run's task total, which both callers pass from
         // total_tasks_. It bounds the scan as well as the SUMMARY line: every slot
@@ -287,6 +280,18 @@ void SchedulerContext::log_stall_diagnostics(
                 );
                 continue;
             }
+            if (slot_state.has_finished_deferred_subtasks()) {
+                cnt_async_wait++;
+                if (cnt_async_wait > STALL_DUMP_READY_MAX) continue;
+                STALL_DUMP_LOG(
+                    report,
+                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
+                    " state=ASYNC_WAIT fanin_met=%d/%d subtasks_done=%d/%d",
+                    thread_idx, idle_iterations, 0, task_id, rc, fi,
+                    slot_state.completed_subtasks.load(std::memory_order_relaxed), slot_state.total_required_subtasks
+                );
+                continue;
+            }
             if (rc >= fi) {
                 cnt_ready++;
                 if (cnt_ready > STALL_DUMP_READY_MAX) continue;
@@ -311,8 +316,9 @@ void SchedulerContext::log_stall_diagnostics(
         STALL_DUMP_LOG(
             report,
             "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
-            "scan_ready=%d scan_waiting=%d scan_running=%d",
-            thread_idx, idle_iterations, c, task_count, last_progress_count, cnt_ready, cnt_waiting, cnt_running
+            "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
+            thread_idx, idle_iterations, c, task_count, last_progress_count, cnt_ready, cnt_waiting, cnt_running,
+            cnt_async_wait
         );
     }
 
@@ -345,6 +351,34 @@ void SchedulerContext::log_stall_diagnostics(
             report, "[STALL thread=%d idle_iterations=%d] CLUSTER cluster_id=%d aic=%s aiv0=%s aiv1=%s", thread_idx,
             idle_iterations, cluster_id, aic_buf, aiv0_buf, aiv1_buf
         );
+        if (report == StallDumpReport::Shutdown) {
+            const int32_t core_ids[] = {aic_id, aiv0_id, aiv1_id};
+            for (int32_t core_id : core_ids) {
+                const CoreExecState &core = core_exec_states_[core_id];
+#if SIMPLER_DFX
+                const uint32_t physical_core_id = physical_core_ids_[core_id];
+#else
+                const uint32_t physical_core_id = core.physical_core_id;
+#endif
+                const int32_t tokens[] = {core.running_reg_task_id, core.pending_reg_task_id};
+                // These are AICPU publication records, not AICore readbacks or an
+                // atomic snapshot of other scheduler threads. Gated args belong
+                // to the AICore; their contents and src_payload are not dereferenced.
+                for (int slot = 0; slot < 2; ++slot) {
+                    if (tokens[slot] == AICPU_TASK_INVALID) continue;
+                    const uint32_t bank = static_cast<uint32_t>(tokens[slot]) & 1u;
+                    const DispatchPayload &payload = payload_per_core_[core_id][bank];
+                    LOG_WARN(
+                        "[STALL thread=%d] DISPATCH core=%d physical_core=%u slot=%s token=%d bank=%u "
+                        "payload=0x%" PRIx64 " args=0x%" PRIx64 " function_bin_addr=0x%" PRIx64
+                        " src_payload=0x%" PRIx64 " reg_addr=0x%" PRIx64,
+                        thread_idx, core_id, physical_core_id, slot == 0 ? "running" : "pending", tokens[slot], bank,
+                        reinterpret_cast<uint64_t>(&payload), reinterpret_cast<uint64_t>(payload.args),
+                        payload.function_bin_addr, payload.src_payload, core.reg_addr
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -385,7 +419,9 @@ int32_t SchedulerContext::handle_timeout_exit(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d", thread_idx, idle_iterations,
         idle_iterations
     );
-    latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    if (header != nullptr) {
+        report_scheduler_error(*header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    }
     if (!completed_.exchange(true, std::memory_order_acq_rel)) {
         log_shutdown_stall_snapshot(thread_idx, idle_iterations, last_progress_count);
 #if SIMPLER_DFX
@@ -401,9 +437,6 @@ int32_t SchedulerContext::handle_timeout_exit(
                     dump_args_for_task<SUBTASK_SLOT_COUNT>(
                         thread_idx, slot_state.to_descriptor(), slot_state.to_payload(), slot_state.active_mask,
                         ArgsDumpStage::AFTER_COMPLETION,
-                        [](ActiveMask active_mask, int raw_subtask_id) {
-                            return active_mask.subtask_active(static_cast<SubtaskSlot>(raw_subtask_id));
-                        },
                         [this](int32_t func_id) {
                             return get_function_bin_addr(func_id);
                         },
@@ -565,6 +598,10 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
 
 #if SIMPLER_DFX
     if (is_pmu_enabled()) {
+        // Settle this run's per-core accounting before the registers are
+        // restored and the cores retired: those are what stop the producer,
+        // and this reads what the producer wrote.
+        pmu_aicpu_close_run_cores(cores, core_num);
         pmu_aicpu_finalize(cores, core_num);
     }
 #endif
@@ -573,20 +610,59 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
 }
 
 int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
+    int32_t claimed_ids[PLATFORM_MAX_CORES];
+    int32_t count = 0;
+    for (int32_t i = 0; i < core_num; ++i) {
+        const int32_t core_id = core_ids[i];
+        if (core_id < 0 || core_id >= cores_total_num_) continue;
+        // An early request remains pending. Only the operation adding the
+        // second bit owns retirement; acquire observes the publisher's state.
+        if (__atomic_fetch_or(&retirement_state_[core_id], RETIREMENT_REQUESTED, __ATOMIC_ACQ_REL) ==
+            RETIREMENT_READY) {
+            claimed_ids[count++] = core_id;
+        }
+    }
+    return retire_claimed_cores(runtime, claimed_ids, count);
+}
+
+void SchedulerContext::publish_retirement_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
+    int32_t claimed_ids[PLATFORM_MAX_CORES];
+    int32_t count = 0;
+    for (int32_t i = 0; i < core_num; ++i) {
+        const int32_t core_id = core_ids[i];
+        // The initializer owns these metadata stores; requesters do not read
+        // them until READY. Unmapped cores stay unpublished for host recovery.
+        if (core_id < 0 || core_id >= cores_total_num_) continue;
+        if (core_exec_states_[core_id].reg_addr == 0) continue;
+        if (__atomic_fetch_or(&retirement_state_[core_id], RETIREMENT_READY, __ATOMIC_ACQ_REL) ==
+            RETIREMENT_REQUESTED) {
+            claimed_ids[count++] = core_id;
+        }
+    }
+    (void)retire_claimed_cores(runtime, claimed_ids, count);
+}
+
+void SchedulerContext::publish_all_retirement_cores(Runtime *runtime) {
+    // The serial initializer has joined every handshake before reading metadata.
+    int32_t ids[PLATFORM_MAX_CORES];
+    for (int32_t i = 0; i < cores_total_num_; ++i)
+        ids[i] = i;
+    publish_retirement_cores(runtime, ids, cores_total_num_);
+}
+
+int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
     AicoreExitTarget targets[PLATFORM_MAX_CORES];
     int32_t claimed_ids[PLATFORM_MAX_CORES];
+    RegisterPublications::CoreMask closed{};
     size_t count = 0;
     for (int32_t i = 0; i < core_num; ++i) {
         const int32_t core_id = core_ids[i];
         if (core_id < 0 || core_id >= cores_total_num_) continue;
-        if (core_exec_states_[core_id].reg_addr == 0) continue;
-        // Claiming decides ownership of this core's register window and return
-        // gate. The loser must not touch either again: writing to a window
-        // whose worker was already released is the very ordering violation the
-        // return gate exists to prevent.
-        if (core_retired_[core_id].exchange(true, std::memory_order_acq_rel)) continue;
+        const uint64_t reg_addr = core_exec_states_[core_id].reg_addr;
+        if (reg_addr == 0) continue;
         claimed_ids[count] = core_id;
-        targets[count] = {core_exec_states_[core_id].reg_addr, &runtime->get_teardown_gates()[core_id]};
+        closed[core_id / 64] |= 1ULL << (core_id % 64);
+        targets[count] = {reg_addr, &runtime->get_teardown_gates()[core_id]};
         ++count;
     }
     if (count == 0) return 0;
@@ -594,11 +670,38 @@ int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids
     // platform_retire_aicore_group fills every entry on every path it returns
     // from, so this needs no initializer.
     bool released[PLATFORM_MAX_CORES];
-    const int32_t rc = platform_retire_aicore_group(targets, count, platform_aicore_exit_deadline(), released);
+    // READY commits the current report, reset gate/request, and register
+    // metadata before a unique retirement claimant can enter this helper.
+    const uint64_t deadline = platform_aicore_exit_deadline();
+    struct Writers {
+        const RegisterPublications *publications;
+        const int32_t *ids;
+    } writers{nullptr, claimed_ids};
+    AicoreExitReadiness readiness{};
+    if (sched_ != nullptr && sched_->register_publications.close_and_check_writers(closed)) {
+        writers.publications = &sched_->register_publications;
+        readiness = {&writers, [](const void *ctx, size_t i) {
+                         const auto &w = *static_cast<const Writers *>(ctx);
+                         return w.publications->idle(w.ids[i]);
+                     }};
+    }
+    const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released, readiness);
+    const void *reports[PLATFORM_MAX_CORES];
+    size_t report_count = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!released[i]) continue;
+        Handshake *report = &runtime->get_workers()[claimed_ids[i]];
+        aicore_invalidate_retired_report(report);
+        reports[report_count++] = report;
+    }
+    // No successor can reuse these reports until the group returns. Complete
+    // their writebacks together, touching only workers that were released.
+    cache_flush_ranges(reports, report_count, sizeof(Handshake));
+    wmb();
     if (rc != 0) {
-        // Naming the cores is the only signal an unreleased worker leaves: it
-        // spins on a gate it cannot log about, and the host sees just a stream
-        // timeout. See docs/troubleshooting/a2a3-worker-retirement.md.
+        int32_t expected = 0;
+        retirement_error_.compare_exchange_strong(expected, rc, std::memory_order_release);
+        // The per-run result preserves the failure; the device log names each unreleased core.
         for (size_t i = 0; i < count; ++i) {
             if (!released[i]) {
                 LOG_ERROR(
@@ -632,7 +735,7 @@ int32_t SchedulerContext::retire_all_cores(Runtime *runtime) {
 // landed, so the shared aic_count_/aiv_count_ are written by one thread only.
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -710,8 +813,16 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
                 remaining--;
                 continue;
             }
+            const uint64_t reg_addr = regs[physical_core_id];
+            if (reg_addr == 0) {
+                LOG_ERROR("Core %d reported physical_core_id=%u with no register window", i, physical_core_id);
+                handshake_failed_.store(true, std::memory_order_release);
+                core_serviced[i] = true;
+                remaining--;
+                continue;
+            }
             __builtin_prefetch(&core_exec_states_[i], 1, 3);
-            ready[n_ready++] = {i, physical_core_id, regs[physical_core_id], hank->core_type};
+            ready[n_ready++] = {i, physical_core_id, reg_addr, hank->core_type};
             core_serviced[i] = true;
             remaining--;
         }
@@ -839,10 +950,10 @@ bool SchedulerContext::assign_cores_to_threads() {
 void SchedulerContext::emergency_shutdown(Runtime *runtime) {
     // Sweeps every core rather than one thread's slice: a fatal run must not
     // depend on the owning threads reaching their own shutdown. Per-core
-    // claiming keeps whatever they already retired untouched. Cores whose
-    // register windows never opened remain the host recovery path's
-    // responsibility.
-    LOG_WARN("Emergency shutdown: retiring all initialized AICores");
+    // claiming keeps whatever they already retired untouched. A core still
+    // handshaking retains REQUESTED and its publisher services it after READY.
+    // Cores that never publish remain the host recovery path's responsibility.
+    LOG_WARN("Emergency shutdown: requesting retirement of all AICores");
     (void)retire_all_cores(runtime);
 }
 
@@ -854,25 +965,24 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
 
     // Zero all per-core execution state before handshake
     memset(core_exec_states_, 0, sizeof(core_exec_states_));
-    for (int32_t i = 0; i < PLATFORM_MAX_CORES; ++i) {
-        core_retired_[i].store(false, std::memory_order_relaxed);
-    }
+    memset(retirement_state_, 0, sizeof(retirement_state_));
+    retirement_error_.store(0, std::memory_order_relaxed);
 
     // Wire thread configuration that handshake/assign need to read.
     aicpu_thread_num_ = aicpu_thread_num;
     regs_ = regs_base;
 
 #if SIMPLER_DFX
-    // chip_swimlane_aicpu_init promotes g_chip_swimlane_level from the shared-memory
-    // header — must be called BEFORE caching the level, otherwise the cached
-    // value would still be 0 (only the binary enable bit has been seeded by
-    // kernel.cpp at this point). Reset the cached level on disabled runs so a
-    // prior enabled launch's level can't leak into the phase-record gates in
+    // chip_swimlane_aicpu_init latches this run's descriptor level — must be called BEFORE caching the level, otherwise
+    // the cached value would still be 0 (only the binary enable bit has been seeded by kernel.cpp at this point). Reset
+    // the cached level on disabled runs so a prior enabled launch's level can't leak into the phase-record gates in
     // scheduler_dispatch. This runs on the leader before it publishes
     // hs_setup_done_, so it happens-before every thread's handshake_partition
     // and therefore before any register window is opened.
     if (is_chip_swimlane_enabled()) {
-        chip_swimlane_aicpu_init(runtime->dev.worker_count);
+        chip_swimlane_aicpu_init(
+            runtime->dev.worker_count, static_cast<ChipSwimlaneLevel>(runtime->dev.chip_swimlane_level)
+        );
         chip_swimlane_level_ = get_chip_swimlane_level();
         if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
             // Sched-phase pool count must match the dump_args_init thread count
@@ -915,6 +1025,7 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
 
 int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     if (handshake_failed_.load(std::memory_order_acquire)) {
+        publish_all_retirement_cores(runtime);
         emergency_shutdown(runtime);
         return -1;
     }
@@ -942,6 +1053,8 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     LOG_INFO("Core discovery complete: %d AIC, %d AIV", aic_count_, aiv_count_);
 
     if (!assign_cores_to_threads()) {
+        publish_all_retirement_cores(runtime);
+        emergency_shutdown(runtime);
         return -1;
     }
 
@@ -952,10 +1065,10 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     // convention above.
 #if SIMPLER_DFX
     if (is_dump_args_enabled()) {
-        dump_args_init(active_sched_threads_);
+        dump_args_init(active_sched_threads_, static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
     }
     if (is_pmu_enabled()) {
-        pmu_aicpu_init(physical_core_ids_, cores_total_num_);
+        pmu_aicpu_init(physical_core_ids_, cores_total_num_, static_cast<PmuEventType>(runtime->dev.pmu_event_type));
     }
 #endif
 
@@ -1012,11 +1125,13 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
             // count (and only when a deferred task dirtied it), never per dispatch.
             slab->count = 0;
             slab->error_code = SIMPLER_ERROR_NONE;
-            dp.global_context.tracr_aicore_slice =
-                tracr_slice_address(get_platform_tracr_aicore_base(), core_id);
+            dp.global_context.tracr_aicore_slice = tracr_slice_address(get_platform_tracr_aicore_base(), core_id);
             // Every core, not just the AIV pair the sub_block_id loop above walks:
             // an AIC kernel bypasses L2 on the same terms as an AIV one.
             dp.global_context.l2_cache_offset = get_dev_l2_cache_offset();
+            for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; kind++) {
+                dp.global_context.dma_workspace[kind] = get_dma_workspace_addr(kind);
+            }
             dp.args[PAYLOAD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<uint64_t>(&dp.local_context);
             dp.args[PAYLOAD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<uint64_t>(&dp.global_context);
         }
@@ -1025,13 +1140,13 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     func_id_to_addr_ = reinterpret_cast<uint64_t *>(runtime->dev.callable_table_addr_);
     func_id_to_addr_count_ = runtime->dev.callable_table_len_;
 
+    publish_all_retirement_cores(runtime);
     return 0;
 }
 
 void SchedulerContext::deinit() {
-    // Close only the core lanes this run actually used. channel_names is sized to
-    // worker_count (== cores_total_num_ here), so a reset on a higher lane emits a
-    // trace event on a channelId the metadata never names.
+    // Only the core lanes this run used: metadata.json names worker_count
+    // channels, so a reset above that emits an event on an unnamed channel.
     for (int32_t i = 0; i < cores_total_num_; i++) {
         INSTRUMENTATION_MARK_RESET(aicpu_thread_num_ + i);
     }
@@ -1094,6 +1209,8 @@ void SchedulerContext::deinit() {
 void SchedulerContext::bind_runtime(RuntimeContext *rt) {
     rt_ = rt;
     sched_ = rt->scheduler;
+    // The device-only arena can retain closed bits from its previous run.
+    new (&sched_->register_publications) RegisterPublications{};
 }
 
 // =============================================================================
@@ -1108,11 +1225,8 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
 
     // Allocate the per-S CompletedTaskQueues here on the boot leader, before it
     // releases runtime_init_ready_ — no scheduler thread can push until then.
-    // Completed-but-unresolved tasks in flight are bounded by the run's task count
-    // (a task must have been submitted to run and complete), so size to that,
-    // rounded up to a power of two and floored at 256. That bound is exact, so
-    // there is no artificial ceiling and a producer never has to spin on a full
-    // queue.
+    // Size to outer tasks, rounded up to a power of two and floored at 256.
+    // An expanded Graph can produce more completions, so a full queue applies backpressure.
     uint64_t sp_bound = static_cast<uint64_t>(total_tasks);
     uint64_t sp_cap = 256;
     while (sp_cap < sp_bound) {
@@ -1157,7 +1271,7 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
 // exactly once. Graph tasks additionally enter the bounded preparation queue;
 // their external fanin follows the same ready/wake classification as any other
 // outer task.
-void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads) {
+void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads, const GraphImageView &image) {
     if (completed_.load(std::memory_order_acquire) || sched_->task_view.tasks == nullptr) {
         return;
     }
@@ -1173,15 +1287,15 @@ void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads) 
         }
         ChipTaskSlotState &slot = tasks.get_slot_state_by_task_id(id);
         if (slot.task_kind == TaskKind::GRAPH) {
-            if (graph_execution_localize(slot) == nullptr) slot.graph_context = nullptr;
+            if (graph_execution_localize(slot, image) == nullptr) slot.graph_context = nullptr;
             if (!sched_->push_graph_prepare(&slot, slot.to_descriptor().task_id, thread_idx)) return;
         }
         int32_t state = sched_->classify_fanin_state(&slot);
         if (state < 0) {
-            sched_->push_ready_routed(&slot);
+            if (!sched_->push_ready_routed(&slot, thread_idx)) return;
         } else {
             int32_t prod_local = slot.to_payload().fanin_data()[state];
-            sched_->register_wake(&tasks.get_slot_state_by_task_id(prod_local), &slot);
+            if (!sched_->register_wake(&tasks.get_slot_state_by_task_id(prod_local), &slot, thread_idx)) return;
             // A not-yet-ready candidate also enters the publish list, hung on
             // its latest-submitted unpublished producer — or, when every
             // producer is already published at intake (pre-completed fanin),

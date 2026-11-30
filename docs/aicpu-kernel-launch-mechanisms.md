@@ -16,7 +16,7 @@ to be re-derived if anyone reaches for Path B again.
 | Method | Where the SO lands | Sudo? | Multi-runtime per process? | Iterative dev? | Status |
 | ------ | ------------------ | ----- | -------------------------- | -------------- | ------ |
 | **1. tar.gz pre-deployment** | `/usr/lib64/aicpu_kernels/.../` at CANN install time | Yes (root-owned) | Yes | No — redeploy per change | Works, but obsolete for this repo |
-| **2. Path A — dispatcher Mode A bootstrap** | `/usr/lib64/aicpu_kernels/0/aicpu_kernels_device/simpler_inner_<fp>_<dev>.so` written at runtime by the AICPU OS process | No | **No** (one SO per host process — see "Path A latch") | Yes | **Production runtime + reference tool** |
+| **2. Path A — dispatcher Mode A bootstrap** | `/usr/lib64/aicpu_kernels/<vf>/aicpu_kernels_device/<hostPid>_<localDeviceId>/simpler_inner_<fp>_<dev>.so` written at runtime by the AICPU OS process | No | **No** (one SO per host process — see "Path A latch") | Yes | **Production runtime + reference tool** |
 | **3. Path B — `KERNEL_TYPE_AICPU_CUSTOM`** | `/home/CustAiCpuUser/cust_aicpu_<dev>_<vf>_<pid>/` written by the `aicpu_custom_scheduler` subprocess | No | Yes (latch lifted) | Yes | **Broken** — cust subprocess L1 stale on AICore HBM writes (#822) |
 
 The columns above frame the trade-offs. The rest of this doc explains
@@ -53,10 +53,14 @@ invokes
 CANN's preinstalled `libaicpu_extend_kernels.so` dlopens the dispatcher
 SO inside the AICPU OS process; the dispatcher writes the inner SO
 bytes to
-`/usr/lib64/aicpu_kernels/0/aicpu_kernels_device/simpler_inner_<fp>_<dev>.so`,
+`/usr/lib64/aicpu_kernels/<vf>/aicpu_kernels_device/<hostPid>_<localDeviceId>/simpler_inner_<fp>_<dev>.so`,
 then returns. The host then issues a normal
 `rtsBinaryLoadFromFile(json, ...)` + `rtsFuncGetByName` +
 `rtsLaunchCpuKernel` sequence pointing at the preinstall basename.
+
+Each runner uploads again, including after a device reset. CANN's TSD removes
+the process directory at session teardown. Historical files in the shared root
+remain outside this cleanup; see [the loader contract](../src/common/aicpu_loader/README.md).
 
 - **Mechanism**: AICPU OS process has write access to the preinstall
   subtree even though the directory is root-owned (the AICPU OS runs
@@ -107,9 +111,10 @@ onboard Path A implementation:
    `src/common/aicpu_loader/{host,device}`.
 2. **AICPU per-task launch ABI.**
    The per-task launch hands the front-less `KernelArgs` payload directly to
-   `rtsLaunchCpuKernel()` (`cpu_args.baseArgs.args = &kernel_args.args`,
-   `argsSize = sizeof(KernelArgs)`). There is no CANN launch front on this
-   path — `runtime_args` sits at offset 0 and the AICPU entry reads it directly.
+   `rtsLaunchCpuKernel()`. `argsSize` includes the header and any trailing
+   invocation, graph-definition and runtime-descriptor sections. The AICPU entry
+   receives the packet base directly. Onboard HBG and TMR Kernel locate the
+   delivered descriptor by its packet-relative offset and byte length.
    Two sibling entries reuse the same launch mechanism with their own, smaller
    payloads instead of `KernelArgs`:
    - `simpler_aicpu_init` takes an `InitArgs` (device id + log config), launched
@@ -122,11 +127,11 @@ onboard Path A implementation:
      is a no-op (host-side orchestration).
 3. **Shared per-task `KernelArgs` payload.**
    `src/{a2a3,a5}/platform/include/common/kernel_args.h` is front-less.
-   Runtime state is passed through `KernelArgs::runtime_args`, profiling buffer
-   bases, and register tables. **AICPU** receives this payload by value, as the
+   The header carries the Runtime location, profiling buffer bases and register tables. **AICPU** receives this payload by value, as the
    launch argument blob. **AICore** receives `AicoreLaunchArgs`, a projection of
    the same struct holding the subset its entry reads, also by value in its own
-   launch argument block. Neither side reads a device-resident copy. Per-device
+   launch argument block. Its runtime fields are a scalar projection: shared
+   handshake address, worker count and architecture-specific bootstrap values. Neither side reads a device-resident copy. Per-device
    invariants (device id, log config) are NOT on `KernelArgs` — they travel once
    via `InitArgs`.
 
@@ -134,10 +139,10 @@ Keep those channels distinct. The bootstrap ABI still uses the `DeviceArgs`
 name because the dispatcher really reads that structure. The platform per-task
 ABI passes only the front-less `KernelArgs` and carries no CANN launch front.
 
-The per-task launch buffer is exactly the front-less `KernelArgs`:
+The per-task launch buffer begins with these `KernelArgs` fields:
 
 ```text
-KernelArgs + 0:  runtime_args
+KernelArgs + 0:  borrowed runtime_args or inline image section (offset, bytes)
 KernelArgs + 8:  regs
 ```
 
@@ -156,39 +161,64 @@ working on a2a3 onboard across HBG and TRB, so the front was removed.
   per-task AICPU entry launches. Splitting those into separate loader objects
   would be a larger lifecycle refactor.
 
-In the program path, `KernelArgsHelper::prepare_runtime_args` reserves the
-slot-owned destination and snapshots only `DeviceRuntimeLaunchDesc`.
-`publish_runtime_args` consumes that snapshot with a synchronous H2D before
-launch. The sole production caller, `init_runtime_args_with_metadata`, calls
-them consecutively, with only a return-code check between them: there is no
-intervening Runtime mutation today. The snapshot establishes a boundary for
-later decoupled/asynchronous publication and capture work; it does not fix a
-current mutation race or make publication asynchronous.
+### Runtime descriptors and shared state
 
-An unpublished descriptor rejects another preparation without changing its
-snapshot, destination or allocator. Explicit `release_run_view` discards it;
-a fresh preparation after publication or release withdraws the earlier
-publication status. Move transfers both the snapshot and status, leaving the
-source unable to publish or launch.
+`DeviceRuntimeLaunchDesc` contains the invocation's delivered control values and
+borrowed device addresses. `RuntimeSharedState` contains the AICPU/AICore
+handshake reports and teardown gates. Both processors use the same shared-state
+address; the platform initializes its reports once before use and retains the
+allocation until all native or captured consumers have ended.
 
-`runtime_args_published()` becomes true only after synchronous H2D succeeds.
-Both onboard `launch_execution` entries check it before stream creation, DFX
-arming or kernel submission. A missing or failed publication returns
-`INVALID_STATE` with `NotStarted` and the prepared owner available for cleanup;
-it does not poison the device or start an active execution. A failed copy clears
-the launch pointer while retaining the slot allocation. A repeated publish is
-rejected without a copy and preserves the existing publication verdict.
+Onboard HBG Program and Kernel execution append the compact Runtime descriptor
+to the AICPU launch package after any Graph Definition. The header gives the
+descriptor offset and length and, when present, the execution image offset and
+length. The image length covers its header, snapshot and reference table.
+RTS copies the complete packet by `argsSize` with zero host-input relocations.
+TMR Program publishes a separately allocated descriptor on the AICPU stream.
 
-Successful prepare installs a non-null `args.runtime_args`, but the destination
-still holds the previous run's bytes or uninitialized storage. The launch check
-therefore uses publication status as well as the pointer. This verdict covers
-only the Runtime descriptor: HBG image publication and late DFX arming retain
-their own checked failure paths. A future asynchronous copy must retain its
-source through completion; this synchronous status does not supply that lifetime.
+In TMR Kernel mode the host appends the KernelInvocation at byte 192 and the
+Runtime control descriptor after the invocation. The packet identifies the
+descriptor by its byte offset from the packet base and its length. RTS copies
+the complete packet according to `argsSize`, with zero host-input relocations.
+The AICPU validates the layout before reading the descriptor. Host preparation
+snapshots the control values and invocation arguments for this launch.
 
-The snapshot adds one host allocation and descriptor-size CPU copy per run;
-those costs are paid even with the adjacent calls. It does not reduce device
-transfer bytes or establish capture/replay support.
+AICore receives the shared-state address and required bootstrap values directly
+as scalar launch arguments. It never borrows a descriptor from an AICPU argument
+package. AICPU keeps a thread-local-lifetime aligned copy of its delivered
+control prefix: RTS argument pools can be only eight-byte aligned, while Runtime
+control access requires cache-line alignment. Copying the control view preserves
+its borrowed device addresses. No per-thread view is published into
+shared runtime state or retained after its device entry returns.
+
+TMR KernelInvocation carries tensor descriptors and scalar values, not tensor
+storage. HBG Graph Definitions keep their per-reader launch-envelope view.
+In onboard HBG Program and Kernel modes, the packed initial execution image is
+a separate section of the same packet. The native AICPU entry checks the
+section bounds, restores the mutable prefix to the working arena and binds
+the device fields to their offsets in the RTS snapshot before releasing the
+scheduling threads on each execution. When these references are present, the
+snapshot data starts at an actual 64-byte-aligned device address. Simpler
+retains this arena separately so it stays valid through device retirement and
+any retained model use. Simulation delivers the image through a synchronous copy.
+Caller input/output buffers remain caller-owned.
+
+Kernel eager and capture use the same argument layout. Capture retains the RTS
+task arguments and simpler's referenced shared allocations for future replays.
+The caller holds the original run until the model and its in-flight replays have finished. Replay does not reread a modified host argument packet. Each graph keeps
+its own delivered values while its external references obey the existing caller
+ordering and lifetime contract.
+
+RTS argument storage carries the descriptor and HBG image without a Simpler-owned
+pinned upload source for those bytes. HBG uses the same RTS route for Program,
+Kernel eager and capture. AICPU and AICore receive the address of the
+same Simpler-owned handshake allocation. The mutable image prefix is copied on device
+into the writable execution arena. Shared scheduler storage and notification or
+counter handles stay with Simpler's prepared resource owner. Staged scheduler
+metadata still uses retained pinned sources and ordered publication. A submitted
+copy or kernel can survive a failing API call. Partial-launch cleanup retains
+those resources until physical completion or confirmed device reset. Normal
+shared-state release preserves failed-free ownership for retry.
 
 ## Method 3: Path B — `KERNEL_TYPE_AICPU_CUSTOM` (broken — #822)
 

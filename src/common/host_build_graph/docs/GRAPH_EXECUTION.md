@@ -1,7 +1,11 @@
 # Graph Execution
 
-Graph Execution is available only in the `host_build_graph` runtime. A Graph is
-a composite incore task: it occupies one task window slot and completes once,
+Graph recording and replay share the `host_build_graph` submission API.
+A2/A3 and A5 materialize recorded child arguments on AICPU. This page describes
+the shared recording and localization contracts. A5 executes the materialized
+tasks with its [calendar scheduler](../../../a5/runtime/host_build_graph/README.md).
+
+A Graph is a composite incore task: it occupies one task window slot and completes once,
 like any other task of the run, but contains a recorded DAG of sub-tasks. It
 is a container in the same sense an SPMD task is — SPMD expands one slot into
 `logical_block_num` blocks, a Graph expands one slot into its recorded sub-tasks
@@ -15,12 +19,11 @@ recording's own address space instead of consuming task-window slots or heap.
 Later calls for the same in-flight identity submit more shells without waiting
 for recording, and a call for a *different* identity opens its own recording on
 its own thread rather than waiting. At orchestration completion, the caller joins
-every recording and fills each shell's heap range and the device address of the
-Definition object it replays.
+every recording, fills each shell's heap range and prepares the recorded Graph
+representation that its runtime consumes.
 Cached invocations submit the same one `GRAPH` task directly — a cache hit never
-waits on a recording. In both cases the device Scheduler expands the saved
-topology and dispatches the sub-tasks; the Host Orchestrator never submits
-them as tasks of the run itself.
+waits on a recording. Each runtime turns the saved topology into executable
+sub-tasks; the Host Orchestrator does not append them to the top-level task window.
 
 Boundary contracts are checked before an in-flight shell is accepted. Once a
 shell has entered the task/dependency sequence, an unsupported construct found
@@ -34,7 +37,29 @@ A Graph boundary uses `GraphTaskArgs`; a sub-task's arguments use
 `CoreTaskArgs`, the existing incore argument type:
 
 ```cpp
-void graph_function(const GraphTaskArgs &args, int variant) {
+// The values this Graph is built from. They are fixed for the run, so they belong
+// to the Graph's identity rather than to its boundary: hash() joins the cache key,
+// and operator== settles a key collision between two Configs.
+//
+// The constructor is not decoration. ConfigBase has a virtual destructor, so a
+// derived Config has a virtual function and is therefore not an aggregate --
+// `LayerConfig{4, false}` does not compile without one.
+struct LayerConfig : simpler::hbg::ConfigBase {
+    LayerConfig(int64_t blocks, bool transpose) :
+        cohort_blocks(blocks), transposed(transpose) {}
+
+    int64_t cohort_blocks;
+    bool transposed;
+
+    uint64_t hash() const {
+        return simpler::hbg::config_hash(cohort_blocks, transposed);
+    }
+    bool operator==(const LayerConfig &o) const {
+        return cohort_blocks == o.cohort_blocks && transposed == o.transposed;
+    }
+};
+
+void layer(const GraphTaskArgs &args, const LayerConfig &config) {
     const ChipTensor &input = args.tensor(0).ref();
     const ChipTensor &weight = args.tensor(1).ref();
     const ChipTensor &output = args.tensor(2).ref();
@@ -49,7 +74,7 @@ void graph_function(const GraphTaskArgs &args, int variant) {
     matmul_args.add_output(intermediate);
     matmul_args.add_scalar(args.scalar(0));  // forwarded boundary parameter
     TaskOutputTensors matmul = rt_submit_aic_task(
-        variant == 0 ? FUNC_MATMUL : FUNC_MATMUL_TRANSPOSED,
+        config.transposed ? FUNC_MATMUL_TRANSPOSED : FUNC_MATMUL,
         matmul_args
     );
 
@@ -60,31 +85,92 @@ void graph_function(const GraphTaskArgs &args, int variant) {
 }
 
 void submit_layer(const GraphTaskArgs &args) {
-    rt_submit_graph(&graph_function, args, /*variant=*/0);
+    rt_submit_graph(&layer, args, LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false});
 }
 ```
 
-The function pointer is the default Graph identity. Trailing integral,
-`float`, `double`, and `bool` construction parameters are forwarded to the
-Graph function and hashed by value into the cache key. They are separate from
-execution scalars in `GraphTaskArgs`: changing a construction parameter selects a
-different Definition rather than patching an existing one.
+The function pointer is the default Graph identity. A Config derives from
+`simpler::hbg::ConfigBase` and declares `uint64_t hash() const` and
+`bool operator==(const ItsOwnType &) const`; neither is virtual, and omitting
+either is a compile error at the submission rather than a template expansion.
+A Graph that takes no construction parameters passes nothing, which is the same
+submission as passing `simpler::hbg::DefaultConfig{}`.
 
-An explicit identity is available for call sites that need a stable name:
+A Config's hash selects a registry bucket. Within that bucket, the Graph id,
+Config type, and `operator==` identify a submission. Equal identities reuse one
+internal key; unequal identities receive different keys even when their hashes
+collide. Those keys select separate Definitions in both the host cache and the
+upload path. Keys live only for the bind and are reset with the Config registry.
+Configs equal under `operator==` must return the same hash. Build it with
+`simpler::hbg::config_hash`, passing every field `operator==`
+compares, in the same order, to keep collision buckets small.
+
+A Config must be copy-constructible and self-contained: the retained copy outlives
+the submit call, and the recording job that reads it runs on another thread, so a
+pointer or `string_view` into caller storage dangles.
+
+Construction parameters are separate from the execution scalars in
+`GraphTaskArgs`: changing a Config selects a different Definition rather than
+patching an existing one, while a boundary scalar is refreshed per invocation and
+patches nothing.
+
+An explicit identity is available for call sites that want to choose what counts
+as the same Graph, rather than letting the Graph function's address decide:
 
 ```cpp
 rt_submit_graph(
     GRAPH_KEY("qwen_decoder_layer_v1"),
-    &graph_function,
+    &layer,
     args,
-    /*variant=*/0
+    LayerConfig{/*cohort_blocks=*/4, /*transposed=*/false}
 );
 ```
 
-An explicit `GRAPH_KEY` must be unique for every distinct Graph function in an
-orchestration callable. The explicit-key overload deliberately excludes the
-Graph function pointer from the cache identity so the key remains stable; using
-the same key for different functions can select the wrong recorded topology.
+The explicit-key overload drops the Graph function pointer from the cache
+identity, so two distinct Graph functions given one key share a single recorded
+Definition. That is both what the overload is for and its one hazard, and the
+hazard is silent: an explicit `GRAPH_KEY` must be unique for every distinct Graph
+function in an orchestration callable, or one of them replays the other's
+recorded topology.
+
+For A5 Calendar online PGO, a caller can group invocations with similar
+execution costs by passing `simpler::hbg::GraphSubmitOptions` as the last
+argument to `rt_submit_graph`. The same option follows a Config when present.
+
+```cpp
+rt_submit_graph(&layer, args, config, simpler::hbg::GraphSubmitOptions{bucket});
+```
+
+`calendar_hash` is an optional `uint64_t` bucket ID, including zero. With no
+bucket the Calendar cache uses its argument-derived key. With a bucket the
+Worker can reuse a plan across separate runs of the same registered Callable
+and Graph after checking the current task structure and available cores. Each
+invocation binds its own Definition and arguments. The Definition cache uses
+the Graph identity and Config independently of the Calendar bucket.
+
+A5 HBG also checks the recorded body structure across binds of the
+same Callable. Equal Configs for a Graph ID must produce the same task layout.
+If a tensor shape controls a construction choice such as the block count,
+include that choice in the Config. A mismatch fails bind before Calendar
+lookup or training, including submissions with no bucket or a different bucket.
+
+An invocation may declare explicit predecessors with
+`GraphTaskArgs::set_dependencies`. They order that invocation's outer `GRAPH`
+shell, including its first recording and an in-flight or cached reuse. Their
+count and ids may change between invocations without changing the Definition.
+The recording's formal parameters contain no such predecessors; recorded tasks
+must still express their internal edges using their own local ids or boundary
+tensor provenance. An accepted submission returns a valid outer `task_id` on
+all three paths. That completion covers the whole body, never one internal task.
+
+The Definition cache belongs to one orchestration run and is never persisted.
+It uses `graph_key` directly for recording, reuse, upload matching, and Definition
+framing validation. Separate runs have independent caches, so orchestration
+callable identity is not part of the key.
+
+A caller that emits one C++ function per Graph wants
+`rt_submit_graph(function, args)` instead: the function's address is already the
+right identity.
 
 There are no public `GraphArgs`, `GraphBindings`, `Patch`, or `ScalarRef`
 types. The boundary is represented by `GraphTaskArgs`, which a Graph function
@@ -100,46 +186,48 @@ parameter on every replay. A slot names the parameter it came from, not the
 `Arg` it was copied through, so provenance survives any number of intermediate
 copies.
 
-Reading a parameter as a value freezes it, and the type system says so: an
+A boundary scalar offers no value read at all, and the type system says so: an
 `InheritableScalar` has no conversion to a number, so `uint64_t v =
-args.scalar(i)` and `static_cast<int32_t>(args.scalar(i))` do not compile. A
-value read has to name the type it is reading — `args.scalar<T>(i)` — and what
-it produces is a plain `T`: the destination slot becomes static Definition data
-holding the recording invocation's number, and later cache hits replay that
-number. Forwarding never converts, which is what keeps a correct pass-through
-silent.
+args.scalar(i)` and `static_cast<int32_t>(args.scalar(i))` do not compile, and
+there is no `args.scalar<T>(i)` to reach for either.
+
+That is not a restriction on what a body may compute with — it is where the
+value comes from. **A Graph's fixed values live in its `Config`,** which the
+body receives alongside the boundary:
+
+```cpp
+void layer(const GraphTaskArgs &args, const LayerConfig &config) {
+    const int64_t cohort = config.cohort_blocks;   // fixed for the run
+    sub_task.add_scalar(args.scalar(0));           // refreshed per invocation
+}
+```
+
+The split is what each half is for. A boundary parameter is refreshed out of
+the submitting invocation's own payload, so it is what a body *forwards*; a
+Config value is folded into the Graph key, so two different Configs record two
+Definitions and a body may read either one as an ordinary number. Taking a
+number out of a boundary parameter instead would freeze the recording
+invocation's value into the Definition and replay it for every invocation
+after — which is why that read does not exist.
+
+Holding a handle in a named local is safe: a handle carries its own origin, so
+a slot it is forwarded into still names parameter `i` however many locals it
+passed through. `auto` is the audit — `InheritableScalar` converts to nothing,
+so a use that is *not* a pure forward fails to compile.
 
 Because the diagnostic is the absence of a conversion rather than a
 deprecation, it has no blind spot. A value read inside third-party template
 code — `EXPECT_EQ(args.scalar(i), v)` is the case that motivated this — fails
 there too, where a `[[deprecated]]` attribute would have been suppressed for
-being instantiated inside a system header.
+being instantiated inside a system header. To inspect a slot's raw bits without
+reading it as a parameter — which a test may legitimately want — use
+`pack_scalars()`, which hands out the slots rather than the parameters.
 
-When a value read is what you meant, say so with `args.scalar<T>(i)`. It
-applies `to_u64`'s actual inverse, which `static_cast` is not — a float slot
-holds a bit pattern, so `static_cast<float>` of `1.0f`'s pattern yields
-`1065353216.0`. An enum has no other spelling at all:
-`static_cast<DataType>(args.scalar(i))` does not compile, because the handle
-converts to nothing and `static_cast` has no conversion to apply.
-`InheritableScalar::to<T>()` is the same read on a handle already in hand —
-reach for it when the parameter arrived as a function argument and the `Arg` it
-came from is no longer reachable.
-
-Freezing on purpose has a second spelling, and the two do different things.
-`args.scalar<T>(i)` hands the body a `T` to compute with, and whatever the
-body does with it afterwards is ordinary host code.
-`task_args.add_static_scalar(args.scalar(i))` instead forwards the parameter
-into a slot and drops its origin: the slot carries the same bit pattern a
-forward would have, but is recorded as static Definition data rather than
-following the parameter. Reach for the first when the body needs the number, the
-second when a destination — typically a nested Graph's boundary — should hold
-the value the enclosing parameter had at record time.
-
-A derived value freezes the same way, and needs the same explicit read:
-`args.scalar(i) + 1` does not compile, `args.scalar<uint64_t>(i) + 1` does and
-is frozen. Compute it before constructing the boundary and pass it as its own
-parameter, perform the transformation in a kernel, or use a construction
-parameter when the value changes the Graph's structure.
+A derived value needs the same treatment as a read: `args.scalar(i) + 1` does
+not compile, and there is no spelling that makes it. Compute it before
+constructing the boundary and pass it as its own parameter, perform the
+transformation in a kernel, or put it in the `Config` when it is fixed for the
+run.
 
 Boundary scalar slots are read-only: `scalar()` hands out the parameter, not a
 mutable reference, so a binding cannot be overwritten after it is forwarded.
@@ -147,7 +235,7 @@ mutable reference, so a binding cannot be overwritten after it is forwarded.
 **Only a parameter of the Graph's own boundary is refreshed on replay.** The
 Definition's scalar source refs index that boundary and nothing else, so a slot
 that inherits anything else — a slot of some other `GraphTaskArgs`, or one built
-inside the body — is static Definition data holding the value it resolved to at
+inside the body — is Definition data holding the value it resolved to at
 record time. The runtime does not reject that; which slot a body inherits from
 is the author's declaration, and this is the declared consequence. Two notes on
 why it cannot be diagnosed instead:
@@ -158,15 +246,22 @@ why it cannot be diagnosed instead:
 - Whether the outside slot's value changes between invocations is invisible
   here. If it does, the Definition keeps replaying the recorded one.
 
-## Supported dynamic and static data
+## Supported varying and fixed data
 
 - Boundary ChipTensor addresses may change for every invocation.
-- Boundary scalar values may change for every invocation. Their count is fixed
-  by the recorded boundary contract. Unused boundary scalars are allowed and do
-  not create internal scalar patches.
-- A Graph boundary contains at least one ChipTensor.
-- Construction parameters are part of Graph identity and may control the
-  function's task count, kernel selection, or other structural choices.
+- A boundary scalar's value may change for every invocation — every one of them
+  is refreshed out of the submitting invocation's own payload, and none takes
+  part in the reuse condition. Their count is fixed by the recorded boundary
+  contract. Unused boundary scalars are allowed and do not create internal
+  scalar patches.
+- A Graph boundary may contain no ChipTensor at all. A body that reaches its
+  buffers through handles its `Config` carries passes none, and such a boundary
+  records and publishes like any other. Every tensor such a body touches it
+  produces itself: a tensor the caller owns but did not pass as a parameter is
+  refused, whatever the boundary's count.
+- Construction parameters — the Graph's `Config` — are part of Graph identity
+  and may control the function's task count, kernel selection, or other
+  structural choices. Two Configs that differ record two Definitions.
 - Boundary ChipTensor shape, stride, dtype, size, direction, contiguity, and
   alias partition must match the first invocation.
 - A parameter's view origin (`start_offset`) may move between invocations, but
@@ -193,8 +288,8 @@ why it cannot be diagnosed instead:
   answerable from one address alone. None of them may be empty. And two
   parameters at one address must name one size — a parameter's recording-space
   window is reserved once per address and sized from the first parameter to
-  claim it, so its group has to agree on how wide that is. Either refusal sends
-  the invocation down the ordinary path.
+  claim it, so its group has to agree on how wide that is. Either refusal fails
+  the run.
 - Everything else about the body's shape is the author's declaration, not a
   checked property. A Graph key asserts that two invocations record the same
   topology: the same task count, the same kernel selection, the same edge set,
@@ -211,10 +306,10 @@ why it cannot be diagnosed instead:
   before the Graph, is refused by name: recording is abandoned and the bind fails
   rather than baking a Definition that would rebind that tensor to someone else's
   buffer. Pass it as a boundary parameter instead.
-- A recorded task may not depend on a task submitted before the Graph. The only
-  way to order a body behind one is to pass that task's output as a boundary
-  parameter, which the outer Graph task then depends on like any other argument.
-  An explicit dependency naming a task outside the Graph is refused by name.
+- A recorded task may not name a GLOBAL task submitted before the Graph in its
+  internal edges. Order the outer shell behind that producer through a boundary
+  tensor or an invocation-level explicit predecessor. An external task id read
+  directly inside the recorded body is still refused by name.
 - A recorded task may carry a dispatch predicate. Submit resolves a predicate
   into an absolute GM address, which no Definition can hold, so the Definition
   stores the operand tensor plus the element index within it, and materialize
@@ -223,11 +318,26 @@ why it cannot be diagnosed instead:
   task's own output; the predicate itself creates no dependency, exactly as on
   the ordinary path, so the caller still declares one on the operand's producer.
 
-Structural or alias mismatch logs a warning and executes the Graph function
-normally for that invocation. It never reuses heap offsets recorded for a
-different shape. Debug builds also assert at these unsupported boundaries so
-development catches a violated fixed-shape contract immediately; the ordinary
-path remains the defensive release-build behavior.
+Structural or alias mismatch latches `SIMPLER_ERROR_INVALID_ARGS` and names, in
+one log line, which parameter moved and in which field. The invocation publishes
+no shell and opens no recording, and no heap offset recorded for one shape is
+ever reused for another.
+
+**A mismatch fails the run; it is not a retry and not a fallback.** The
+Definition cache holds one record per Graph key and nothing evicts or replaces
+it, so a boundary that disagrees with its Definition disagrees with it for good.
+Reporting that is the point: the alternative is an invocation that computes the
+right answer while silently losing Definition reuse for the rest of the run,
+which is a performance cliff with no symptom.
+
+This is what bounds a `Config`. A value that genuinely is fixed for the run
+costs nothing there: it is folded into the key once, and every invocation
+carrying it finds the same Definition. A value that varies per invocation puts
+a *new key* on every submission, so each one records its own Definition and the
+cache fills with single-use entries — which costs more than the bodies it was
+meant to skip. Pass such a value through the boundary instead; a boundary
+parameter is refreshed on replay, so one Definition keeps serving every
+invocation.
 
 ## Qwen decoder-layer example
 
@@ -249,7 +359,7 @@ void qwen_decoder_layer(const GraphTaskArgs &args) {
     CoreTaskArgs attention_args;
     attention_args.add_input(hidden, attention_weight);
     attention_args.add_output(attention_out);
-    attention_args.add_scalar(args.scalar(0));  // dynamic token position
+    attention_args.add_scalar(args.scalar(0));  // forwarded token position
     TaskOutputTensors attention =
         rt_submit_aic_task(FUNC_ATTENTION, attention_args);
 
@@ -293,7 +403,7 @@ recording, while layers two and three immediately submit outer task shells for
 the same in-flight identity. The first following non-Graph operation (or
 orchestration completion) joins recording and finalizes all three shells with
 the new Definition. Each invocation patches the current layer's
-`token_position`; it is a dynamic boundary scalar refreshed on every submission
+`token_position`; it is a boundary scalar refreshed on every submission
 and is not part of the Graph key.
 
 ## Definition
@@ -334,7 +444,7 @@ had. `graph_alias_partition` settles that grouping in one hashing pass over the
 addresses — argument order is the scan order, so each parameter's representative
 is simply the first parameter that reached its address. What the pass does *not*
 do is prove the distinct addresses name non-overlapping memory; that is a
-precondition the allocator supplies (see "Supported dynamic and static data").
+precondition the allocator supplies (see "Supported varying and fixed data").
 
 **Classification is by provenance, not by address range.** Each boundary tensor
 is stamped with `TaskId::Space::PARAM` and its parameter index, each recorded
@@ -367,11 +477,20 @@ until that private job has been installed in the recorder queue; it does not wai
 for the operating system to schedule the thread or for `graph_prepare` to bind
 the private recording state. The keyed in-flight entry and zero-heap outer shell
 already exist before the job is enqueued, so later same-identity submissions can
-safely proceed immediately. Threads remain parked on a condition variable for
-the lifetime of the loaded orchestration SO and are reused by later runs. Eight
-workers are created when the callable's orchestration SO is loaded, before any
-`host_orch` run; unloading the SO stops and joins them before their code is
-unmapped.
+safely proceed immediately. Threads remain parked on a condition variable in the
+runtime-owned pool and are reused across callables and runs. Callable registration
+prewarms eight workers before any `host_orch` run. Each worker owns its recording
+scratch as an ordinary object; a borrowed TLS pointer selects it while the worker
+runs, without registering a TLS destructor. Synchronous fallback recordings lease
+independent scratch from their GraphHostState and return it to a bounded cache on
+retirement. No scratch retains an entry's boundary after retirement.
+
+RuntimeModule acquires a host-service lease when loading an HBG runtime. Releasing
+the last safe owner closes pool admission, drains accepted jobs including closure
+destruction, joins workers and destroys scratch before dlclose. Releasing one of
+several owners does not stop their shared pool. A later owner can create a fresh
+pool if another loader reference kept the SO resident. Terminal abandonment retains
+both the module reference and its service lease.
 
 **Distinct identities record concurrently.** The recorder owns a fixed 16-slot
 job queue; each boundary lives on its own in-flight entry. The eight prewarmed
@@ -395,7 +514,7 @@ key, which the keyed in-flight map enforces.
 published Definition is immutable, so replaying it depends on no recording; the
 lookup order is what keeps an already-built Graph from waiting on an unrelated
 Definition. An identity that is neither published nor in flight opens its own
-recording rather than falling back to the ordinary path.
+recording rather than waiting on an unrelated one.
 
 The queue handoff hands `graph_prepare` the in-flight entry's own address,
 carried through `GraphScopeResult::recording_handle`. Prepare therefore neither
@@ -427,7 +546,7 @@ Commit is therefore a barrier at exactly one point, orchestration completion. It
 waits for **every** recording to leave `RECORDING`, then walks deferred shells in
 original submission order, reserves each shell's real heap block using its
 Definition's `required_heap`, patches the task descriptor and the shell's
-Definition address, and lets the image be prepared. That wait is on recording
+Definition offset, and lets the image be prepared. That wait is on recording
 *state*, not on the recorder pool: a job returns from `graph_end` before its own
 captures are destroyed, so the host orchestration entry's scope guard joins the
 jobs belonging to this bind's `RuntimeContext` separately, on both normal return
@@ -484,7 +603,7 @@ because only the host reads it: it is what a later invocation is matched against
 while materialize takes the boundary from the outer task's own payload.
 
 The header carries the object magic, the Graph key, and the image size. The
-framing check requires the magic, a size that admits a `GraphDefinition`, a
+framing check requires the magic, a size that admits a `Graph`, a
 `total_bytes` equal to the header's own, and a key equal to the header's before
 any section offset is read out of the image.
 
@@ -526,38 +645,73 @@ kind. Graph scheduling never dispatches the outer payload as a kernel payload;
 device materialization reads the boundary from it directly.
 
 Sub-tasks consume no task-table slots. Their descriptor, payload, slot
-state, argument pools, and completion states live in the tail of the outer `GRAPH` task's
-own heap block, past `required_heap`:
-`[GraphExecution][ChipTaskStorage...][tensor pool][scalar pool][task_states]`. The state
-array is last because a byte needs no alignment, so appending it moves no other region. One
-`TaskAllocator::alloc` covers both the packed outputs and this execution storage,
-so they are reclaimed together without a separate device allocation or release path.
+state, argument pools, fanin rows and completion states live in the tail of the outer
+`GRAPH` task's own heap block, past `required_heap`:
+`[GraphExecution][ChipTaskStorage...][tensor pool][scalar pool][fanin rows][fanin indices][task_states]`.
+The state array is last because a byte needs no alignment, so appending it moves no other
+region. One `TaskAllocator::alloc` covers both the packed outputs and this execution
+storage, so they are reclaimed together without a separate device allocation or release
+path.
 
 A sub-task's payload holds no argument array of its own — it names each region by
-a delta, like any other payload. Its pools are the last two regions of the execution
-storage, sized by the Definition's `tensor_arg_count` / `scalar_arg_count` and indexed by
-the task's own `tensor_offset` / `scalar_offset`, so its arguments occupy the same
-span in the pool as in the Definition's arg table. There is no fanin region:
-sub-task dependencies come from the Definition's fanin CSR, so such a task's `fanin_count`
-stays 0 and its fanin delta unbound.
+a delta, like any other payload. Its pools are the tensor and scalar regions of the
+execution storage, sized by the Definition's `tensor_arg_count` / `scalar_arg_count` and
+indexed by the task's own `tensor_offset` / `scalar_offset`, so its arguments occupy the
+same span in the pool as in the Definition's arg table. The payload still carries no
+fanin region: sub-task dependencies come from the fanin CSR, so such a task's
+`fanin_count` stays 0 and its fanin delta unbound. That CSR is the execution's own
+by-value copy of the Definition's, taken at localize — the two regions after the scalar
+pool, rows of `task_count + 1` then `edge_count` indices — because the image it is read
+from is the localizing thread's launch arguments and no peer may address those.
 
 The Host computes the execution-storage size before allocating the outer task's
-heap. It points the outer slot's existing `graph_context` at the shared device
-Definition and compacts the outer payload's tensor/scalar regions with every
-other task's argument pools. The copied arena zone and compact shared-memory
-image travel in one H2D. During the parallel initial classify, the Scheduler
-constructs `GraphExecution` in the outer heap tail, binds it to that Definition
-and the outer payload, and replaces `graph_context` with the execution pointer.
-Sub-task storage remains untouched until bounded materialization begins.
+heap. It records the Definition's position in the run's section as the outer
+task's `graph_definition_offset` and compacts the outer payload's tensor/scalar
+regions with every other task's argument pools. The copied arena zone and
+compact shared-memory image travel in one H2D. During the parallel initial
+classify, the Scheduler constructs `GraphExecution` in the outer heap tail,
+binds it to the Definition that offset names and to the outer payload, and puts
+the execution pointer in the outer slot's `graph_context`, which was null until
+then. Sub-task storage remains untouched until bounded materialization begins.
 
 ## Scheduler flow
 
 Host orchestration builds the complete task image before device execution. At
 the end of orchestration, the Host copies one bind image containing the
 compacted shared-memory task window and argument pools, then launches the
-Scheduler. Slot task and payload references remain self-relative;
-`graph_context` is the absolute address of the retained Definition object until
-initial classification localizes the execution in the outer heap.
+Scheduler. Slot task and payload references remain self-relative.
+
+### A5 HBG calendar execution
+
+The Host validates each recorded Graph and creates a range for each invocation.
+Each invocation has its own relocated arguments and completion counters.
+AICPU materializes child bindings in slices and publishes the available prefix.
+AICore waits for the range's predecessor gates and the required prefix before
+executing its rows. A Graph shell completes when every sink has published all of
+its credits, including any deferred completion. See the
+[A5 range and defer contracts](../../../a5/runtime/host_build_graph/README.md)
+and [WSE Graph replay](../../../wse/docs/deployment.md#graph-recording-and-replay).
+
+### A2/A3 HBG launch-package materialization
+
+The run's Definition objects are not uploaded separately and the runtime holds no
+device block for them: the bind packs every object of the run into one Definition
+**section** and appends it to the AICPU launch arguments, which RTS copies as
+part of the launch. A Graph task therefore names its Definition by
+`TaskDescriptor::graph_definition_offset`, an offset inside that section, and
+`graph_context` stays null until initial classification localizes the execution
+in the outer heap.
+
+Each reading AICPU thread decodes the section through its **own** view of its
+launch arguments, by fixed-size copies into aligned locals: a launch package
+belongs to the thread that entered with it, and the completion gate is a
+last-one-out latch rather than a barrier, so no address in one thread's package
+may be shared with a peer. The one part of the image read on every dependency
+scan — the fanin CSR — is copied by value into the execution's own storage tail
+at localize, which is also why `Graph::execution_storage_bytes`
+includes the CSR's rows and indices. In simulation there is no launch package:
+the runner publishes a run-owned host snapshot instead, and the source word on
+the run's descriptor says which carrier delivered the section.
 
 All AICPU threads classify disjoint slices of the completed task window behind
 one startup barrier. A Graph task enters preparation and external-fanin
@@ -588,10 +742,28 @@ placed behind that check could not free the cores such a drain waits on, which
 is the deadlock recorded as #2256. The completion path runs on the resolution
 thread, which never takes part in a drain.
 
-Preparation and external readiness set two bits in one atomic gate. Routing the
-saved root sub-tasks reads the external bit alone and is made exactly-once by
-`route_cursor`, so whichever side observes both bits routes the roots, and a
-Graph that never leaves `PREPARED` routes and retires the same.
+Each execution has three lifecycle phases, independent of external readiness:
+
+| Phase | Contract |
+| ----- | -------- |
+| `SUBMITTED` | The body is not fully materialized. It may be queued or partially materialized, and published sub-tasks may already run and complete. |
+| `MATERIALIZED` | Every sub-task is materialized. External dependencies may still be pending, and tasks may be queued or running. |
+| `COMPLETED` | Every sub-task has completed; the shell releases its external consumers. |
+
+The phase and monotonic `external_ready` flag share one atomic control byte.
+Root routing requires external readiness and a root index below
+`published_tasks`; it does not wait for the `MATERIALIZED` phase.
+`route_cursor` assigns each published index to exactly one routing caller.
+Non-roots become ready through their internal producers' completion paths.
+
+Both events try routing: the completion path signals external readiness, and
+each materialization slice publishes its new range.
+
+`materialize_busy` serializes materialization slices. The task-storage base is
+initialized during localization and remains immutable; `published_tasks`
+bounds root access to constructed and registered entries. Progress counters
+distinguish queued, partially materialized, and partially completed work
+without additional lifecycle phases.
 
 Internal dependency readiness borrows the completion-state polling idea, but
 dependency wiring remains an Orchestrator responsibility:
@@ -627,7 +799,7 @@ different party:
   decide it. A qualified shell that its producers release early does not stage
   itself — it has nothing of its own to place — but stages the body's roots,
   each an ordinary AICore task. They ring on the ordinary route, when the
-  shell's producers complete and `push_ready_routed` calls `activate_graph_task`
+  shell's producers complete and `push_ready_routed` calls `signal_graph_external_ready`
   inline to open the external gate. A Graph as a *producer* is the direction not
   supported: a shell publishes no placement of its own for a consumer to bet on.
 - **A root's own verdict.** Materialization, not recording, decides it, and the
@@ -664,7 +836,7 @@ both mean the same thing they do at top level:
   shell's early release rather than on any publish of its own.
 - *the producer released*, i.e. `early_dispatch_state == DISPATCHED`. At top
   level that is the producer completing. For a body root it is the shell's
-  producers completing, which lets `activate_graph_task` open the external gate
+  producers completing, which lets `signal_graph_external_ready` open the external gate
   and `graph_route_ready_roots` route the root — both inline on the completion
   path, in the same `push_ready_routed` call that handles a top-level release.
 
@@ -712,24 +884,37 @@ error instead of leaving an already-submitted outer Graph unable to complete.
 
 ## Current unsupported cases
 
-Conditions detected before an outer shell is accepted use the ordinary path:
+Each condition below is detected before an outer shell is accepted. All of them
+latch a fatal and name themselves in one log line; none falls back to submitting
+the body as ordinary tasks. A Graph that cannot be opened is a failure, not a
+slower path:
 
-- an empty Graph boundary;
+- an empty Graph boundary, or one carrying more than `GRAPH_MAX_TENSOR_ARGS`
+  (128) Tensors or `GRAPH_MAX_SCALAR_ARGS` (64) scalars;
+- nested Graph submission;
 - variable ChipTensor shape, stride, dtype, size, direction, or contiguity;
 - a boundary whose alias partition changed, or whose members moved relative to
   each other within a partition;
 - a boundary naming an empty buffer, or naming one address at two buffer sizes;
 - runtime-allocated boundary outputs;
-- more than `GRAPH_MAX_TENSOR_ARGS` (128) boundary Tensors;
-- more than 16 Definitions;
-- insufficient task-window or known cache-hit heap capacity.
+- more than `GRAPH_MAX_DEFINITIONS` (16) distinct Definition keys, including
+  unpublished recordings; a published key retained in flight counts once;
+- insufficient task-window or known cache-hit heap capacity;
+- a boundary drawing more than the argument pools hold, or a Definition owning
+  more than `INT32_MAX` heap bytes;
+- a submission against a key whose recording failed.
+
+The first seven latch `SIMPLER_ERROR_INVALID_ARGS`, the next three
+`SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED`, and the last
+`SIMPLER_ERROR_EXPLICIT_ORCH_FATAL` — the recording thread latched its own
+failure where it happened, and this line connects it to the submission it takes
+down.
 
 The following constructs are discovered only while a thread records the
 first Definition. Because its outer shell is already in the task/dependency
 sequence, they assert in debug builds and fail the orchestration in release
 builds:
 
-- nested Graph recording;
 - an explicit dependency naming a task outside the Graph;
 - a ChipTensor that reached the body without coming through the boundary,
   including a dispatch predicate's operand tensor;

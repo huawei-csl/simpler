@@ -9,9 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "host_build_graph/ready_queue_sizing.h"
+#include "host_build_graph/host/ready_queue_sizing.h"
+
+#include <cinttypes>
 
 #include "host_build_graph/runtime_status.h"
+#include "runtime_status/error_log.h"
 
 namespace {
 
@@ -34,23 +37,6 @@ uint64_t capacity_for_population(uint64_t population) {
 }
 
 }  // namespace
-
-void ReadyQueuePopulations::add_task(ActiveMask active_mask, TaskAttrs task_attrs, TaskKind task_kind, uint64_t count) {
-    if (task_kind == TaskKind::GRAPH) {
-        add_population(&graph_prepare, count);
-        return;
-    }
-
-    const ResourceShape shape = active_mask.to_shape();
-    if (shape == ResourceShape::DUMMY) {
-        add_population(&dummy, count);
-        return;
-    }
-
-    if (task_attrs.has_predicate()) add_population(&dummy, count);
-    uint64_t *population = task_attrs.requires_sync_start() ? ready_sync : ready;
-    add_population(&population[static_cast<int32_t>(shape)], count);
-}
 
 void ReadyQueuePopulations::add(const ReadyQueuePopulations &other) {
     for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
@@ -76,12 +62,19 @@ bool ReadyQueuePopulations::derive_capacities(ReadyQueueCapacities *capacities) 
         capacities->ready_sync[i] = capacity_for_population(ready_sync[i]);
     }
     capacities->dummy = capacity_for_population(dummy);
-    capacities->graph_prepare = capacity_for_population(graph_prepare);
+    capacities->graph_prepare = 2 * capacity_for_population(graph_prepare);
     return true;
 }
 
 int32_t derive_ready_queue_capacities(const ReadyQueuePopulations &populations, ReadyQueueCapacities *capacities) {
     if (populations.derive_capacities(capacities)) return 0;
 
-    return runtime_status_from_error_code(SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    LOG_ERROR(
+        "host-orch: ready queue reachable population exceeds %" PRIu64 " (ready=%" PRIu64 "/%" PRIu64 "/%" PRIu64
+        ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ", graph_prepare=%" PRIu64 ")",
+        READY_QUEUE_CAPACITY_LIMIT, populations.ready[0], populations.ready[1], populations.ready[2],
+        populations.ready_sync[0], populations.ready_sync[1], populations.ready_sync[2], populations.dummy,
+        populations.graph_prepare
+    );
+    return report_scheduler_error(SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
 }

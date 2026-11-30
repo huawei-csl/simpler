@@ -1,7 +1,7 @@
 # The Runtime descriptor's input-visibility chain: what the code expresses and what remains unestablished
 
 **Date**: 2026-09-19
-**Verdict**: host↔device coherence supplied as a project premise; the end-of-run
+**Historical verdict**: host↔device coherence supplied as a project premise; the end-of-run
 clean is audited per field — excluded as publisher for three of the four device-writer
 groups with a named dependency each, and, since a second owner premise answered the
 AICPU→AICore edge for the gate's access shape, excluded for the a2a3 teardown gate too;
@@ -15,6 +15,36 @@ deleted, so a reader arriving from #2368 can see which claim was retracted and
 why. The #2368 and #2369 revisions share the `31da0560e` baseline below; the later
 **outbound audit section pins its own, newer baseline** and its code references and
 extent figures belong to that commit alone.
+
+A5 HBG legacy executor references below describe the pinned historical revision.
+See [the removal investigation](2026-11-a5-hbg-legacy-removal.md) for the current
+execution-path change; the historical field-by-field audit remains unchanged.
+
+## Current disposition (2026-10-26)
+
+The owner clarified the architecture contract for #2745: A5 GM accesses
+require no AICPU-side clean or invalidate, including Host DMA, SDMA and
+reads of device-written RDMA/URMA completion records (CQEs). Completed AICPU GM writes are visible to
+consumers without a cache clean. This supplies the outbound premise that
+the historical A5 audit below left open; it is a project architecture
+statement, not a vendor citation or a new silicon measurement.
+
+Under that contract, A5 HBG resident and legacy descriptor teardown do not
+perform descriptor-wide cache maintenance. Required completion barriers,
+publication ordering, current-run retirement and exclusive reuse remain
+independent requirements. The platform build selects separate cache
+implementations: a2a3 retains cache maintenance and its completion barriers;
+A5 and sim implementations are empty. Shared callers supply protocol
+ordering with explicit barriers or existing acquire/release operations.
+A2/A3 Host DMA maintenance and conservative SDMA invalidation remain, as
+do AICore-side publication operations.
+
+The source walkthroughs and withdrawn conclusions below are retained at
+their named historical baselines. Their statements that no operation was
+changed or that the A5 clean's outbound role was unestablished describe
+those audits, not the current implementation. The broader premise does
+not resolve their separate ownership, atomicity or exceptional-lifetime
+questions. See [the current cache contract](../hardware/cache-coherency.md).
 
 ## Question
 
@@ -60,7 +90,7 @@ the device-read prefix into host heap storage: `RuntimeLaunchImage::prepare`
 
 The destination is not per-run. It is owned by the pipeline slot —
 `SlotPersistentArgs::runtime_args`, one per slot in
-`std::array<SlotPersistentArgs, PTO_PIPELINE_MAX_DEPTH>`, allocated lazily on a
+`RunResourceSlots<SlotPersistentArgs>`, allocated lazily on a
 slot's first run (`device_runner_helpers.cpp:99-107`) and released only in
 `finalize_common_impl`. Per-slot rather than per-runner because the copy is not
 stream-ordered, so a prepared successor would otherwise overwrite the image its
@@ -208,16 +238,26 @@ a5 TRB's `deinit` takes `Runtime * /*runtime*/` unnamed and performs none
 | ---- | ------------------------------------ |
 | a2a3 TRB | `dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT)` (`:276`), then a **read** — bypass-load of `dev.teardown_gates[block_idx].post_close_release` (`:280`) |
 | a2a3 HBG | same shape: `dcci` (`:301`), then teardown-gate read (`:305`) |
-| a5 TRB | `dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT)` (`:255`); no teardown gate exists on this variant |
+| a5 TRB | at baseline `dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT)` (`:255`), with no gate member on this variant; see the post-baseline note below |
 | a5 HBG legacy | final `dcci(my_hank, SINGLE_CACHE_LINE, CACHELINE_OUT)` before return, commented "Flush all dirty cache lines to HBM before kernel exit" (`aicore_legacy_executor.cpp`, end of function) |
 | a5 HBG resident | **no final handshake `dcci`**; the function ends at `write_reg(RegId::COND, AICORE_EXITED_VALUE)` (`aicore_executor.cpp:695`) |
 
-The a2a3 paths' last descriptor access is a *read* placed after their own
-write-back, which is a different exit shape from a5 TRB's write-back-and-return
-and from a5 HBG resident's no-final-flush. The resident path's exit must not be
-described using the legacy path's flush.
+> **Post-baseline change (#2388).** Everything here is stated at commit
+> `31da0560e`, before the a2a3 retirement port. a5 TRB has since gained a
+> `teardown_gates` member and now matches the a2a3 exit shape: `dcci(...,
+> CACHELINE_OUT)` (`aicore_executor.cpp:268`) then a bypass load of
+> `dev.teardown_gates[block_idx].post_close_release` (`:269`). Statements below
+> that say a5 TRB "has no gate member" describe the baseline, not current code.
+> The final #2388 revision also gates a5 HBG legacy and resident returns;
+> resident startup/exit watchdog paths wait for the AICPU's actual EXIT before
+> ACK so a reused descriptor's stale RELEASE cannot bypass the close.
 
-**What the primitive is** (`src/common/platform/onboard/aicpu/cache_ops.cpp:20`):
+The a2a3 paths' last descriptor access is a *read* placed after their own
+write-back. At this audit's baseline a5 TRB instead wrote back and returned, but
+post-baseline (#2388) it takes the a2a3 shape; a5 HBG resident still has no final
+flush. The resident path's exit must not be described using the legacy path's flush.
+
+**What the primitive was at the audit baseline** (`src/common/platform/onboard/aicpu/cache_ops.cpp:20`):
 
 - **`dc civac`** — clean *and* invalidate to Point of Coherency, not a pure
   invalidate. It has two roles: it can make externally written bytes visible to
@@ -231,11 +271,12 @@ described using the legacy path's flush.
   exercises any of this.
 
 The AICPU **does store** into descriptor lines — `workers[i].task`
-(`scheduler_cold_path.cpp`) and, on a2a3, `teardown_gates`. Whether any given line
-is *dirty* at the `dc civac` call depends on the mapping's write policy and on
-prior maintenance, neither of which is established here; so the clean half of that
-call has a *possible* role in publishing AICPU-authored bytes, not a demonstrated
-one. Either way, the call is not reducible to "invalidate for the next DMA".
+(`scheduler_cold_path.cpp`) and, on a2a3 and post-baseline a5 TRB,
+`teardown_gates`. Whether any given line is *dirty* at the `dc civac` call depends
+on the mapping's write policy and on prior maintenance, neither of which is
+established here; so the clean half of that call has a *possible* role in
+publishing AICPU-authored bytes, not a demonstrated one. Either way, the call is
+not reducible to "invalidate for the next DMA".
 
 > **Withdrawn from the first version:** "the `dc civac` is performing a write-back
 > of AICPU-authored bytes." Observed stores do not establish a dirty write-back
@@ -558,8 +599,12 @@ these:
   cannot succeed at all, so the question there is recovery, not publication.
 - **A core released but still spinning when the AICPU tears down** is the interleaving
   above.
-- **a5** has no gate member on TRB and does not use the gates on HBG, so this whole row
-  is a2a3-only.
+- **a5** at this audit's baseline had no gate member on TRB and does not use the
+  gates on HBG, so this whole row is a2a3-only. Post-baseline (#2388) a5 TRB
+  carries per-core `teardown_gates`, and the final revision also uses them in
+  a5 HBG. The same failure and partial-exit questions apply; the ordering and
+  publication arguments above were written for a2a3 and are not restated here
+  as validated on a5.
 
 **Limit of what is established about the failure path.** `retire_cores` logs each
 unreleased core and returns `-1` (`scheduler_cold_path.cpp:695-703` TRB); this entry
@@ -603,7 +648,12 @@ in exactly this direction. It does **not** add up to "the clean has no consumer"
   while the clean still spans `sizeof(runtime->dev)`, so the clean covers a device-only
   region. **This is a post-`31da0560e` change**: at the older baseline
   `runtime_device_copy_size` returned `sizeof(DeviceRuntimeLaunchDesc)` and the two
-  extents agreed. a5 TRB has no gate member, so its upload is the whole descriptor.
+  extents agreed. At baseline a5 TRB had no gate member, so its upload was the whole
+  descriptor. **Post-baseline (#2388)** a5 TRB gains `teardown_gates`, so its
+  `runtime_device_initialized_prefix_size` stops at
+  `offsetof(..., teardown_gates)` while `runtime_device_extent_size` stays
+  `sizeof(DeviceRuntimeLaunchDesc)` and the same two-extent split applies;
+  `runtime_device_copy_size` is unchanged.
 
 ### Evidence of no reader, versus unresolved reader
 

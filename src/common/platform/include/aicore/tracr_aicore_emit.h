@@ -94,9 +94,8 @@ __aicore__ __attribute__((always_inline)) inline void tracr_aicore_reset(__gm__ 
  * Record which core owns this slice. Called once by the AICore kernel entry,
  * which is the only place that knows both values.
  */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_publish_identity(
-    __gm__ int64_t *buf, int core_type, int block_idx
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_publish_identity(__gm__ int64_t *buf, int core_type, int block_idx) {
 #ifndef ENABLE_TRACR
     (void)buf;
     (void)core_type;
@@ -112,9 +111,8 @@ __aicore__ __attribute__((always_inline)) inline void tracr_aicore_publish_ident
  * of a lane in `channel_names` depends on the run's core count, so it is
  * resolved by name at serialization time rather than assumed here.
  */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_emit(
-    __gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t event, uint32_t extra, uint64_t ticks
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_emit(__gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t event, uint32_t extra, uint64_t ticks) {
 #ifndef ENABLE_TRACR
     (void)buf;
     (void)capacity;
@@ -144,16 +142,14 @@ __aicore__ __attribute__((always_inline)) inline void tracr_aicore_emit(
 }
 
 /** Open a span on `channel` with marker type `event`. */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_mark_set(
-    __gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t event, uint32_t extra
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_mark_set(__gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t event, uint32_t extra) {
     tracr_aicore_emit(buf, capacity, channel, event, extra, get_sys_cnt_aicore());
 }
 
 /** Close the span currently open on `channel`. */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_mark_reset(
-    __gm__ int64_t *buf, int capacity, uint32_t channel
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_mark_reset(__gm__ int64_t *buf, int capacity, uint32_t channel) {
     tracr_aicore_emit(buf, capacity, channel, kTracrEventReset, kTracrExtraNone, get_sys_cnt_aicore());
 }
 
@@ -172,23 +168,20 @@ __aicore__ __attribute__((always_inline)) inline void tracr_aicore_mark_reset(
  * Ranks are global, not device ids: device ids are node-local, so two nodes
  * would collide. 8 bits each leaves 16 bits of sequence per ordered pair.
  */
-__aicore__ __attribute__((always_inline)) inline uint32_t tracr_aicore_flow_id(
-    uint32_t src_rank, uint32_t dst_rank, uint32_t seq
-) {
+__aicore__ __attribute__((always_inline)) inline uint32_t
+tracr_aicore_flow_id(uint32_t src_rank, uint32_t dst_rank, uint32_t seq) {
     return ((src_rank & 0xFFu) << 24) | ((dst_rank & 0xFFu) << 16) | (seq & 0xFFFFu);
 }
 
 /** Tail of a causal arrow, on the sending side. */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_flow_start(
-    __gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t flow_id
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_flow_start(__gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t flow_id) {
     tracr_aicore_emit(buf, capacity, channel, kTracrEventFlowStart, flow_id, get_sys_cnt_aicore());
 }
 
 /** Head of a causal arrow, on the receiving side. */
-__aicore__ __attribute__((always_inline)) inline void tracr_aicore_flow_end(
-    __gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t flow_id
-) {
+__aicore__ __attribute__((always_inline)) inline void
+tracr_aicore_flow_end(__gm__ int64_t *buf, int capacity, uint32_t channel, uint32_t flow_id) {
     tracr_aicore_emit(buf, capacity, channel, kTracrEventFlowEnd, flow_id, get_sys_cnt_aicore());
 }
 
@@ -224,17 +217,16 @@ __aicore__ __attribute__((always_inline)) inline int tracr_slice_capacity() {
 #endif
 
 /** Open a span on `channel`. Generated-code entry point; see above. */
-static __aicore__ __attribute__((always_inline)) inline void tracr_mark_set(
-    int32_t channel, int32_t event, int32_t extra
-) {
+static __aicore__ __attribute__((always_inline)) inline void
+tracr_mark_set(int32_t channel, int32_t event, int32_t extra) {
 #ifndef ENABLE_TRACR
     (void)channel;
     (void)event;
     (void)extra;
 #else
     tracr_aicore_mark_set(
-        get_tracr_aicore_buffer(), tracr_slice_capacity(), static_cast<uint32_t>(channel),
-        static_cast<uint32_t>(event), static_cast<uint32_t>(extra)
+        get_tracr_aicore_buffer(), tracr_slice_capacity(), static_cast<uint32_t>(channel), static_cast<uint32_t>(event),
+        static_cast<uint32_t>(extra)
     );
 #endif
 }
@@ -258,9 +250,8 @@ static __aicore__ __attribute__((always_inline)) inline void tracr_mark_reset(in
  *
  * `seq` distinguishes several messages between one pair; 0 until C5 derives it.
  */
-static __aicore__ __attribute__((always_inline)) inline void tracr_flow_start(
-    int32_t channel, int32_t src_rank, int32_t dst_rank, int32_t seq
-) {
+static __aicore__ __attribute__((always_inline)) inline void
+tracr_flow_start(int32_t channel, int32_t src_rank, int32_t dst_rank, int32_t seq) {
 #ifndef ENABLE_TRACR
     (void)channel;
     (void)src_rank;
@@ -285,9 +276,8 @@ static __aicore__ __attribute__((always_inline)) inline void tracr_flow_start(
  * Head of a causal arrow. Argument order matches the tail's, so a receiver
  * closing an arrow from `src` writes the same (src, dst, seq) the sender wrote.
  */
-static __aicore__ __attribute__((always_inline)) inline void tracr_flow_end(
-    int32_t channel, int32_t src_rank, int32_t dst_rank, int32_t seq
-) {
+static __aicore__ __attribute__((always_inline)) inline void
+tracr_flow_end(int32_t channel, int32_t src_rank, int32_t dst_rank, int32_t seq) {
 #ifndef ENABLE_TRACR
     (void)channel;
     (void)src_rank;

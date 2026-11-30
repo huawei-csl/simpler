@@ -10,89 +10,85 @@
  */
 
 /**
- * TraCR API functions for Simpler A2A3, A2A3sim, A5, A5sim
+ * Host side of the TraCR capture: allocate the device trace buffer before a
+ * run, and retrieve it into ~/ascend/tracr_<sample>/ afterwards.
  *
- * TODO: A5 not yet able to test
+ * Both entry points are no-ops returning 0 unless ENABLE_TRACR is defined, so
+ * the call sites in each platform's device_runner carry no preprocessor.
  */
 
 #pragma once
 
-#include <filesystem>  // C++17 or newer
-#include <fstream>
-#include <array>
-#include <string>
-#include <vector>
-#include <nlohmann/json.hpp>
+#include <cstdint>
 
-#include <tracr/tracr.hpp>
+#include "common/unified_log.h"
+
 #include <tracr_simpler_markers.hpp>
 #include "aicore/tracr_aicore_layout.h"
 #include "common/platform_config.h"
 
-namespace fs = std::filesystem;
-using json = nlohmann::json;
+#ifdef ENABLE_TRACR
 
-// TraCR profiling/benchmarking stuff
-size_t getSampleID() {
-    const auto env = std::getenv("PYPTO_RUN_SAMPLE_ID");
-    return env ? std::stoul(env) : 0;
-}
-size_t sampleID = getSampleID();
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-std::string tracr_dir = "~/ascend/tracr/proc.1";
+#include <nlohmann/json.hpp>
 
 /**
- * A function for defining the path of the TraCR traces in home
+ * Resolve a leading ~ against HOME; other paths pass through unchanged.
  */
-fs::path expand_user_path(const std::string &path) {
+inline std::filesystem::path tracr_expand_user_path(const std::string &path) {
     if (!path.empty() && path[0] == '~') {
         const char *home = std::getenv("HOME");
-        if (!home) throw std::runtime_error("HOME not set");
+        if (home == nullptr) throw std::runtime_error("HOME not set");
 
-        std::string sub = path.substr(1);                        // remove ~
-        if (!sub.empty() && sub[0] == '/') sub = sub.substr(1);  // remove leading slash
+        std::string sub = path.substr(1);
+        if (!sub.empty() && sub[0] == '/') sub = sub.substr(1);
 
-        return fs::path(home) / sub;
+        return std::filesystem::path(home) / sub;
     }
-    return fs::path(path);
+    return std::filesystem::path(path);
 }
 
 /**
- *
+ * Write one traces.bts per lane under base_dir, in the binary trace format the
+ * tracr_process post-processor reads. Lanes that recorded nothing are skipped.
  */
-inline int TracrData2BTS(const TraCR::Payload *tracrData, const size_t *tracrDataSizes, const size_t num_threads) {
-    fs::path base_dir = expand_user_path(tracr_dir);
+inline int tracr_write_bts(
+    const std::filesystem::path &base_dir, const TraCR::Payload *traces, const size_t *trace_counts, int num_threads
+) {
+    std::filesystem::create_directories(base_dir);
 
-    fs::create_directories(base_dir);
-
-    for (uint32_t t = 0; t < num_threads; ++t) {
-        size_t num_traces = tracrDataSizes[t];
-
+    for (int t = 0; t < num_threads; ++t) {
+        const size_t num_traces = trace_counts[t];
         if (num_traces == 0) continue;
 
         if (num_traces > TraCR::CAPACITY) {
-            LOG_ERROR("Thread %u exceeds CAPACITY", t);
+            LOG_ERROR("TraCR lane %d recorded %zu traces, past the %zu capacity", t, num_traces, TraCR::CAPACITY);
             return -1;
         }
 
-        fs::path thread_dir = base_dir / ("thread." + std::to_string(t + 1));
+        const std::filesystem::path thread_dir = base_dir / ("thread." + std::to_string(t + 1));
+        std::filesystem::create_directories(thread_dir);
 
-        fs::create_directories(thread_dir);
-
-        fs::path file_path = thread_dir / "traces.bts";
-
+        const std::filesystem::path file_path = thread_dir / "traces.bts";
         std::ofstream out(file_path, std::ios::binary);
         if (!out) {
-            LOG_ERROR("Cannot open %s", file_path);
+            LOG_ERROR("Cannot open %s", file_path.c_str());
             return -1;
         }
 
-        const TraCR::Payload *thread_ptr = tracrData + t * TraCR::CAPACITY;
-
-        out.write(reinterpret_cast<const char *>(thread_ptr), num_traces * sizeof(TraCR::Payload));
-
+        out.write(
+            reinterpret_cast<const char *>(traces + static_cast<size_t>(t) * TraCR::CAPACITY),
+            static_cast<std::streamsize>(num_traces * sizeof(TraCR::Payload))
+        );
         if (!out) {
-            LOG_ERROR("Write failed for %s", file_path);
+            LOG_ERROR("Write failed for %s", file_path.c_str());
             return -1;
         }
     }
@@ -106,10 +102,10 @@ inline int TracrData2BTS(const TraCR::Payload *tracrData, const size_t *tracrDat
  */
 template <typename RuntimeT>
 inline size_t DeviceChannelCount(RuntimeT &runtime) {
-    return static_cast<size_t>(runtime.get_aicpu_thread_num()) +        // AICPU_i
-           static_cast<size_t>(runtime.get_worker_count() / 3) +        // AICube_i
-           static_cast<size_t>(2 * runtime.get_worker_count() / 3) +    // AIVector_i
-           1;                                                          // INVALID
+    return static_cast<size_t>(runtime.get_aicpu_thread_num()) +      // AICPU_i
+           static_cast<size_t>(runtime.get_worker_count() / 3) +      // AICube_i
+           static_cast<size_t>(2 * runtime.get_worker_count() / 3) +  // AIVector_i
+           1;                                                         // INVALID
 }
 
 /**
@@ -126,15 +122,14 @@ inline size_t DeviceChannelCount(RuntimeT &runtime) {
  */
 template <typename DeviceRunnerT, typename RuntimeT>
 int TracrAicoreLanes2BTS(
-    DeviceRunnerT *device_runner, RuntimeT &runtime, size_t first_thread_index, const fs::path &proc_dir
+    DeviceRunnerT *device_runner, RuntimeT &runtime, size_t first_thread_index, const std::filesystem::path &proc_dir
 ) {
     const uint64_t base = device_runner->get_tracr_aicore_base();
     if (base == 0) return 0;
 
     const size_t words = static_cast<size_t>(PLATFORM_MAX_CORES) * kTracrAicoreWordsPerCore;
     std::vector<int64_t> host(words, 0);
-    if (device_runner->copy_from_device(host.data(), reinterpret_cast<void *>(base), words * sizeof(int64_t)) !=
-        0) {
+    if (device_runner->copy_from_device(host.data(), reinterpret_cast<void *>(base), words * sizeof(int64_t)) != 0) {
         LOG_ERROR("TraCR AICore region: readback failed");
         return -1;
     }
@@ -152,8 +147,10 @@ int TracrAicoreLanes2BTS(
 
         const int64_t dropped = slice[1];
         if (dropped > 0) {
-            LOG_TIMING("[TraCR] AICore slice %d dropped %lld record(s): buffer too small", core,
-                       static_cast<long long>(dropped));
+            LOG_TIMING(
+                "[TraCR] AICore slice %d dropped %lld record(s): buffer too small", core,
+                static_cast<long long>(dropped)
+            );
         }
 
         const int core_type = tracr_identity_core_type(slice[2]);
@@ -177,8 +174,8 @@ int TracrAicoreLanes2BTS(
             payloads.push_back(payload);
         }
 
-        fs::path thread_dir = proc_dir / ("thread." + std::to_string(first_thread_index + lanes + 1));
-        fs::create_directories(thread_dir);
+        std::filesystem::path thread_dir = proc_dir / ("thread." + std::to_string(first_thread_index + lanes + 1));
+        std::filesystem::create_directories(thread_dir);
         std::ofstream out(thread_dir / "traces.bts", std::ios::binary);
         if (!out) {
             LOG_ERROR("Cannot open %s", (thread_dir / "traces.bts").c_str());
@@ -195,16 +192,11 @@ int TracrAicoreLanes2BTS(
 }
 
 /**
- * A method for storing the TraCR metadata.json
+ * Write the capture's metadata.json: one channel name per AICPU lane and per
+ * AICore, plus the marker-id to marker-name table the lanes reference.
  */
 template <typename RuntimeT>
-int StoreTracrMetaData(RuntimeT &runtime) {
-    fs::path base_dir = expand_user_path(tracr_dir);
-
-    // Add the metadata.json
-    nlohmann::json metadata;
-
-    // channel_names
+int tracr_write_metadata(const std::filesystem::path &base_dir, RuntimeT &runtime) {
     nlohmann::json channel_names = nlohmann::json::array();
     for (int i = 0; i < runtime.get_aicpu_thread_num(); ++i) {
         channel_names.push_back("AICPU_" + std::to_string(i));
@@ -219,105 +211,118 @@ int StoreTracrMetaData(RuntimeT &runtime) {
 
     if (channel_names.size() != DeviceChannelCount(runtime)) {
         LOG_ERROR(
-            "TraCR channel bookkeeping drift: %zu device channel names vs %zu counted",
-            channel_names.size(), DeviceChannelCount(runtime)
+            "TraCR channel bookkeeping drift: %zu device channel names vs %zu counted", channel_names.size(),
+            DeviceChannelCount(runtime)
         );
         return -1;
     }
 
+    nlohmann::json metadata;
     metadata["channel_names"] = channel_names;
     metadata["num_channels"] = channel_names.size();
-
-    // markerTypes
     metadata["markerTypes"] = nlohmann::json::object();
-
     for (int i = 0; i < MARKERTYPE_COUNT; ++i) {
         std::ostringstream oss;
         oss << std::setw(2) << std::setfill('0') << (i + 1);
         metadata["markerTypes"][oss.str()] = MarkerTypeNames[i];
     }
-
     metadata["pid"] = 1;
     metadata["tid"] = 0;
 
-    fs::path metadata_dir = base_dir / ("metadata.json");
-
-    std::ofstream file(metadata_dir);
+    std::ofstream file(base_dir / "metadata.json");
     if (!file.is_open()) {
-        LOG_ERROR("Failed to open file for writing.\n");
+        LOG_ERROR("%s", "Failed to open metadata.json for writing");
         return -1;
     }
-
-    // Dump JSON into file
     file << metadata.dump(4);
-
-    // Close the file
-    file.close();
-
     return 0;
 }
 
 /**
- * A function for extracting the TraCR data from the Device to Host
+ * Reserve the device trace buffer for this run: one TraCR::CAPACITY-entry lane
+ * per AICPU thread, plus the per-lane fill counts the AICPU writes back.
  */
 template <typename DeviceRunnerT, typename RuntimeT>
-int StoreTracrData(DeviceRunnerT *device_runner, RuntimeT &runtime) {
+int tracr_alloc_device_buffers(DeviceRunnerT *device_runner, RuntimeT &runtime) {
+    const size_t traces_bytes =
+        sizeof(TraCR::Payload) * static_cast<size_t>(runtime.get_aicpu_thread_num()) * TraCR::CAPACITY;
+    void *traces = device_runner->allocate_tensor(traces_bytes);
+    if (traces == nullptr) {
+        LOG_ERROR("TraCR trace buffer: alloc %zu bytes failed", traces_bytes);
+        return -1;
+    }
+
+    const size_t counts_bytes = static_cast<size_t>(runtime.get_aicpu_thread_num()) * sizeof(size_t);
+    void *counts = device_runner->allocate_tensor(counts_bytes);
+    if (counts == nullptr) {
+        LOG_ERROR("TraCR lane counts: alloc %zu bytes failed", counts_bytes);
+        device_runner->free_tensor(traces);
+        return -1;
+    }
+
+    runtime.set_tracr_data(reinterpret_cast<uint64_t>(traces));
+    runtime.set_tracr_data_sizes(reinterpret_cast<uint64_t>(counts));
+    return 0;
+}
+
+/**
+ * Copy this run's traces back from the device, write them under
+ * ~/ascend/tracr_<sample>/proc.<1000 + device id>/, and release the device
+ * buffer. The caller must have synchronized the run's streams first, so the
+ * AICPU has finished writing into the buffer.
+ */
+template <typename DeviceRunnerT, typename RuntimeT>
+int tracr_store_traces_impl(DeviceRunnerT *device_runner, RuntimeT &runtime) {
     static_assert(
         std::is_trivially_copyable_v<TraCR::Payload>, "TraCR::Payload must be trivially copyable for raw binary dump"
     );
 
-    if (runtime.get_tracr_data() == nullptr) {
-        LOG_ERROR("runtime.tracrData_ is a nullptr");
-        return -1;
+    // Reserved per prepare and released here, but a Runtime object is shared
+    // across overlapping pipeline slots, so a predecessor's drain can already
+    // have released the buffer a successor reserved. There is then nothing to
+    // capture, which must not fail the successor's run.
+    const int num_threads = runtime.get_aicpu_thread_num();
+    if (runtime.get_tracr_data() == 0 || runtime.get_tracr_data_sizes() == 0 || num_threads <= 0) {
+        LOG_WARN("No TraCR buffer is reserved for this run (aicpu_thread_num=%d); capturing nothing", num_threads);
+        return 0;
     }
 
-    if (runtime.get_tracr_data_sizes() == nullptr) {
-        LOG_ERROR("runtime.tracrDataSizes_ is a nullptr");
-        return -1;
-    }
-
-    if (runtime.get_aicpu_thread_num() <= 0) {
-        LOG_ERROR("runtime.aicpu_thread_num is zero or negative: %d", runtime.get_aicpu_thread_num());
-        return -1;
-    }
-
-    // Download the tracrData_ from Device to Host
-    size_t size = sizeof(TraCR::Payload) * TraCR::CAPACITY * runtime.get_aicpu_thread_num();
-    std::vector<TraCR::Payload> tracrData(TraCR::CAPACITY * runtime.get_aicpu_thread_num());
+    std::vector<TraCR::Payload> traces(TraCR::CAPACITY * static_cast<size_t>(num_threads));
     int rc = device_runner->copy_from_device(
-        reinterpret_cast<void *>(tracrData.data()), reinterpret_cast<void *>(runtime.get_tracr_data()), size
+        traces.data(), reinterpret_cast<void *>(runtime.get_tracr_data()), traces.size() * sizeof(TraCR::Payload)
     );
     if (rc != 0) {
-        LOG_ERROR("device_runner->copy_from_device 'tracrData' failed rc=%d", rc);
+        LOG_ERROR("copy_from_device of the TraCR trace buffer failed rc=%d", rc);
         return rc;
     }
 
-    // Download the tracrDataSizes_ from Device to Host
-    size = sizeof(size_t) * runtime.get_aicpu_thread_num();
-    std::vector<size_t> tracrDataSizes(runtime.get_aicpu_thread_num());
+    std::vector<size_t> trace_counts(static_cast<size_t>(num_threads));
     rc = device_runner->copy_from_device(
-        reinterpret_cast<void *>(tracrDataSizes.data()), reinterpret_cast<void *>(runtime.get_tracr_data_sizes()), size
+        trace_counts.data(), reinterpret_cast<void *>(runtime.get_tracr_data_sizes()),
+        trace_counts.size() * sizeof(size_t)
     );
     if (rc != 0) {
-        LOG_ERROR("device_runner->copy_from_device 'tracrDataSizes' failed rc=%d", rc);
+        LOG_ERROR("copy_from_device of the TraCR lane counts failed rc=%d", rc);
         return rc;
     }
 
-    // Now, store the traces into '~/ascend/tracr/'
-    tracr_dir =
-        "~/ascend/tracr_" + std::to_string(sampleID++) + "/proc." + std::to_string(1000 + device_runner->device_id());
-    rc = TracrData2BTS(tracrData.data(), tracrDataSizes.data(), runtime.get_aicpu_thread_num());
-    if (rc != 0) {
-        LOG_ERROR("TracrData2BTS() failed");
-        return rc;
-    }
+    // One capture directory per run. PYPTO_RUN_SAMPLE_ID seeds the counter so a
+    // benchmark's repeated runs land in sibling directories rather than
+    // overwriting each other.
+    static size_t sample_id = []() {
+        const char *env = std::getenv("PYPTO_RUN_SAMPLE_ID");
+        return env != nullptr ? std::stoul(env) : 0UL;
+    }();
+    const std::filesystem::path base_dir = tracr_expand_user_path(
+        "~/ascend/tracr_" + std::to_string(sample_id++) + "/proc." + std::to_string(1000 + device_runner->device_id())
+    );
+
+    rc = tracr_write_bts(base_dir, traces.data(), trace_counts.data(), num_threads);
+    if (rc != 0) return rc;
 
     // AICore lanes continue the thread numbering after the AICPU threads, so
     // the merged trace shows the cores beside the threads that dispatched them.
-    const int aicore_lanes = TracrAicoreLanes2BTS(
-        device_runner, runtime, static_cast<size_t>(runtime.get_aicpu_thread_num()),
-        expand_user_path(tracr_dir)
-    );
+    const int aicore_lanes = TracrAicoreLanes2BTS(device_runner, runtime, static_cast<size_t>(num_threads), base_dir);
     if (aicore_lanes < 0) {
         LOG_ERROR("TracrAicoreLanes2BTS() failed");
         return -1;
@@ -326,27 +331,23 @@ int StoreTracrData(DeviceRunnerT *device_runner, RuntimeT &runtime) {
         LOG_TIMING("[TraCR] wrote %d AICore lane(s)", aicore_lanes);
     }
 
-    // Free device TraCR memory data placeholder
-    device_runner->free_tensor(runtime.get_tracr_data());
-    device_runner->free_tensor(runtime.get_tracr_data_sizes());
+    device_runner->free_tensor(reinterpret_cast<void *>(runtime.get_tracr_data()));
+    device_runner->free_tensor(reinterpret_cast<void *>(runtime.get_tracr_data_sizes()));
+    runtime.set_tracr_data(0);
+    runtime.set_tracr_data_sizes(0);
     if (device_runner->get_tracr_aicore_base() != 0) {
         device_runner->free_tensor(reinterpret_cast<void *>(device_runner->get_tracr_aicore_base()));
         device_runner->set_tracr_aicore_base(0);
     }
 
-    rc = StoreTracrMetaData(runtime);
-    if (rc != 0) {
-        LOG_ERROR("StoreTracrMetaData failed: %d", rc);
-        return rc;
-    }
-
-    return 0;
+    return tracr_write_metadata(base_dir, runtime);
 }
 
 /**
- * A method for allocating memory on the device
- *
- * Polymorphic to A2A3 and A5 (should be)
+ * The trace capture runs inside the device drain path, where an escaping
+ * exception is caught blind and reported as an internal device error. A
+ * filesystem that cannot take the traces must fail the capture, not the run's
+ * diagnosis, so every throw is converted to a return code here.
  */
 /**
  * Allocate the AICore TraCR record region and hand back its device address.
@@ -384,22 +385,37 @@ uint64_t DevAllocTracrAicore(DeviceRunnerT *device_runner) {
 }
 
 template <typename DeviceRunnerT, typename RuntimeT>
-int DevAllocTraCR(DeviceRunnerT *device_runner, RuntimeT &runtime) {
-    const size_t size = sizeof(TraCR::Payload) * runtime.get_aicpu_thread_num() * TraCR::CAPACITY;
-    // LOG_INFO("Device alloc start of size=%u, %p", size, runtime.get_tracr_data());
-    runtime.set_tracr_data(device_runner->allocate_tensor(size));
-    if (runtime.get_tracr_data() == nullptr) {
-        LOG_ERROR("runtime.tracrData_: alloc %zu bytes failed", size);
+int tracr_store_traces(DeviceRunnerT *device_runner, RuntimeT &runtime) {
+    try {
+        return tracr_store_traces_impl(device_runner, runtime);
+    } catch (const std::exception &e) {
+        LOG_ERROR("TraCR capture threw: %s", e.what());
+        return -1;
+    } catch (...) {
+        LOG_ERROR("%s", "TraCR capture threw a non-std exception");
         return -1;
     }
-    // LOG_INFO("Device alloc start of size=%u, %p", size, runtime.get_tracr_data());
-    runtime.set_tracr_data_sizes(device_runner->allocate_tensor(runtime.get_aicpu_thread_num() * sizeof(size_t)));
-    if (runtime.get_tracr_data_sizes() == nullptr) {
-        const size_t sizes_bytes = runtime.get_aicpu_thread_num() * sizeof(size_t);
-        LOG_ERROR("runtime.tracrDataSizes_: alloc %zu bytes failed", sizes_bytes);
-        device_runner->free_tensor(runtime.get_tracr_data());
-        runtime.set_tracr_data(nullptr);
-        return -1;
-    }
+}
+
+#else /* ENABLE_TRACR */
+
+template <typename DeviceRunnerT, typename RuntimeT>
+inline int tracr_alloc_device_buffers(DeviceRunnerT *, RuntimeT &) {
     return 0;
 }
+
+template <typename DeviceRunnerT, typename RuntimeT>
+inline int tracr_store_traces(DeviceRunnerT *, RuntimeT &) {
+    return 0;
+}
+
+/**
+ * 0 is the "off" value the kernel entry reads as "not recording", so a build
+ * without TraCR needs no guard at the call site.
+ */
+template <typename DeviceRunnerT>
+inline uint64_t DevAllocTracrAicore(DeviceRunnerT *) {
+    return 0;
+}
+
+#endif /* ENABLE_TRACR */

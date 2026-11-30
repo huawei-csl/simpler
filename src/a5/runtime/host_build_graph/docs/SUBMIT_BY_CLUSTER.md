@@ -24,23 +24,15 @@ same mixed-task contract.
 
 ## Task Representation
 
-The shared graph image separates stable task identity from scheduling state:
-
-- `TaskDescriptor` contains the task ID, kernel IDs, and packed-buffer
-  addresses.
-- `TaskPayload` contains the argument counts, predicate, and a delta naming
-  each of its tensor, scalar and position-independent fanin-id regions. The
-  arguments live in the pool segments, not in the payload.
-- `ChipTaskSlotState` contains the active mask, task attributes, logical block
-  count, subtask counters, completion state, and descriptor/payload bindings.
-
-This image is built on the host and copied to the device verbatim. It contains
-no fanout adjacency or dependency-pool pointers, and its descriptor/payload
-bindings are deltas from the slot state's own address rather than pointers.
+Host orchestration writes the task, common argument pools and explicit fanin
+IDs. Bind generates calendar rows for the task's blocks. Each row names the
+kernel role, a bound argument vector, its waits and its completion target.
+Graph child kernel bindings are filled by AICPU while device execution is in
+progress.
 
 ## Resource Shapes
 
-`ActiveMask::to_shape()` maps a task to one of four shapes:
+`LaneMask::to_shape()` maps a task to one of four shapes:
 
 | Shape | Meaning |
 | ----- | ------- |
@@ -49,8 +41,8 @@ bindings are deltas from the slot state's own address rather than pointers.
 | `MIX` | Two or three active lanes in one physical cluster |
 | `DUMMY` | Dependency-only task with no AICore dispatch |
 
-A single-AIV task is normalized to the AIV0 submit slot. MIX dispatch still
-uses the full active mask so unused lanes do not block placement.
+A standalone Vector kernel can use either physical Vector lane. MIX roles
+remain fixed to their requested cluster lanes.
 
 ## Logical Blocks and Validation
 
@@ -82,36 +74,17 @@ describes the rendezvous itself and what the cohort is scoped to.
 
 ## Dependency and Readiness Flow
 
-1. Host orchestration allocates a task slot and builds its payload.
-2. TensorMap and explicit dependencies append producer local IDs to the payload's
-   fanin region.
-3. Submit publishes only the finished graph data; it does not push ready tasks.
-4. After H2D, device boot scans every submitted task exactly once.
-5. A task with every fanin complete is routed to its ready queue; otherwise it
-   registers on its latest-submitted unmet producer's wake list, minimising
-   transfers between wake lists and their CAS contention.
-6. Producer completion reclassifies wake-list consumers until they become ready.
+TensorMap and explicit dependencies determine the DAG. The Host places every
+logical block and attaches the dependencies that still need a runtime check.
+MIX places all participating roles on one cluster and uses the SSBUF
+rendezvous. The Host places a synchronized SPMD cohort on distinct compatible
+lanes. Each block enters when its lane and dependencies are ready. The kernel
+handles synchronization inside the cohort.
 
-Completion flags are monotonic, so a task never needs periodic fanin polling.
-
-## Dispatch and Completion
-
-- AIC and AIV tasks claim as many free cores as the current scheduler owns and
-  requeue remaining logical blocks for later waves.
-- MIX placement selects whole clusters whose used lanes can all accept the
-  task. High cluster offsets are represented by the runtime's 128-bit bitset.
-- `require_sync_start` uses local staging when possible and a generation-tagged
-  global drain when the cohort spans scheduler ownership domains.
-- Each completed lane increments `completed_subtasks`; the mixed task completes
-  exactly once when it reaches `block_num * popcount(active_mask)`.
-
-## Executor Model
-
-The host loads and executes the orchestration shared object synchronously. The
-device has no orchestration thread: every launched AICPU thread participates in
-scheduling its assigned cores after the boot thread attaches the prebuilt graph.
-Cluster ownership is assigned during the AICore handshake and remains stable for
-the run.
+Each lane retires a row after kernel return and the output fence. With no
+defer registration it publishes its DONE credit. A deferred registration
+keeps logical completion pending until the polling lane observes its signals
+and publishes the credit. See the [calendar execution contract](../README.md).
 
 ## Capacity
 
@@ -130,6 +103,7 @@ pytest examples tests/st --platform a2a3sim --runtime host_build_graph
 pytest examples tests/st --platform a5sim --runtime host_build_graph
 ```
 
-The `host_build_graph_wide_dispatch` scene specifically covers wide AIV work,
-sync-start MIX placement, normal MIX placement, and bit offsets above 63 with
-`aicpu_thread_num=2`.
+The A5 HBG SPMD, sync-start capacity, MIX and empty-lifecycle scenes cover
+calendar shape selection and retirement. The `spmd_shape_selection` scene checks
+that both ordinary and sync-start multi-block AIC tasks publish a fresh calendar
+mode and produce the expected output.

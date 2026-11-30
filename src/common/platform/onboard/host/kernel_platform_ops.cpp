@@ -16,6 +16,8 @@
 
 #include "kernel_platform_ops.h"
 
+#include <thread>
+
 #include <acl/acl.h>
 #include <runtime/rt.h>
 
@@ -33,6 +35,18 @@ int get_current_device(void *, int *device_id) noexcept {
         return static_cast<int>(rc);
     }
     *device_id = static_cast<int>(current);
+    return 0;
+}
+
+int get_current_context(void *, void **current) noexcept {
+    aclrtContext context = nullptr;
+    const aclError rc = aclrtGetCurrentContext(&context);
+    if (rc != ACL_SUCCESS) {
+        LOG_ERROR("kernel context: aclrtGetCurrentContext failed: %d", static_cast<int>(rc));
+        ACL_LOG_ERROR_DETAIL(rc);
+        return static_cast<int>(rc);
+    }
+    *current = context;
     return 0;
 }
 
@@ -85,9 +99,29 @@ int destroy_event(void *, void *event) noexcept {
 KernelContextOps make_onboard_kernel_context_ops() {
     KernelContextOps ops{};
     ops.get_current_device = &get_current_device;
+    ops.get_current_context = &get_current_context;
     ops.create_hidden_stream = &create_hidden_stream;
     ops.destroy_hidden_stream = &destroy_hidden_stream;
     ops.create_event = &create_event;
     ops.destroy_event = &destroy_event;
     return ops;
+}
+
+int initialize_private_workers(void *stream, void *workers, size_t bytes, int timeout_ms, bool &pending) {
+    aclrtContext context = nullptr;
+    int rc = aclrtGetCurrentContext(&context);
+    if (rc != ACL_SUCCESS) return rc;
+    std::thread initializer([&] {
+        rc = aclrtSetCurrentContext(context);
+        if (rc != ACL_SUCCESS) return;
+        if (!pending) {
+            rc = aclrtMemsetAsync(workers, bytes, 0, bytes, stream);
+            if (rc != ACL_SUCCESS) return;
+            pending = true;
+        }
+        rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_ms);
+        if (rc == ACL_SUCCESS) pending = false;
+    });
+    initializer.join();
+    return rc;
 }

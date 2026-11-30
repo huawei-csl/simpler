@@ -25,13 +25,23 @@ dependencies = ["cloudpickle>=2.2"]
 [project.scripts]
 simpler-remote-worker = "simpler.remote_l3_worker:main"
 simpler-remote-l3-session = "simpler.remote_l3_session:main"
+simpler-mpi-direct = "simpler.mpi_direct_supervisor:main"
 
 [project.optional-dependencies]
 # ``torch>=2.3`` is required by ``simpler_setup.torch_interop`` (uses
 # ``torch.uint16`` / ``torch.uint32``, added in PyTorch 2.3). CI installs
 # torch via a custom index URL and does not rely on this pin; it is here
 # so ``pip install -e '.[test]'`` resolves a usable version for local devs.
-test = ["pytest>=6.0", "pytest-timeout>=2.3", "pytest-xdist>=3.0", "PyYAML>=6.0", "torch>=2.3"]
+test = [
+    "pytest>=6.0",
+    "pytest-timeout>=2.3",
+    "pytest-xdist>=3.0",
+    "PyYAML>=6.0",
+    "torch>=2.3",
+    "safetensors>=0.4",
+    "numpy>=1.24",
+]
+mpi = ["mpi4py>=3.1"]
 
 [tool.ruff]
 line-length = 120
@@ -70,7 +80,7 @@ include = ["python", "simpler_setup", "tests"]
 exclude = ["**/__pycache__", "build", "dist", "tests/st"]
 extraPaths = ["python"]
 typeCheckingMode = "basic"
-pythonVersion = "3.9"
+pythonVersion = "3.10"
 reportMissingImports = false
 reportMissingTypeStubs = false
 reportMissingModuleSource = false

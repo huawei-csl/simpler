@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "graph_image_view.h"
 #include "assert_compat.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/platform_regs.h"
@@ -25,12 +26,8 @@
 // runtime.h cannot be included here — it pulls in Handshake, which this header
 // only forward-declares. RUNTIME_MAX_WORKER therefore reaches the same platform
 // core count runtime.h defines it from, so both spellings carry one value.
-// RUNTIME_MAX_FUNC_ID has no platform-level source and stays a mirrored literal.
 #ifndef RUNTIME_MAX_WORKER
 #define RUNTIME_MAX_WORKER PLATFORM_MAX_CORES
-#endif
-#ifndef RUNTIME_MAX_FUNC_ID
-#define RUNTIME_MAX_FUNC_ID 1024
 #endif
 
 // Forward declarations — avoid pulling in full headers for pointer/reference params.
@@ -42,13 +39,9 @@ struct RuntimeContext;
 // thread to the dedicated resolution (P) thread. Whole-graph-resident hbg never
 // reclaims a slot, so the queued ChipTaskSlotState* stays valid until P reads it.
 // Single producer (the owning S thread) / single consumer (P): plain
-// acquire/release on head/tail, no CAS. Capacity is a power of two sized to the
-// run's task count, which bounds the completed-but-unresolved tasks in flight
-// exactly, so a producer does not spin on a full queue in practice; the spin is a
-// correctness backstop only
-// (P drains independently, so it always makes progress). The std::atomic cursors
-// make this type non-copyable / non-movable, so `buf` cannot be double-freed
-// through an accidental copy.
+// acquire/release on head/tail, no CAS. Graph body completions can outnumber
+// the submitted outer tasks used to size the queue. On a full ring the
+// producer waits for a free cell or for the resolution thread to stop.
 struct CompletedTaskQueue {
     ChipTaskSlotState **buf{nullptr};
     uint64_t cap{0};
@@ -68,14 +61,16 @@ struct CompletedTaskQueue {
         delete[] buf;
         buf = nullptr;
     }
-    // Producer (S). Spins only if the ring is full — sized so this never fires.
-    void push(ChipTaskSlotState *s) {
+    // Producer (S). On a full queue, P may have stopped consuming after a fatal error.
+    bool push(ChipTaskSlotState *s, const std::atomic<bool> &stopped) {
         uint64_t t = tail.load(std::memory_order_relaxed);
         while (t - head.load(std::memory_order_acquire) >= cap) {
+            if (stopped.load(std::memory_order_acquire)) return false;
             SPIN_WAIT_HINT();
         }
         buf[t & mask] = s;
         tail.store(t + 1, std::memory_order_release);
+        return true;
     }
     // Consumer (P). Returns nullptr when empty.
     ChipTaskSlotState *pop() {
@@ -132,6 +127,7 @@ public:
     // Reset all SchedulerContext-owned state to its post-construction defaults.
     // Called by AicpuExecutor::deinit() during per-run teardown.
     void deinit();
+    int32_t retirement_error() const { return retirement_error_.load(std::memory_order_acquire); }
 
     // =========================================================================
     // Per-thread execution entry points (called by AicpuExecutor::run)
@@ -141,7 +137,7 @@ public:
     int32_t resolve_and_dispatch(Runtime *runtime, int32_t thread_idx);
 
     // Dedicated resolution (P) thread entry (3S+1P). Owns no cores: drains the
-    // per-S CompletedTaskQueues and runs on_task_complete for each finished task
+    // per-S CompletedTaskQueues and runs complete_task for each finished task
     // (task_states publish + wake-list drain), making P
     // the sole producer of the ready queues. Owns completed_tasks_ / termination.
     int32_t run_resolution_thread(Runtime *runtime, int32_t thread_idx);
@@ -169,7 +165,7 @@ public:
     // on_graph_attached and before runtime_init_ready_ (the caller barriers
     // all threads between the two). Concurrency-safe: push_ready_routed and
     // register_wake are the same lock-free primitives used during the run.
-    void classify_partition(int32_t thread_idx, int32_t nthreads);
+    void classify_partition(int32_t thread_idx, int32_t nthreads, const GraphImageView &image);
 
     // Bind the RuntimeContext scheduler pointer.
     void bind_runtime(RuntimeContext *rt);
@@ -201,15 +197,16 @@ private:
 
     // early_dispatch_shape's batch-pop scratch, one set per scheduler thread. The
     // two arrays are indexed in lockstep: task_id_snapshots[i] is the tag batch[i]
-    // was queued with. Pure scratch -- pop_batch_tagged writes every element a
+    // was queued with. Pure scratch -- pop_shaped_batch writes every element a
     // later read touches, so nothing here carries meaning across calls or runs and
     // deinit() leaves it alone. It lives here rather than on that function's stack
     // so the TaskId array's default construction is paid once, at construction,
     // instead of on every dispatch attempt that finds a free core.
     struct EarlyStagingScratch {
-        ChipTaskSlotState *batch[CoreTracker::MAX_CLUSTERS * 3];
+        CapturedReadySlot batch[CoreTracker::MAX_CLUSTERS * 3];
         TaskId task_id_snapshots[CoreTracker::MAX_CLUSTERS * 3];
     };
+    static_assert(sizeof(EarlyStagingScratch) == CoreTracker::MAX_CLUSTERS * 3 * 16);
     EarlyStagingScratch early_staging_[MAX_AICPU_THREADS];
 
     // Per-core dispatch payload storage: dual-buffer for pipelining.
@@ -229,7 +226,7 @@ private:
 #if SIMPLER_DFX
     SchedChipSwimlaneCounters sched_chip_swimlane_[MAX_AICPU_THREADS];
     // Cached once at init() from get_chip_swimlane_level(), AFTER
-    // chip_swimlane_aicpu_init has promoted the level from the shared-memory header.
+    // chip_swimlane_aicpu_init has latched this invocation's descriptor level.
     ChipSwimlaneLevel chip_swimlane_level_{ChipSwimlaneLevel::DISABLED};
 #endif
 
@@ -237,10 +234,14 @@ private:
     std::atomic<int32_t> completed_tasks_{0};
     int32_t total_tasks_{0};
     std::atomic<bool> completed_{false};
-    // Per-core retirement claim. The winner owns that core's register window
-    // and return gate for the rest of the run; every other path leaves both
-    // alone. Indexed by core id, reset in pre_handshake_init.
-    std::atomic<bool> core_retired_[PLATFORM_MAX_CORES];
+    // READY publishes completed initialization, or an opened window on startup
+    // failure. REQUESTED retains an exit request before that publication. Only
+    // the operation adding the second bit owns the core's window and return gate.
+    // Indexed by core id and reset before handshake in each generation.
+    static constexpr uint8_t RETIREMENT_READY = 1;
+    static constexpr uint8_t RETIREMENT_REQUESTED = 2;
+    uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
+    std::atomic<int32_t> retirement_error_{0};
     // The active callable's registration-owned object-address table and the
     // number of entries it holds, both bound from the descriptor in the cold
     // path. The table is in the callable's registration block, not in the
@@ -299,11 +300,15 @@ private:
     // Emergency shutdown: broadcast exit signal to every handshake'd core and
     // deinit their AICore register blocks. Idempotent.
     void emergency_shutdown(Runtime *runtime);
-    // Claim and retire the named cores. Cores already claimed elsewhere are
-    // skipped, so callers may name overlapping sets.
+    // Request the named cores; an unpublished core is retired by its publisher.
+    // The second-bit winner alone reads execution state and manages the window.
     int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
+    void publish_retirement_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
+    void publish_all_retirement_cores(Runtime *runtime);
+    int32_t retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
     int32_t retire_all_cores(Runtime *runtime);
 
+    void stop_failed_scheduler(Runtime *runtime);
     __attribute__((noinline, cold)) void fail_scheduler(Runtime *runtime, int32_t thread_idx, int32_t error_code);
 
     // =========================================================================
@@ -328,7 +333,7 @@ private:
     }
 
     int pop_ready_tasks_batch(
-        ChipReadyQueue *queues, ResourceShape shape, int32_t thread_idx, ChipTaskSlotState **out, int max_count
+        ChipReadyQueue *queues, ResourceShape shape, int32_t thread_idx, CapturedReadySlot *out, int max_count
     );
 
     void build_payload(
@@ -348,7 +353,7 @@ private:
     struct PublishHandle {
         uint64_t reg_addr;
         uint32_t reg_task_id;
-        int32_t core_offset;
+        int32_t core_id;
         uint64_t *dispatch_timestamp_slot;
         int32_t task_timing_slot;  // TASK_TIMING_SLOT_NONE unless the task is tagged
     };
@@ -357,6 +362,18 @@ private:
         int32_t thread_idx, int32_t core_offset, ChipTaskSlotState &slot_state, SubtaskSlot subslot, bool to_pending,
         int32_t block_idx, bool force_gate
     );
+
+    template <typename Publish>
+    bool publish_task_batch(
+        int32_t thread_idx, const PublishHandle *handles, int count, RegisterPublications::CoreMask &cores,
+        Publish publish
+    ) {
+        for (int i = 0; i < count; ++i) {
+            const int core = handles[i].core_id;
+            cores[core / 64] |= 1ULL << (core % 64);
+        }
+        return sched_->register_publications.publish(thread_idx, cores, publish);
+    }
 
     // `thread_idx` is the publishing Scheduler thread's index, used to select the
     // per-thread task-timing record; every call site already has it in scope.
@@ -413,9 +430,17 @@ private:
         int32_t block_idx, PublishHandle *out_handles, bool force_gate = false
     );
 
+    bool requeue_ready_tasks(
+        int32_t thread_idx, ChipReadyQueue &queue, const CapturedReadySlot *entries, int count, ResourceShape shape
+    );
+
+    enum class MixPriority : uint8_t { ReadySync, Ready, Early };
+    LaneMask unreserved_mix_lanes(MixPriority priority, LaneMask &observed) const;
+
     void dispatch_shape(
         int32_t thread_idx, ChipReadyQueue *disp_queues, ResourceShape shape, CoreTracker::DispatchPhase phase,
-        CoreTracker &tracker, bool &entered_drain, bool &made_progress, bool &try_pushed
+        CoreTracker &tracker, bool &stop_dispatch, bool &made_progress, bool &try_pushed, MixPriority priority,
+        LaneMask &observed
     );
 
     // Early-dispatch (Hook 1). Mirrors dispatch_ready_tasks: owns its
@@ -445,31 +470,18 @@ private:
     // given phase (IDLE -> onto idle cores in the RUNNING slot; PENDING -> onto a
     // running core's gated pending slot). Pop is sized to the shape's capacity exactly
     // as dispatch_shape sizes normal dispatch. Returns the number of blocks staged.
-    int32_t early_dispatch_shape(int32_t thread_idx, ResourceShape shape, CoreTracker::DispatchPhase phase);
+    int32_t
+    early_dispatch_shape(int32_t thread_idx, ResourceShape shape, CoreTracker::DispatchPhase phase, LaneMask &observed);
 
-    // One pass of "Phase 4" in the resolve_and_dispatch loop: IDLE-stage dispatch
-    // for MIX then (if no mix residual) AIC/AIV; then PENDING-stage dispatch with
-    // cross-thread idle gating. MIX is strictly prioritized — when mix residual is
-    // detected after MIX-IDLE, AIC/AIV are skipped for the whole pass but
-    // MIX-PENDING still runs.
-    //
-    // Forward-progress argument for AIC/AIV: skip_aic_aiv is sticky for the
-    // current pass only. The next loop iteration re-evaluates after Phase 1
-    // completion polling and the global MIX queue draining (here or on any
-    // peer thread). AIC/AIV starvation is therefore bounded by MIX throughput,
-    // not unbounded — once mix completes on at least one cluster, the next
-    // pass either drains the residual or admits AIC/AIV.
-    void dispatch_ready_tasks(
+    // Ready sync_start precedes regular ready work. Each pure placement samples
+    // the applicable MIX priority prefix and retains observed demand for this pass.
+    // Returns true when a sync-start drain or a failed requeue interrupts this pass.
+    bool dispatch_ready_tasks(
         int32_t thread_idx, CoreTracker &tracker, bool pmu_active, bool &made_progress, bool &try_pushed
     );
 
-    // Shared staging order for both dispatch sources (normal ready + speculative early):
-    // MIX strict priority, IDLE stage before PENDING stage, cross-thread idle gating
-    // (MIX-IDLE ▶ c/v-IDLE ▶ MIX-PEND ▶ c/v-PEND). `stage(shape, phase)` stages that
-    // shape+phase bucket for the source and returns true to STOP the pass (normal returns
-    // true when it enters drain mode; early always returns false). `residual_mix()` reports
-    // whether MIX work remains queued for the source (normal reads ready_queues[MIX], early
-    // reads early_dispatch_queues[MIX]). IDLE runs under PMU; PENDING is withheld under PMU.
+    // Shared MIX/idle/pending order. Pure stages filter physical lanes in their
+    // leaf queries; residual_mix() refreshes the prefix for peer-idle hints.
     template <typename StageFn, typename ResidualMixFn>
     void run_staging_order(int32_t thread_idx, bool pmu_active, StageFn &&stage, ResidualMixFn &&residual_mix);
 
@@ -479,29 +491,6 @@ private:
     // rationale and the safety argument against the drain worker.
     bool has_idle_in_other_threads(int32_t self_thread_idx, ResourceShape shape) const;
 
-    // True if mix tasks remain in the global MIX ready queue. Approximate —
-    // ChipReadyQueue::size() (see scheduler.h) snapshots its enqueue/dequeue
-    // positions with std::memory_order_relaxed and may interleave with concurrent
-    // push/pop. A stale read here causes at most one
-    // extra/missed AIC/AIV skip and self-corrects on the next loop iteration.
-    bool has_residual_mix() const { return sched_->ready_queues[static_cast<int32_t>(ResourceShape::MIX)].size() > 0; }
-
-    // Tier-0 analog of has_residual_mix for the ready sync_start lane: true if MIX
-    // sync_start cohorts remain queued, so the Tier-0 pass keeps MIX strict priority
-    // over its own AIC/AIV sync work. Same relaxed-size snapshot caveat.
-    bool has_residual_sync_mix() const {
-        return sched_->ready_sync_queues[static_cast<int32_t>(ResourceShape::MIX)].size() > 0;
-    }
-
-    // Early-dispatch analog of has_residual_mix: true if MIX early-dispatch candidates
-    // remain queued. has_residual_mix reads the normal MIX ready queue, which is empty
-    // whenever the Phase-4b early pass runs (it is gated on all ready_queues being
-    // empty), so early-dispatch MIX priority needs its own residual check against
-    // early_dispatch_queues[MIX]. Same relaxed-size snapshot caveat as has_residual_mix.
-    bool has_residual_early_mix() const {
-        return sched_->early_dispatch_queues[static_cast<int32_t>(ResourceShape::MIX)].size() > 0;
-    }
-
     // =========================================================================
     // Completion & drain (scheduler_completion.cpp)
     // =========================================================================
@@ -510,7 +499,7 @@ private:
         int32_t reg_task_id, int32_t reg_state, int32_t running_id, int32_t pending_id, bool pending_gated = false
     );
 
-    void complete_slot_task(
+    [[nodiscard]] bool complete_slot_task(
         ChipTaskSlotState &slot_state, int32_t expected_reg_task_id, SubtaskSlot subslot, int32_t thread_idx,
         int32_t core_id, Handshake *hank, int32_t &completed_this_turn
 #if SIMPLER_DFX
@@ -522,13 +511,13 @@ private:
     static void promote_pending_to_running(CoreExecState &core);
     static void clear_running_slot(CoreExecState &core);
 
-    void check_running_cores_for_completion(
+    [[nodiscard]] LoopAction check_running_cores_for_completion(
         int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
         bool &made_progress
     );
 
     bool enter_drain_mode(ChipTaskSlotState *slot_state, int32_t block_num);
-    int32_t count_global_available(ResourceShape shape, uint8_t core_mask, bool include_pending = false);
+    int32_t count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending = false);
     struct SyncStartStageResult {
         int32_t staged_blocks{0};
         int32_t running_cores{0};

@@ -17,7 +17,7 @@
  * that stall_detail_name() already plays for the stall sub-class.
  *
  * The switches key off the SIMPLER_ERROR_* macros rather than literals, so the code values
- * live in exactly one place (the per-runtime runtime_status.h). Include this header
+ * live in runtime_status/error_codes.h. Include this header
  * *after* that one; the #error below enforces it.
  *
  * Full triage steps per code: docs/troubleshooting/device-error-codes.md
@@ -58,6 +58,8 @@ static inline const char *error_name(int32_t code) {
         return "SCOPE_TASKS_OVERFLOW";
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "TENSORMAP_OVERFLOW";
+    case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
+        return "SUBMIT_CAPACITY_EXCEEDED";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "SCHEDULER_TIMEOUT";
     case SIMPLER_ERROR_ASYNC_COMPLETION_INVALID:
@@ -66,9 +68,15 @@ static inline const char *error_name(int32_t code) {
         return "ASYNC_WAIT_OVERFLOW";
     case SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED:
         return "ASYNC_REGISTRATION_FAILED";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
         return "READY_QUEUE_OVERFLOW";
+#ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
+    case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
+        return "KERNEL_INVALID_OUTPUT";
+    case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:
+        return "KERNEL_INDEX_OUT_OF_RANGE";
+    case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
+        return "KERNEL_NON_FINITE_VALUE";
 #endif
     default:
         return "unknown";
@@ -78,6 +86,14 @@ static inline const char *error_name(int32_t code) {
 // One-sentence meaning of a latched SIMPLER_ERROR_* code. Empty string for an uncovered code.
 static inline const char *error_desc(int32_t code) {
     switch (code) {
+#ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
+    case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
+        return "an AICore kernel rejected its output before publishing it";
+    case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:
+        return "an AICore kernel rejected an index outside its valid range";
+    case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
+        return "an AICore kernel rejected a non-finite value";
+#endif
     case SIMPLER_ERROR_NONE:
         return "no error";
     case SIMPLER_ERROR_SCOPE_DEADLOCK:
@@ -93,7 +109,8 @@ static inline const char *error_desc(int32_t code) {
                "representation capacity";
     case SIMPLER_ERROR_INVALID_ARGS:
         return "an orchestration API rejected its arguments (bad alloc_tensors info, illegal nested "
-               "scope, unknown task id in set_dependencies, or an CoreTaskArgs carrying an error flag)";
+               "scope, unknown task id in set_dependencies or in a get/set_tensor_data dependency, or "
+               "an CoreTaskArgs carrying an error flag)";
     case SIMPLER_ERROR_REQUIRE_SYNC_START_INVALID:
         return "require_sync_start() asked for more blocks than the target core type physically has, "
                "which can never be satisfied";
@@ -108,6 +125,9 @@ static inline const char *error_desc(int32_t code) {
                "first and latch SCOPE_DEADLOCK or FLOW_CONTROL_DEADLOCK)";
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "the tensormap could not reserve the entries required to register another task's outputs";
+    case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
+        return "a submission needed more of a fixed capacity than the run has: task slots, heap "
+               "bytes, the compact argument pools, or the Definition cache";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "the scheduler saw no forward progress within its timeout; the sub_class= line below "
                "carries the device-classified reason and locators";
@@ -119,10 +139,9 @@ static inline const char *error_desc(int32_t code) {
     case SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED:
         return "the scheduler received an async completion message of an illegal kind (runtime-internal; "
                "ASYNC_WAIT_OVERFLOW normally intercepts this first)";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
-        return "a scheduler ready queue rejected a task because it had no free slot";
-#endif
+        return "the graph requires more ready queue capacity than allowed at bind time, or a scheduler enqueue found "
+               "no free slot";
     default:
         return "";
     }
@@ -131,6 +150,13 @@ static inline const char *error_desc(int32_t code) {
 // What to do next about a latched SIMPLER_ERROR_* code. Empty string for an uncovered code.
 static inline const char *error_hint(int32_t code) {
     switch (code) {
+#ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
+    case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
+    case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:
+    case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
+        return "inspect the Kernel failure diagnostic for task/function/block/core; "
+               "check the reporting kernel and its input data";
+#endif
     case SIMPLER_ERROR_NONE:
         return "";
     case SIMPLER_ERROR_SCOPE_DEADLOCK:
@@ -167,6 +193,13 @@ static inline const char *error_hint(int32_t code) {
     case SIMPLER_ERROR_TENSORMAP_OVERFLOW:
         return "follow the preceding resource diagnostic: in HBG increase CHIP_TENSORMAP_POOL_SIZE "
                "or shrink the graph; in a reclaiming runtime also inspect entry-reclaim progress";
+    case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
+        return "read the preceding line for which capacity ran out. Task slots are a run-time knob: "
+               "raise runtime_env.ring_task_window. The Definition cache is not -- GRAPH_MAX_DEFINITIONS "
+               "is a compile-time constant (currently 16), so raising it means rebuilding the runtime; "
+               "the preceding line lists the keys already held, and near-identical keys mean a Config "
+               "field is varying when it should be fixed. Otherwise shrink the submitted boundary or its "
+               "sub-task outputs";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "read the sub_class= line below first, then follow the S1-S5 table in the doc; raise "
                "SIMPLER_SCHEDULER_TIMEOUT_MS to tell a true deadlock apart from a merely slow kernel";
@@ -176,24 +209,15 @@ static inline const char *error_hint(int32_t code) {
     case SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW:
         return "cut the number of in-flight async completions per task, and confirm the consumer side "
                "actually polls and retires them";
-#ifdef SIMPLER_ERROR_READY_QUEUE_OVERFLOW
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
-        return "ensure runtime_env.ring_task_window does not exceed the ready-queue capacity; otherwise keep the "
-               "device "
-               "log and report the scheduler queue-accounting bug";
-#endif
+        return "for a host bind failure, inspect the queue population against its capacity limit; "
+               "for a device enqueue failure, keep the scheduler queue and task diagnostics";
     default:
         return "";
     }
 }
 
-// At most one of the two codes is ever non-zero (orchestrator and scheduler each latch
-// their own, first-writer-wins). These two pick the latched one and name the field it
-// came from, so every failure site annotates the same way without repeating the choice.
-static inline int32_t latched_error_code(int32_t orch_error_code, int32_t sched_error_code) {
-    return orch_error_code != SIMPLER_ERROR_NONE ? orch_error_code : sched_error_code;
-}
-
+// Report the field selected by latched_error_code(), including when both carry a failure.
 static inline const char *latched_error_field(int32_t orch_error_code, int32_t sched_error_code) {
     return orch_error_code != SIMPLER_ERROR_NONE ? "orch_error_code" : "sched_error_code";
 }

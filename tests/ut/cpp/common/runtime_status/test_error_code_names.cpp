@@ -34,14 +34,30 @@ bool is_blank(const char *s) { return s == nullptr || s[0] == '\0'; }
 
 // Every runtime error code, including the ones no ST can provoke. 6 is retired and no longer
 // defined by any runtime's header.
+//
+// Include feature-specific codes when the selected runtime defines them.
 constexpr int32_t kAllRuntimeCodes[] = {
-    SIMPLER_ERROR_SCOPE_DEADLOCK,        SIMPLER_ERROR_HEAP_RING_DEADLOCK,
-    SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK, SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED,
-    SIMPLER_ERROR_INVALID_ARGS,          SIMPLER_ERROR_REQUIRE_SYNC_START_INVALID,
-    SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT,   SIMPLER_ERROR_EXPLICIT_ORCH_FATAL,
-    SIMPLER_ERROR_SCOPE_TASKS_OVERFLOW,  SIMPLER_ERROR_TENSORMAP_OVERFLOW,
-    SIMPLER_ERROR_SCHEDULER_TIMEOUT,     SIMPLER_ERROR_ASYNC_COMPLETION_INVALID,
-    SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW,   SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED,
+    SIMPLER_ERROR_SCOPE_DEADLOCK,
+    SIMPLER_ERROR_HEAP_RING_DEADLOCK,
+    SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK,
+    SIMPLER_ERROR_FANIN_CAPACITY_EXCEEDED,
+    SIMPLER_ERROR_INVALID_ARGS,
+    SIMPLER_ERROR_REQUIRE_SYNC_START_INVALID,
+    SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT,
+    SIMPLER_ERROR_EXPLICIT_ORCH_FATAL,
+    SIMPLER_ERROR_SCOPE_TASKS_OVERFLOW,
+    SIMPLER_ERROR_TENSORMAP_OVERFLOW,
+    SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED,
+    SIMPLER_ERROR_SCHEDULER_TIMEOUT,
+    SIMPLER_ERROR_ASYNC_COMPLETION_INVALID,
+    SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW,
+    SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED,
+    SIMPLER_ERROR_READY_QUEUE_OVERFLOW,
+#ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
+    SIMPLER_ERROR_KERNEL_INVALID_OUTPUT,
+    SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE,
+    SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE,
+#endif
 };
 
 TEST(RuntimeErrorNames, EveryCodeHasNameDescAndHint) {
@@ -69,15 +85,14 @@ TEST(RuntimeErrorNames, NoErrorIsNotAnError) {
 // An unrecognised code must be reported as such. Annotating it with a neighbouring code's
 // text would be worse than printing the bare number.
 TEST(RuntimeErrorNames, UnknownCodeFallsBack) {
-    for (int32_t code : {6, 12, 42, 99, 105, 9999, -1}) {
+    for (int32_t code : {6, 42, 99, 9999, -1}) {
         EXPECT_STREQ(error_name(code), "unknown") << "code " << code;
         EXPECT_TRUE(is_blank(error_desc(code))) << "code " << code;
         EXPECT_TRUE(is_blank(error_hint(code))) << "code " << code;
     }
 }
 
-// The orchestrator and the scheduler each latch into their own field, and at most one is
-// ever non-zero. The annotation has to name the field the code actually came from.
+// The status and its log annotation must select the same field, even when both are set.
 TEST(RuntimeErrorNames, LatchedCodePicksTheNonZeroField) {
     EXPECT_EQ(latched_error_code(SIMPLER_ERROR_SCOPE_DEADLOCK, SIMPLER_ERROR_NONE), SIMPLER_ERROR_SCOPE_DEADLOCK);
     EXPECT_STREQ(latched_error_field(SIMPLER_ERROR_SCOPE_DEADLOCK, SIMPLER_ERROR_NONE), "orch_error_code");
@@ -86,6 +101,16 @@ TEST(RuntimeErrorNames, LatchedCodePicksTheNonZeroField) {
     EXPECT_STREQ(latched_error_field(SIMPLER_ERROR_NONE, SIMPLER_ERROR_SCHEDULER_TIMEOUT), "sched_error_code");
 
     EXPECT_EQ(latched_error_code(SIMPLER_ERROR_NONE, SIMPLER_ERROR_NONE), SIMPLER_ERROR_NONE);
+}
+
+TEST(RuntimeErrorNames, StatusAndLogAgreeWhenBothFieldsAreSet) {
+    EXPECT_EQ(
+        latched_error_code(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), SIMPLER_ERROR_INVALID_ARGS
+    );
+    EXPECT_STREQ(latched_error_field(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), "orch_error_code");
+    EXPECT_EQ(runtime_status_from_error_codes(SIMPLER_ERROR_INVALID_ARGS, SIMPLER_ERROR_SCHEDULER_TIMEOUT), -5);
+    EXPECT_EQ(runtime_status_from_error_codes(0, SIMPLER_ERROR_READY_QUEUE_OVERFLOW), -104);
+    EXPECT_EQ(runtime_status_from_error_code(-104), -104);
 }
 
 // The stall sub-class already had a name table; keep it and the error table consistent so a

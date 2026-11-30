@@ -18,6 +18,7 @@
 #endif
 #include "common/core_type.h"
 #include "common/kernel_args.h"
+#include "common/aicore_runtime_packet.h"
 #include "common/chip_swimlane_profiling.h"
 
 #ifdef __DAV_VEC__
@@ -65,9 +66,7 @@ __attribute__((weak)) __aicore__ void set_chip_swimlane_aicore_head_slot(__gm__ 
 #ifdef ENABLE_TRACR
 [[block_local]] static __gm__ int64_t *s_tracr_aicore_buffer;
 
-__attribute__((weak)) __aicore__ void set_tracr_aicore_buffer(__gm__ int64_t *buf) {
-    s_tracr_aicore_buffer = buf;
-}
+__attribute__((weak)) __aicore__ void set_tracr_aicore_buffer(__gm__ int64_t *buf) { s_tracr_aicore_buffer = buf; }
 __attribute__((weak)) __aicore__ __gm__ int64_t *get_tracr_aicore_buffer() { return s_tracr_aicore_buffer; }
 #endif  // ENABLE_TRACR
 
@@ -100,7 +99,7 @@ extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, Co
  * GM read. The host builds that block after collector arming, which is what
  * makes these addresses this run's final ones.
  *
- * @param runtime_args Device address of this run's Runtime image
+ * @param runtime_args Device Runtime address, or zero for the inline descriptor
  * @param enable_profiling_flag Profiling umbrella bitmask for this run
  * @param ffts_base_addr FFTS base for cross-core sync inside user kernels
  * @param chip_swimlane_aicore_rotation_table Device address of the
@@ -110,11 +109,11 @@ extern __aicore__ void aicore_execute(__gm__ Runtime *runtime, int block_idx, Co
  */
 extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     uint64_t runtime_args, uint32_t enable_profiling_flag, uint64_t ffts_base_addr,
-    uint64_t chip_swimlane_aicore_rotation_table, uint64_t report_epoch,
-    uint64_t tracr_aicore_data_base
+    uint64_t chip_swimlane_aicore_rotation_table, uint64_t report_epoch, uint64_t tracr_aicore_data_base
 ) {
-    // Calculate block_idx for this core
 #ifdef __DAV_VEC__
+    // The first vector payload expects normal mask mode even if the previous launch used count mode.
+    set_mask_norm();
     block_idx = get_block_idx() * get_subblockdim() + get_subblockid() + get_block_num();
     core_type = CoreType::AIV;
 #else
@@ -175,5 +174,11 @@ extern "C" __global__ __aicore__ void KERNEL_ENTRY(aicore_kernel)(
     }
 #endif  // ENABLE_TRACR
 
-    aicore_execute(reinterpret_cast<__gm__ Runtime *>(runtime_args), block_idx, core_type);
+    auto *runtime = reinterpret_cast<__gm__ Runtime *>(runtime_args);
+    if (runtime == nullptr) {
+        const uint64_t base = static_cast<uint64_t>(get_para_base());
+        auto *packet = reinterpret_cast<__gm__ AicoreRuntimePacket *>(base);
+        runtime = reinterpret_cast<__gm__ Runtime *>(&packet->descriptor);
+    }
+    aicore_execute(runtime, block_idx, core_type);
 }

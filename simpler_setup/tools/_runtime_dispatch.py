@@ -24,6 +24,7 @@ from typing import Callable
 
 HBG_RUNTIME = "host_build_graph"
 TMR_RUNTIME = "tensormap_and_ringbuffer"
+CALENDAR_MODEL = "calendar"
 
 
 @dataclass(frozen=True)
@@ -97,18 +98,20 @@ def resolve_runtime(runtime_name, *, source="metadata.runtime"):
     )
 
 
-def get(runtime_name):
-    """The ``hbg`` or ``tmr`` package implementing the per-runtime DFX contract for ``runtime_name``.
+def get(runtime_name, scheduler_model=None):
+    """Select DFX behavior by TaskId runtime and, for A5, its calendar record model."""
+    runtime = resolve_runtime(runtime_name)
+    if scheduler_model is not None:
+        if runtime != HBG_RUNTIME or scheduler_model != CALENDAR_MODEL:
+            raise ValueError(f"invalid scheduler_model {scheduler_model!r} for runtime {runtime!r}")
+        from .hbg import calendar  # noqa: PLC0415
 
-    Imported lazily so this module carries no import-time dependency on either
-    runtime package, letting both runtime packages import back from here
-    (``normalize_task_id_int``) without a cycle.
-    """
-    if resolve_runtime(runtime_name) == HBG_RUNTIME:
-        from simpler_setup.tools import hbg  # noqa: PLC0415
+        return calendar
+    if runtime == HBG_RUNTIME:
+        from . import hbg  # noqa: PLC0415
 
         return hbg
-    from simpler_setup.tools import tmr  # noqa: PLC0415
+    from . import tmr  # noqa: PLC0415
 
     return tmr
 

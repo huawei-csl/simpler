@@ -145,11 +145,10 @@
  * when the manager can map it, and withheld entirely when it cannot.
  *
  * Lifecycle (the only correct teardown order):
- *   1. Derived::init() — on the success path, calls set_memory_context() to
- *      stash the alloc/reg/free callbacks, shm_dev/host pointers,
- *      shm_size and device_id on the base and bind the manager's memory
- *      operations to that region. If init aborts before that,
- *      start(tf) becomes a no-op (shm_host_ stays nullptr).
+ *   1. Derived::init() binds callbacks with null shared-memory pointers before
+ *      acquiring resources. A rollback guard owns every acquisition; only
+ *      after success does publish_shared_memory() make the collector startable.
+ *      Failed init returns an error after rollback, with shm_host_ still null.
  *   2. start(tf) — launches the mgmt thread(s), then the collector thread(s).
  *      Mgmt is started before collectors because mgmt is the only writer to
  *      the host ready queue shard(s) and collectors are their consumers.
@@ -230,6 +229,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <type_traits>
@@ -239,6 +239,7 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
+#include "host/aligned_allocation.h"
 #include "host/buffer_pool_manager.h"
 #include "host/chip_swimlane_runs.h"
 #include "host/profiling_copy.h"
@@ -274,18 +275,19 @@ using ProfUnregisterCallback = int (*)(void *dev_ptr, int device_id);
 using ProfFreeCallback = std::function<int(void *dev_ptr)>;
 
 // `default_host_shadow_register` was previously a free function; it has been
-// folded into `bind_manager_memory_context()` so its malloc'd shadow can
+// folded into `bind_manager_memory_context()` so its aligned host shadow can
 // be registered with the manager's `malloc_shadows_` set for
 // safe teardown via `clear_mappings()` / `release_all_owned()`. See
 // `ProfilerBase::bind_manager_memory_context()` for the inline definition.
 
 /**
+ * Registered allocations are unregistered before release; direct allocations
+ * carry their own registration state.
  * RAII scope guard for collector `init()` rollback. On destruction (without
  * `commit()`) it (1) calls `manager.release_all_owned(release_fn)` to free
- * every framework-tracked device allocation and malloc shadow, and (2)
+ * every framework-tracked device allocation and host shadow, and (2)
  * releases any extra direct dev_ptrs the collector added via `add_direct_ptr()`
- * (used for pointers the collector owns outside the framework — e.g. PMU
- * per-core `PmuAicoreRing` allocations on a5).
+ * for caller-owned allocations not transferred to the manager.
  *
  * Pattern:
  *   int Collector::init(...) {
@@ -308,45 +310,70 @@ class InitRollbackGuard {
 public:
     using ReleaseFn = std::function<int(void *)>;
 
-    InitRollbackGuard(Manager &manager, ReleaseFn release_fn) :
+    InitRollbackGuard(
+        Manager &manager, ReleaseFn release_fn, ProfUnregisterCallback unregister_fn = nullptr, int device_id = -1
+    ) :
         manager_(manager),
         release_fn_(std::move(release_fn)),
+        unregister_fn_(unregister_fn),
+        device_id_(device_id),
         committed_(false) {}
 
     ~InitRollbackGuard() {
         if (committed_) return;
-        for (void *p : direct_ptrs_) {
-            if (p != nullptr && release_fn_) {
-                // The status is observed, not discarded: a rollback that could
-                // not free what it allocated leaves memory held, and the
-                // manager's paired occupancy has to keep reflecting it.
-                if (int rc = release_fn_(p); rc != 0) manager_.note_release_failed(p, rc);
+        manager_.release_all_owned([this](void *p, bool registered) {
+            for (auto &entry : direct_ptrs_) {
+                if (entry.ptr == p) {
+                    entry.released = true;
+                    registered = registered || entry.registered;
+                }
             }
-        }
-        // Call release_all_owned unconditionally: it also frees malloc'd
-        // host shadows (via std::free, no callback needed). Gating on
-        // release_fn_ here would leak shadows if a collector ever passed
-        // an empty free_cb. Device-pointer release is gated inside the
-        // lambda instead.
-        manager_.release_all_owned([this](void *p) {
-            if (p != nullptr && release_fn_) {
-                if (int rc = release_fn_(p); rc != 0) manager_.note_release_failed(p, rc);
-            }
+            release(p, registered);
         });
+        for (const auto &entry : direct_ptrs_) {
+            if (!entry.released) release(entry.ptr, entry.registered);
+        }
     }
 
     InitRollbackGuard(const InitRollbackGuard &) = delete;
     InitRollbackGuard &operator=(const InitRollbackGuard &) = delete;
 
-    void add_direct_ptr(void *p) {
-        if (p != nullptr) direct_ptrs_.push_back(p);
+    void add_direct_ptr(void *p, bool registered = false) {
+        if (p == nullptr) return;
+        for (auto &entry : direct_ptrs_) {
+            if (entry.ptr == p) {
+                entry.registered = entry.registered || registered;
+                return;
+            }
+        }
+        try {
+            direct_ptrs_.push_back({p, registered, false});
+        } catch (...) {
+            release(p, registered);
+            throw;
+        }
     }
     void commit() { committed_ = true; }
 
 private:
+    struct DirectAllocation {
+        void *ptr;
+        bool registered;
+        bool released;
+    };
+
+    // The manager invokes this while holding its mapping lock. No manager
+    // ownership lookup or release claim is permitted from this callback.
+    void release(void *p, bool registered) {
+        if (p == nullptr) return;
+        (void)manager_.release_resource(p, registered, unregister_fn_, release_fn_, device_id_);
+    }
+
     Manager &manager_;
     ReleaseFn release_fn_;
-    std::vector<void *> direct_ptrs_;
+    ProfUnregisterCallback unregister_fn_;
+    int device_id_;
+    std::vector<DirectAllocation> direct_ptrs_;
     bool committed_;
 };
 
@@ -382,6 +409,82 @@ enum class EntryOutcome {
     kDelivered,  // in the host hand-off ring, on its way to the collector
     kRetry,      // neither acknowledged nor delivered
     kDropped,    // acknowledged and counted as lost; never reached a collector
+    /**
+     * The acknowledgement could not be decided, so this queue's consumer
+     * position is no longer known.
+     *
+     * Distinct from `kDropped` because the *queue* is now untrustworthy, not
+     * just this entry: the device may or may not consider the entry consumed,
+     * so neither serving it again nor skipping it is sound, and the per-queue
+     * consumed count must not advance -- a cut that completed on it would
+     * declare a boundary finished over an entry nobody has settled. The caller
+     * stops serving the queue and marks its cut unknown.
+     */
+    kOwnershipUnknown,
+};
+
+// What a consumer-index advance established. `kUnknown` is not a failure to
+// write — it is a failure to find out, which is why it may not be treated as
+// either outcome: re-delivering a consumed entry and dropping an unconsumed one
+// are both losses of exactly the kind this transport exists to prevent.
+enum class AckOutcome {
+    kConsumed,     // the device's head has advanced past this entry
+    kNotConsumed,  // the device's head is unchanged; the entry can be retried
+    kUnknown,      // neither could be established
+};
+
+/**
+ * What one attempt to read the producer's schema declaration established.
+ *
+ * `kFailed` is not `kUndeclared`. A transfer that did not happen says nothing
+ * about what the producer declared, and treating the two alike is what turns a
+ * momentary link failure into "this producer publishes no identity".
+ */
+enum class HandoffSchemaRead : int {
+    kFailed = -1,
+    kUndeclared = 0,
+    kDeclared = 1,
+};
+
+/**
+ * What this host knows about the producer's identity declaration.
+ *
+ * `kUnsettled` is the absence of a verdict, not a verdict: either no sample has
+ * been taken yet, or every sample so far failed. An entry may not be consumed
+ * in this state. Consuming one would have to guess, and the only available
+ * guess — "undeclared" — erases identity a current producer did supply, which
+ * turns a payload failure with a known owner into an unattributed one.
+ *
+ * The producer stamps its declaration before it publishes any entry, so a
+ * sample taken after an entry has been observed sees the stamp. That ordering
+ * is what makes `kUndeclared` mean a legacy producer rather than a host that
+ * looked too early.
+ */
+enum class HandoffTrust : uint8_t {
+    kUnsettled,
+    kDeclared,    // the producer declared the supported schema
+    kUndeclared,  // a post-publication read found no supported declaration
+    kUnreadable,  // the bounded read attempts were all refused by the link
+};
+
+/**
+ * What a `kDropped` hand-off was, for the owner that counts the loss.
+ *
+ * `identified` separates the two reasons a buffer is retired, which need
+ * different answers and must never be merged into one anonymous tally:
+ *
+ *  - the descriptor validated and the payload could not be read. The producer
+ *    published who it was and how many records it committed, so this loss
+ *    belongs to a known run and a known count.
+ *  - the descriptor itself did not validate. Nothing in it can be trusted —
+ *    including any run id it appears to carry — so this is a protocol failure
+ *    with no owner, and guessing one from whichever run is executing would be
+ *    the attribution error this whole mechanism exists to remove.
+ */
+template <typename Module>
+struct RetiredHandoff {
+    bool identified{false};
+    typename Module::ReadyBufferInfo info{};
 };
 
 // Unified mgmt-loop algorithms parameterized on Module's data-access traits.
@@ -394,6 +497,21 @@ struct ProfilerAlgorithms {
     using ReadyEntry = typename Module::ReadyEntry;
     using ReadyBufferInfo = typename Module::ReadyBufferInfo;
     using FreeQueue = typename Module::FreeQueue;
+
+    // Optional Module hook: a module whose entry carries identity is told
+    // whether this host may believe it, instead of reading a shared header
+    // field that one drain shard may be writing. A module without the overload
+    // takes the `long` form and is unchanged.
+    template <typename M = Module>
+    static auto resolve(void *shm, DataHeader *header, int q, const ReadyEntry &entry, bool identity_trusted, int)
+        -> decltype(M::resolve_entry(shm, header, q, entry, identity_trusted)) {
+        return M::resolve_entry(shm, header, q, entry, identity_trusted);
+    }
+    template <typename M = Module>
+    static auto resolve(void *shm, DataHeader *header, int q, const ReadyEntry &entry, bool, long)
+        -> decltype(M::resolve_entry(shm, header, q, entry)) {
+        return M::resolve_entry(shm, header, q, entry);
+    }
 
     // Read the entry at the head of the per-thread ready queue without
     // acknowledging it. Returns false if the queue is empty (or the device wrote
@@ -462,15 +580,81 @@ struct ProfilerAlgorithms {
     // entry stays unacknowledged and the next peek sees it again.
     template <typename Mgr>
     static bool ack_aicpu_entry(Mgr &mgr, DataHeader *header, int q) {
+        return ack_aicpu_entry_checked(mgr, header, q) == AckOutcome::kConsumed;
+    }
+
+    /**
+     * Advance this queue's consumer index, and on a failed write find out
+     * whether it actually landed.
+     *
+     * A failing `write_range_to_device` does not prove the device never saw the
+     * new head: the transfer can fail after the bytes are in place. Restoring
+     * the host shadow and retrying on that assumption would re-deliver an entry
+     * the device already considers consumed. So the device's own head is read
+     * back and compared against the only two values a single consumer can have
+     * produced:
+     *
+     *   old_head      — the write did not land; retrying this entry is correct
+     *   expected_head — the write did land; this entry is consumed, and the
+     *                   host shadow is brought forward to match
+     *   anything else — this queue is not in a state a single consumer can
+     *                   explain. Neither answer is safe, so the queue is left
+     *                   where it is and the caller is told it is unknown.
+     *
+     * The two-way reading holds only because each queue has exactly one
+     * consumer — its own drain shard — and nothing resets the index underneath
+     * it. A read-back that itself fails is `kUnknown` for the same reason: it
+     * decides nothing.
+     *
+     * On a platform whose host and device share the region there is no transfer
+     * to fail, so this path is unreachable there and the check costs nothing.
+     */
+    template <typename Mgr>
+    static AckOutcome ack_aicpu_entry_checked(Mgr &mgr, DataHeader *header, int q) {
         const uint32_t old_head = header->queue_heads[q];
-        header->queue_heads[q] = (old_head + 1) % Module::kReadyQueueSize;
+        const uint32_t expected_head = (old_head + 1) % Module::kReadyQueueSize;
+        header->queue_heads[q] = expected_head;
         wmb();
-        if (mgr.write_range_to_device(&header->queue_heads[q], sizeof(header->queue_heads[q])) != 0) {
-            header->queue_heads[q] = old_head;
-            LOG_ERROR("%s: failed to advance ready_queue head for thread %d", Module::kSubsystemName, q);
-            return false;
+        if (mgr.write_range_to_device(&header->queue_heads[q], sizeof(header->queue_heads[q])) == 0) {
+            return AckOutcome::kConsumed;
         }
-        return true;
+        LOG_ERROR("%s: failed to advance ready_queue head for thread %d", Module::kSubsystemName, q);
+
+        if (mgr.read_range_from_device(&header->queue_heads[q], sizeof(header->queue_heads[q])) != 0) {
+            // Cannot be decided either way. Leave the shadow where the failed
+            // write left it rather than asserting a value, and say so.
+            LOG_ERROR(
+                "%s: could not read back ready_queue head for thread %d; whether the entry was consumed is unknown",
+                Module::kSubsystemName, q
+            );
+            // Shadow deliberately left advanced. An undecidable acknowledgement
+            // has two possible repairs and only one of them is safe: serving
+            // the entry again would deliver and free a buffer the device may
+            // already have released, while skipping it costs one hand-off that
+            // the caller counts and reports. Losing a counted buffer beats
+            // delivering an uncounted one twice.
+            return AckOutcome::kUnknown;
+        }
+        rmb();
+        const uint32_t device_head = header->queue_heads[q];
+        if (device_head == old_head) {
+            header->queue_heads[q] = old_head;
+            return AckOutcome::kNotConsumed;
+        }
+        if (device_head == expected_head) {
+            LOG_WARN(
+                "%s: ready_queue head for thread %d had already advanced; the entry is consumed despite the write "
+                "failure",
+                Module::kSubsystemName, q
+            );
+            return AckOutcome::kConsumed;
+        }
+        LOG_ERROR(
+            "%s: ready_queue head for thread %d is %u, neither %u nor %u; this queue has no single-consumer reading",
+            Module::kSubsystemName, q, device_head, old_head, expected_head
+        );
+        header->queue_heads[q] = expected_head;
+        return AckOutcome::kUnknown;
     }
 
     // Refill the originating pool's free_queue from this drain shard's local
@@ -492,13 +676,18 @@ struct ProfilerAlgorithms {
     template <typename Mgr>
     static EntryOutcome process_entry(
         Mgr &mgr, DataHeader *header, int q, const ReadyEntry &entry, EntrySite<Module> *short_site_out,
-        bool retries_exhausted
+        bool retries_exhausted, RetiredHandoff<Module> *retired_out = nullptr, bool identity_trusted = false
     ) {
-        auto site_opt = Module::resolve_entry(mgr.shared_mem_host(), header, q, entry);
+        auto site_opt = resolve(mgr.shared_mem_host(), header, q, entry, identity_trusted, 0);
         if (!site_opt.has_value()) {
             // resolve_entry already logged which index failed to validate, and no
             // retry can make it validate.
-            if (!ack_aicpu_entry(mgr, header, q)) return EntryOutcome::kRetry;
+            const AckOutcome bad_entry_ack = ack_aicpu_entry_checked(mgr, header, q);
+            if (bad_entry_ack == AckOutcome::kNotConsumed) return EntryOutcome::kRetry;
+            if (bad_entry_ack == AckOutcome::kUnknown) {
+                if (retired_out != nullptr) *retired_out = RetiredHandoff<Module>{};
+                return EntryOutcome::kOwnershipUnknown;
+            }
             // The buffer pointer travelled in the same entry, so it is trustworthy
             // only as far as the manager can vouch for it, and never trustworthy
             // enough to publish into a device-visible free_queue for AICPU to
@@ -516,6 +705,9 @@ struct ProfilerAlgorithms {
                 "%s: retired an unresolvable ready entry on thread %d; its records are lost and its buffer %p is %s",
                 Module::kSubsystemName, q, dev_ptr, parked ? "parked until teardown" : "withheld from the pool"
             );
+            // Left unidentified on purpose: the fields that would name a run
+            // are in the descriptor that just failed to validate.
+            if (retired_out != nullptr) *retired_out = RetiredHandoff<Module>{};
             return EntryOutcome::kDropped;
         }
         auto &site = *site_opt;
@@ -525,7 +717,9 @@ struct ProfilerAlgorithms {
             // resolve_host_ptr already logged. Mappings are established when a
             // buffer is allocated, i.e. before the device can ever publish it,
             // so an unmappable buffer will not become mappable on a retry.
-            return retire_undeliverable_entry(mgr, header, q, site, "its device buffer is not mapped on this host");
+            return retire_undeliverable_entry(
+                mgr, header, q, site, "its device buffer is not mapped on this host", retired_out
+            );
         }
         // a5: pull buffer contents from device into the host shadow before
         // the collector reads `count` and `records[]`.
@@ -534,14 +728,33 @@ struct ProfilerAlgorithms {
                 "%s: failed to copy ready buffer from device (kind=%d, thread=%d)", Module::kSubsystemName, site.kind, q
             );
             if (!retries_exhausted) return EntryOutcome::kRetry;
-            return retire_undeliverable_entry(mgr, header, q, site, "its device buffer could not be copied to host");
+            return retire_undeliverable_entry(
+                mgr, header, q, site, "its device buffer could not be copied to host", retired_out
+            );
         }
 
         // The payload is in the host shadow, so the device's slot can go back.
         // Doing this before the copy would put a failure between the
         // acknowledgement and the delivery, which is exactly how a record gets
         // lost without anything counting it.
-        if (!ack_aicpu_entry(mgr, header, q)) return EntryOutcome::kRetry;
+        // Only a decided, unconsumed acknowledgement may be retried: retrying an
+        // undecided one would hand this buffer to the collector twice.
+        const AckOutcome ack = ack_aicpu_entry_checked(mgr, header, q);
+        if (ack == AckOutcome::kNotConsumed) return EntryOutcome::kRetry;
+        if (ack == AckOutcome::kUnknown) {
+            LOG_ERROR(
+                "%s: thread %d could not settle a ready buffer's acknowledgement; the queue is stopped and its cut is "
+                "unknown",
+                Module::kSubsystemName, q
+            );
+            // Identity is known, but the buffer's ownership is not: the device
+            // may still hold it. It is neither delivered nor returned to a
+            // device-visible free queue -- the manager's host-only retired pool
+            // keeps it until teardown.
+            (void)mgr.retire_unqueued_buffer(site.kind, site.info.dev_buffer_ptr, q);
+            if (retired_out != nullptr) *retired_out = RetiredHandoff<Module>{true, site.info};
+            return EntryOutcome::kOwnershipUnknown;
+        }
 
         // Drain-driven free_queue top-up. The drain shard that serves ready queue
         // q is the sole runtime writer of every free_queue that q's entries
@@ -682,9 +895,28 @@ private:
     // no room the manager's retired pool holds the buffer until teardown frees
     // it, exactly as a failed top-up does.
     template <typename Mgr>
-    static EntryOutcome
-    retire_undeliverable_entry(Mgr &mgr, DataHeader *header, int q, const EntrySite<Module> &site, const char *reason) {
-        if (!ack_aicpu_entry(mgr, header, q)) return EntryOutcome::kRetry;
+    static EntryOutcome retire_undeliverable_entry(
+        Mgr &mgr, DataHeader *header, int q, const EntrySite<Module> &site, const char *reason,
+        RetiredHandoff<Module> *retired_out = nullptr
+    ) {
+        const AckOutcome ack = ack_aicpu_entry_checked(mgr, header, q);
+        if (ack == AckOutcome::kNotConsumed) return EntryOutcome::kRetry;
+        // The descriptor validated, so this loss has an owner and a count even
+        // though its bytes never arrived.
+        if (retired_out != nullptr) *retired_out = RetiredHandoff<Module>{true, site.info};
+        if (ack == AckOutcome::kUnknown) {
+            // Settled once, here, and then the queue stops. Retrying instead
+            // would re-record this loss if the write did not land, and lose it
+            // entirely if it did -- the device would simply not show the entry
+            // again. The buffer's ownership is unproven either way, so it is
+            // withheld from the free queue rather than published into it.
+            LOG_ERROR(
+                "%s: thread %d could not settle an undeliverable entry's acknowledgement; the queue is stopped",
+                Module::kSubsystemName, q
+            );
+            (void)mgr.retire_unqueued_buffer(site.kind, site.info.dev_buffer_ptr, q);
+            return EntryOutcome::kOwnershipUnknown;
+        }
         LOG_ERROR(
             "%s: retired ready buffer %p (kind=%d, thread=%d) because %s; its records are lost and are part of this "
             "run's reconcile gap",
@@ -803,6 +1035,7 @@ public:
 
 private:
     friend Derived;
+    friend struct ProfilerBaseTestPeer;
     ProfilerBase() = default;
     ~ProfilerBase() = default;
 
@@ -855,10 +1088,14 @@ public:
         const ProfAllocCallback &alloc_cb, ProfRegisterCallback register_cb, const ProfFreeCallback &free_cb,
         std::function<int(void *, const void *, size_t)> copy_to_device,
         std::function<int(void *, const void *, size_t)> copy_from_device, void *shm_dev, void *shm_host,
-        size_t shm_size, int device_id
+        size_t shm_size, int device_id, ProfUnregisterCallback allocation_unregister_cb = nullptr
     ) {
+        // A new region carries a new producer's declaration, so nothing read
+        // from the previous one may be believed about this one.
+        reset_handoff_identity_trust();
         alloc_cb_ = alloc_cb;
         register_cb_ = register_cb;
+        allocation_unregister_cb_ = allocation_unregister_cb;
         free_cb_ = free_cb;
         copy_to_device_ = std::move(copy_to_device);
         copy_from_device_ = std::move(copy_from_device);
@@ -872,6 +1109,15 @@ public:
         bind_manager_memory_context();
     }
 
+    // Init has already bound the callbacks; publication cannot allocate or
+    // throw after the resource guard has committed.
+    void publish_shared_memory(void *shm_dev, void *shm_host, size_t shm_size) noexcept {
+        shm_dev_ = shm_dev;
+        shm_host_ = shm_host;
+        shm_size_ = shm_size;
+        manager_.publish_shared_memory(shm_dev, shm_host, shm_size);
+    }
+
     /**
      * Drop the stashed memory context. Called by Derived::finalize() so
      * that a subsequent start(tf) on a finalized collector becomes a no-op.
@@ -879,6 +1125,7 @@ public:
     void clear_memory_context() {
         alloc_cb_ = nullptr;
         register_cb_ = nullptr;
+        allocation_unregister_cb_ = nullptr;
         free_cb_ = nullptr;
         copy_to_device_ = nullptr;
         copy_from_device_ = nullptr;
@@ -891,15 +1138,15 @@ public:
 
     /**
      * Launch the mgmt + collector threads. If shm_host_ is nullptr (Derived's
-     * init() aborted before set_memory_context, or finalize() has cleared
+     * init() did not publish shared memory, or finalize() has cleared
      * the context) this is a no-op.
      *
      * Order matters: mgmt is started before collectors because mgmt is the only
      * writer to the host ready queue shards and collectors are the consumers. The
      * register slot defaults to identity on the SVM path (copy_to_device_
-     * is null) or to a host-shadow malloc lambda on the non-SVM path
+     * is null) or to a host-shadow allocation lambda on the non-SVM path
      * (copy_to_device_ installed) — so BufferPoolManager always has a
-     * valid reg path. The host-shadow lambda registers each malloc'd
+     * valid reg path. The host-shadow lambda registers each allocated
      * shadow with `manager_.add_malloc_shadow()` so teardown can free
      * exactly the framework-owned shadows and leave HAL mappings alone.
      */
@@ -947,36 +1194,52 @@ public:
         // queues rely on.
         const int n = shard_count_;
 
-        mgmt_running_.store(true, std::memory_order_release);
-        mgmt_drain_threads_.reserve(n);
-        for (int i = 0; i < n; i++) {
-            if (thread_factory) {
-                mgmt_drain_threads_.push_back(thread_factory([this, i, n]() {
-                    mgmt_drain_loop(i, n);
-                }));
-            } else {
-                mgmt_drain_threads_.emplace_back(&ProfilerBase::mgmt_drain_loop, this, i, n);
+        try {
+            drain_device_queues_on_stop_.store(true, std::memory_order_relaxed);
+            mgmt_drain_threads_.reserve(n);
+            collector_threads_.reserve(n);
+            mgmt_running_.store(true, std::memory_order_release);
+            for (int i = 0; i < n; i++) {
+                if (thread_factory) {
+                    mgmt_drain_threads_.push_back(thread_factory([this, i, n]() {
+                        mgmt_drain_loop(i, n);
+                    }));
+                } else {
+                    mgmt_drain_threads_.emplace_back(&ProfilerBase::mgmt_drain_loop, this, i, n);
+                }
             }
-        }
-        if (thread_factory) {
-            mgmt_replenish_thread_ = thread_factory([this]() {
-                mgmt_replenish_loop();
-            });
-        } else {
-            mgmt_replenish_thread_ = std::thread(&ProfilerBase::mgmt_replenish_loop, this);
-        }
+            if (thread_factory) {
+                mgmt_replenish_thread_ = thread_factory([this]() {
+                    mgmt_replenish_loop();
+                });
+            } else {
+                mgmt_replenish_thread_ = std::thread(&ProfilerBase::mgmt_replenish_loop, this);
+            }
 
-        collector_threads_.reserve(n);
-        for (int i = 0; i < n; i++) {
-            if (thread_factory) {
-                collector_threads_.push_back(thread_factory([this, i]() {
-                    poll_and_collect_loop(i);
-                }));
-            } else {
-                collector_threads_.emplace_back(&ProfilerBase::poll_and_collect_loop, this, i);
+            for (int i = 0; i < n; i++) {
+                if (thread_factory) {
+                    collector_threads_.push_back(thread_factory([this, i]() {
+                        poll_and_collect_loop(i);
+                    }));
+                } else {
+                    collector_threads_.emplace_back(&ProfilerBase::poll_and_collect_loop, this, i);
+                }
             }
+        } catch (...) {
+            // Missing collector shards cannot consume a final device-queue drain.
+            stop(false);
+            throw;
         }
     }
+
+    /**
+     * Whether `start()` has spawned this collector's threads.
+     *
+     * The same test `start()` itself uses for idempotence, exposed so a derived
+     * collector can refuse a configuration change that would resize storage its
+     * running threads already read.
+     */
+    bool collector_threads_started() const { return !collector_threads_.empty(); }
 
     /**
      * Drain to a quiescent point without retiring the threads. On return the
@@ -987,7 +1250,6 @@ public:
      * Precondition: the device-side producers have stopped. A drain worker
      * reports its shard quiescent after one full sweep that found nothing, so a
      * producer still writing could push a record in behind that report.
-     * Callers already satisfy this — the run is drained before teardown.
      *
      * Idempotent, and a no-op before start() or after stop(). Like stop(), it
      * waits without a deadline: a wedged worker hangs the caller here exactly
@@ -1009,18 +1271,22 @@ public:
     }
 
     /**
-     * Stop the drain/replenish mgmt threads, drain whatever the drain side
-     * pushes during its final pass, and join the collector. Idempotent. Caller
-     * is guaranteed on return that mgmt's device-side ringbuffer and the
-     * host-side ready queue shard(s) are empty and Derived::on_buffer_collected
-     * has been called for every entry that was in either queue. Framework-owned
-     * buffers are NOT freed here — Derived's finalize() must do that.
+     * Stop the drain/replenish mgmt threads and join the collector. A proven
+     * producer stop permits a final device-queue drain; without that proof,
+     * only entries already handed to host collectors are finished. Idempotent. Caller
+     * is guaranteed on return that host readers have exited. With a final drain
+     * requested and device producers stopped, mgmt's device-side ringbuffer and the host-side ready
+     * queue shard(s) are empty and Derived::on_buffer_collected has been called
+     * for every entry that was in either queue. Host-thread exit does not prove
+     * producer completion. Framework-owned buffers are NOT freed here —
+     * Derived's finalize() must do that.
      *
      * Order matters: stop+join mgmt first so its final-drain pass is fully
      * landed in the host shards BEFORE we tell poll to exit. Otherwise mgmt's
      * last batch has no consumer.
      */
-    void stop() {
+    void stop(bool drain_device_queues = true) {
+        drain_device_queues_on_stop_.store(drain_device_queues, std::memory_order_relaxed);
         mgmt_running_.store(false, std::memory_order_release);
         for (auto &thread : mgmt_drain_threads_) {
             if (thread.joinable()) {
@@ -1039,6 +1305,12 @@ public:
             }
         }
         collector_threads_.clear();
+    }
+
+    /** Host readers are joined and a confirmed reset invalidated device backing. */
+    void abandon_memory_after_device_reset() {
+        manager_.release_all_owned([](void *) {});
+        clear_memory_context();
     }
 
     Manager &manager() { return manager_; }
@@ -1101,9 +1373,9 @@ protected:
 
     /**
      * Name what the drain path lost, so a reconcile gap is attributable instead
-     * of anonymous. Derived::reconcile_counters() is the only caller: the read
-     * consumes the count, which is what makes each run report its own rather
-     * than the collector's cumulative total across a resident lifetime.
+     * of anonymous. Reconciliation or an unproven ordinary close consumes the
+     * host-only count before the next run starts, so a report names this run's
+     * losses rather than the collector's cumulative total.
      */
     void report_drain_drops() {
         const uint64_t dropped = drain_dropped_buffers_.exchange(0, std::memory_order_relaxed);
@@ -1116,34 +1388,167 @@ protected:
         );
     }
 
+    /**
+     * Count one retired hand-off, and tell the collector whose it was.
+     *
+     * The cumulative scalar is kept because the single-run reconcile path still
+     * consumes it; it is a tally, not an attribution, and nothing reads it as
+     * one. The hook beside it is what carries the identity the descriptor
+     * published, so a collector that retains runs can charge the loss to the
+     * run that produced it instead of to whichever run happens to close next.
+     *
+     * Called on the drain thread, before `note_buffer_retired` advances the
+     * per-queue consumed count: a cut must not be able to complete over a loss
+     * that is not yet on the books.
+     */
+    /**
+     * Stop serving a queue whose consumer position could not be settled, and
+     * make every cut over it report unknown instead of reached.
+     *
+     * `consumed_total_[q]` is deliberately NOT advanced: a cut's target is a
+     * consumed count, so advancing it here would let the boundary complete over
+     * an entry nobody settled. Marking the queue's cut state failed is the
+     * existing way to say "this queue's stage one is unknown and is never
+     * satisfied by default", which both reports the gap and keeps quiesce from
+     * waiting on a queue that can no longer progress.
+     */
+    void quarantine_queue(int q) {
+        if (q < 0 || static_cast<size_t>(q) >= kMaxCutQueues) return;
+        if (queue_ownership_unknown_[static_cast<size_t>(q)]) return;
+        queue_ownership_unknown_[static_cast<size_t>(q)] = true;
+        LOG_ERROR(
+            "%s: ready queue %d is stopped; its consumer position is unknown and every cut over it reports unknown",
+            Derived::kSubsystemName, q
+        );
+        // Only slots this owner may write: a Published slot it has not yet
+        // captured. A Free or Reserved slot belongs to the arming side until it
+        // publishes, and writing one would race the initialize-then-publish
+        // protocol. Cuts armed later need no write here -- the capture in
+        // `run_drain_boundary` consults the flag directly.
+        for (size_t slot = 0; slot < kMaxCutSlots; slot++) {
+            CutSlot &s = cut_slots_[slot];
+            if (s.state.load(std::memory_order_acquire) != static_cast<int>(CutState::Published)) continue;
+            s.qstate[static_cast<size_t>(q)].store(2, std::memory_order_release);
+        }
+    }
+
+    /**
+     * Settle whether this transport's identity fields may be believed.
+     *
+     * Called by whichever shard is holding an entry it is about to consume, and
+     * only then. That is the ordering the answer depends on: the producer
+     * stamps its declaration before publishing anything, so a device read
+     * issued after an entry has been observed cannot miss a stamp that entry
+     * came after. A sample taken before the producer initialized would answer
+     * "undeclared" about a producer that declares, which is why no sweep
+     * samples ahead of its first entry.
+     *
+     * Any shard may settle it; the mutex serializes the device read and the
+     * single word of shared shadow it lands in, so that word still has one
+     * writer at a time and no reader of it runs concurrently. The verdict is
+     * published with release and read with acquire, so a shard that skips the
+     * read because a sibling already settled it sees everything that read
+     * established.
+     *
+     * A refused read leaves the answer `kUnsettled` -- the caller must leave
+     * its entry on the queue -- for a bounded number of attempts, after which
+     * the link is declared unable to answer and entries are consumed without
+     * identity rather than never consumed at all.
+     */
+    HandoffTrust settle_handoff_trust(DataHeader *header) {
+        HandoffTrust settled = handoff_trust_.load(std::memory_order_acquire);
+        if (settled != HandoffTrust::kUnsettled) return settled;
+        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        // A sibling may have settled it while this shard waited for the lock.
+        settled = handoff_trust_.load(std::memory_order_relaxed);
+        if (settled != HandoffTrust::kUnsettled) return settled;
+        switch (schema_refresh(header, 0)) {
+        case HandoffSchemaRead::kDeclared:
+            settled = HandoffTrust::kDeclared;
+            break;
+        case HandoffSchemaRead::kUndeclared:
+            settled = HandoffTrust::kUndeclared;
+            break;
+        case HandoffSchemaRead::kFailed:
+            if (++handoff_schema_attempts_ < kMaxSchemaReadAttempts) return HandoffTrust::kUnsettled;
+            LOG_ERROR(
+                "%s: the producer's identity declaration could not be read in %u attempts; hand-offs from here on "
+                "carry no identity",
+                Module::kSubsystemName, kMaxSchemaReadAttempts
+            );
+            settled = HandoffTrust::kUnreadable;
+            break;
+        }
+        handoff_trust_.store(settled, std::memory_order_release);
+        return settled;
+    }
+
+    /** The settled verdict, or `kUnsettled` while no entry has forced one. */
+    HandoffTrust handoff_trust() const { return handoff_trust_.load(std::memory_order_acquire); }
+
+    template <typename M = Module, typename Mgr = Manager>
+    auto schema_refresh(DataHeader *header, int) -> decltype(M::refresh_handoff_schema(std::declval<Mgr &>(), header)) {
+        return M::refresh_handoff_schema(manager_, header);
+    }
+    template <typename M = Module>
+    HandoffSchemaRead schema_refresh(DataHeader *, long) {
+        return HandoffSchemaRead::kDeclared;  // nothing to confirm
+    }
+
+    void note_handoff_retired(const RetiredHandoff<Module> &retired) {
+        drain_dropped_buffers_.fetch_add(1, std::memory_order_relaxed);
+        forward_retired(retired, 0);
+    }
+
+    // Optional Derived hook. A collector that does not define it gets the
+    // `long` overload and no behaviour change, so the profilers that do not
+    // retain runs are untouched — the same overload-rank trick the device
+    // engine uses for its optional module hooks.
+    template <typename D = Derived>
+    auto forward_retired(const RetiredHandoff<Module> &retired, int)
+        -> decltype(std::declval<D &>().on_handoff_retired(retired), void()) {
+        static_cast<Derived *>(this)->on_handoff_retired(retired);
+    }
+    template <typename D = Derived>
+    void forward_retired(const RetiredHandoff<Module> &, long) {}
+
+    /** Forget a previous region's declaration. Called with the new context. */
+    void reset_handoff_identity_trust() {
+        std::lock_guard<std::mutex> lk(handoff_schema_mu_);
+        handoff_schema_attempts_ = 0;
+        handoff_trust_.store(HandoffTrust::kUnsettled, std::memory_order_release);
+    }
+
     void bind_manager_memory_context() {
         MemoryOps ops;
         ops.alloc = alloc_cb_;
         ops.free_ = free_cb_;
+        ops.unregister_ = allocation_unregister_cb_;
+        ops.registration_requires_unregister = register_cb_ != nullptr;
         if (register_cb_ != nullptr) {
             ops.reg = register_cb_;
         } else if (copy_to_device_) {
             // Non-SVM platform: host-shadow allocate + copy zeros to device.
-            // Capture `this` so the malloc'd shadow can be registered as
+            // Capture `this` so the aligned host shadow can be registered as
             // framework-owned via the manager.
             auto copy_to_device = copy_to_device_;
             ops.reg = [this,
                        copy_to_device](void *dev_ptr, size_t size, int /*device_id*/, void **host_ptr_out) -> int {
                 if (host_ptr_out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-                void *host_ptr = std::malloc(size);
+                void *host_ptr = simpler::platform::aligned_host_alloc(size);
                 if (host_ptr == nullptr) {
                     *host_ptr_out = nullptr;
                     return PTO_RUNTIME_ERR_INTERNAL;
                 }
+                std::unique_ptr<void, decltype(&std::free)> shadow(host_ptr, &std::free);
                 std::memset(host_ptr, 0, size);
                 int rc = copy_to_device(dev_ptr, host_ptr, size);
                 if (rc != 0) {
-                    std::free(host_ptr);
                     *host_ptr_out = nullptr;
                     return rc;
                 }
                 manager_.add_malloc_shadow(host_ptr);
-                *host_ptr_out = host_ptr;
+                *host_ptr_out = shadow.release();
                 return 0;
             };
         } else {
@@ -1172,12 +1577,14 @@ protected:
     int shard_count_{Manager::kMaxCollectorShards};
     bool thread_num_set_{false};
 
-    // Memory context stashed by Derived::init() via set_memory_context().
+    // Callbacks bound before acquisition; shared memory published after success.
     // Derived may read these from finalize() / alloc helpers via the
     // inherited names. ProfilerBase owns the lifetime: Derived must call
     // clear_memory_context() in finalize() to drop them.
     ProfAllocCallback alloc_cb_{nullptr};
     ProfRegisterCallback register_cb_{nullptr};
+    // Used only for allocation-failure cleanup; finalize uses its current callbacks.
+    ProfUnregisterCallback allocation_unregister_cb_{nullptr};
     ProfFreeCallback free_cb_{nullptr};
     // copy_to_device_ / copy_from_device_ are set by non-SVM platforms
     // (a5) to profiling_copy_* wrappers; left null by SVM platforms (a2a3)
@@ -1200,20 +1607,7 @@ protected:
      */
     void release_one_buffer(void *dev_ptr, ProfUnregisterCallback unregister_cb, const ProfFreeCallback &free_cb) {
         if (dev_ptr == nullptr) return;
-        void *release_ptr = nullptr;
-        if (!manager_.claim_release_pointer(dev_ptr, &release_ptr)) return;
-        if (unregister_cb != nullptr) {
-            int rc = unregister_cb(release_ptr, device_id_);
-            if (rc != 0) {
-                LOG_ERROR("halHostUnregister failed for dev_ptr %p: %d", release_ptr, rc);
-            }
-        }
-        if (free_cb) {
-            // A release that does not report success leaves memory held, so the
-            // manager's paired occupancy keeps counting it rather than treating
-            // an emptied mapping table as proof.
-            if (int rc = free_cb(release_ptr); rc != 0) manager_.note_release_failed(release_ptr, rc);
-        }
+        (void)manager_.release_allocation(dev_ptr, unregister_cb, free_cb);
     }
 
     /**
@@ -1225,7 +1619,7 @@ protected:
      *     installs the halHostRegister mapping; host_ptr is the
      *     identity-mapped view of the same memory.
      *   - non-SVM platform (a5):   `copy_to_device_` is installed →
-     *     malloc a paired host shadow, zero it, push the zeros to the
+     *     allocate an aligned host shadow, zero it, push the zeros to the
      *     device side. The host shadow lives until BufferPoolManager teardown
      *     via `clear_mappings()` or `release_all_owned()`.
      *   - SVM platform (a2a3 sim): `register_cb_` null AND `copy_to_device_`
@@ -1239,47 +1633,75 @@ protected:
      * region and any per-instance buffers, replacing the per-arch ad-hoc
      * branch trees they used to carry.
      */
-    void *alloc_paired_buffer(size_t size, void **host_ptr_out) {
+    void *alloc_paired_buffer(size_t size, void **host_ptr_out, int *error_out = nullptr) {
+        if (error_out != nullptr) *error_out = PTO_RUNTIME_ERR_INTERNAL;
         if (host_ptr_out == nullptr) return nullptr;
         *host_ptr_out = nullptr;
         if (!alloc_cb_) return nullptr;
 
-        void *dev_ptr = alloc_cb_(size);
+        void *dev_ptr = alloc_device_buffer(size);
         if (dev_ptr == nullptr) return nullptr;
-
-        void *host_ptr = nullptr;
-        if (register_cb_ != nullptr) {
-            int rc = register_cb_(dev_ptr, size, device_id_, &host_ptr);
-            if (rc != 0 || host_ptr == nullptr) {
-                LOG_ERROR("ProfilerBase::alloc_paired_buffer: register_cb_ failed: %d", rc);
-                release_unregistered_buffer(dev_ptr);
-                return nullptr;
+        auto rollback = [&] {
+            (void)manager_.release_allocation(dev_ptr, allocation_unregister_cb_, free_cb_);
+            manager_.forget_allocation(dev_ptr);
+        };
+        try {
+            void *host_ptr = dev_ptr;
+            if (register_cb_ != nullptr) {
+                const int rc = register_cb_(dev_ptr, size, device_id_, &host_ptr);
+                if (rc == 0) manager_.mark_registered(dev_ptr);
+                if (rc != 0 || host_ptr == nullptr) {
+                    if (error_out != nullptr && rc != 0) *error_out = rc;
+                    rollback();
+                    return nullptr;
+                }
+            } else if (copy_to_device_) {
+                host_ptr = simpler::platform::aligned_host_alloc(size);
+                if (host_ptr == nullptr) {
+                    rollback();
+                    return nullptr;
+                }
+                std::unique_ptr<void, decltype(&std::free)> shadow(host_ptr, &std::free);
+                std::memset(host_ptr, 0, size);
+                const int rc = copy_to_device_(dev_ptr, host_ptr, size);
+                if (rc != 0) {
+                    if (error_out != nullptr) *error_out = rc;
+                    rollback();
+                    return nullptr;
+                }
+                manager_.add_malloc_shadow(host_ptr);
+                host_ptr = shadow.release();
             }
-        } else if (copy_to_device_) {
-            // Non-SVM: malloc + zero + push to device.
-            host_ptr = std::malloc(size);
-            if (host_ptr == nullptr) {
-                LOG_ERROR("ProfilerBase::alloc_paired_buffer: host shadow alloc failed for %zu bytes", size);
-                release_unregistered_buffer(dev_ptr);
-                return nullptr;
-            }
-            std::memset(host_ptr, 0, size);
-            int rc = copy_to_device_(dev_ptr, host_ptr, size);
-            if (rc != 0) {
-                LOG_ERROR("ProfilerBase::alloc_paired_buffer: copy_to_device failed: %d", rc);
-                std::free(host_ptr);
-                release_unregistered_buffer(dev_ptr);
-                return nullptr;
-            }
-            manager_.add_malloc_shadow(host_ptr);
-        } else {
-            // SVM: identity-map.
-            host_ptr = dev_ptr;
+            manager_.publish_host_view(dev_ptr, host_ptr, register_cb_ != nullptr);
+            *host_ptr_out = host_ptr;
+            if (error_out != nullptr) *error_out = 0;
+            return dev_ptr;
+        } catch (...) {
+            rollback();
+            throw;
         }
+    }
 
-        *host_ptr_out = host_ptr;
-        manager_.register_mapping(dev_ptr, host_ptr);
-        return dev_ptr;
+    void *alloc_device_buffer(size_t size) {
+        void *p = alloc_cb_ ? alloc_cb_(size) : nullptr;
+        if (p != nullptr) {
+            try {
+                manager_.register_device_allocation(p);
+            } catch (...) {
+                release_unregistered_buffer(p);
+                throw;
+            }
+        }
+        return p;
+    }
+
+    bool validate_release_callbacks(ProfUnregisterCallback unregister_cb, const ProfFreeCallback &free_cb) {
+        if (!free_cb || (manager_.has_registered_resources() && unregister_cb == nullptr)) {
+            manager_.note_release_failed(shm_dev_, PTO_RUNTIME_ERR_INTERNAL);
+            LOG_ERROR("Collector finalize requires the current release and registration callbacks");
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -1299,6 +1721,70 @@ protected:
         if (rc != 0) manager_.note_release_failed(dev_ptr, rc);
     }
 
+    /**
+     * Allocate a buffer the collector owns outside the manager's mapping
+     * table, together with whatever host view this platform gives it.
+     *
+     * The pairing is `alloc_paired_buffer`'s, and for the same reason: an
+     * allocation's host readability is a property of how it was mapped, never
+     * of which platform it is on. What differs is ownership. `alloc_paired_buffer`
+     * registers the mapping with the buffer pool, whose teardown then frees the
+     * pointer — and a per-run terminal bank is released only on a proof about
+     * the device that no teardown can make, so this keeps the pointer out of
+     * that table and leaves the release to its owner.
+     *
+     * `*host_out` is the address the host may dereference, and is null on a
+     * platform that mirrors by copying: there is no host view of that memory,
+     * and a reader has to go through `copy_from_device`. No host shadow is
+     * allocated here; a caller that needs host storage brings its own.
+     */
+    void *alloc_unmanaged_paired_buffer(size_t size, void **host_out) {
+        if (host_out == nullptr) return nullptr;
+        *host_out = nullptr;
+        if (!alloc_cb_ || size == 0) return nullptr;
+
+        void *dev_ptr = alloc_cb_(size);
+        if (dev_ptr == nullptr) return nullptr;
+
+        if (register_cb_ != nullptr) {
+            void *host_ptr = nullptr;
+            const int rc = register_cb_(dev_ptr, size, device_id_, &host_ptr);
+            if (rc != 0 || host_ptr == nullptr) {
+                LOG_ERROR("ProfilerBase::alloc_unmanaged_paired_buffer: register_cb_ failed: %d", rc);
+                release_unregistered_buffer(dev_ptr);
+                return nullptr;
+            }
+            *host_out = host_ptr;
+        } else if (!copy_from_device_) {
+            // Neither a registration step nor a copy shim: this platform's
+            // device memory is the host's own, so the allocation is already
+            // the host view of itself.
+            *host_out = dev_ptr;
+        }
+        return dev_ptr;
+    }
+
+    /**
+     * Take down the host mapping `alloc_unmanaged_paired_buffer` installed,
+     * before its memory is released.
+     *
+     * Separate from the free so that each outcome is recordable on its own:
+     * an unregister that succeeded and a free that then failed leave the
+     * memory held with no mapping, and a retry must not unregister a second
+     * time. Returns 0 when there is no mapping to take down, because then
+     * there is nothing this step could fail at.
+     */
+    int unmap_unmanaged_paired_buffer(void *dev_ptr, ProfUnregisterCallback unregister_cb) {
+        if (dev_ptr == nullptr) return -1;
+        if (register_cb_ == nullptr) return 0;
+        // Registration exists even when its teardown callback has not yet
+        // arrived from finalize. Keep the mapped allocation until it does.
+        if (unregister_cb == nullptr) return -1;
+        const int rc = unregister_cb(dev_ptr, device_id_);
+        if (rc != 0) LOG_ERROR("halHostUnregister failed for dev_ptr %p: %d", dev_ptr, rc);
+        return rc;
+    }
+
     // -------------------------------------------------------------------------
     // Cross-run transport cut
     // -------------------------------------------------------------------------
@@ -1316,7 +1802,10 @@ protected:
     // written unless a run has been retained, so the five other profilers
     // pay one relaxed load per sweep and nothing else.
 
-    static constexpr size_t kMaxCutSlots = 2;
+    // A module that retains more than the shared default declares its own
+    // ceiling; every other module keeps two and is not recompiled into a
+    // different shape by this.
+    static constexpr size_t kMaxCutSlots = profiling_common::ProfilerModuleMaxCutSlots<Module>::value;
     static constexpr size_t kMaxCutQueues = static_cast<size_t>(PLATFORM_MAX_AICPU_THREADS);
 
     /**
@@ -1354,8 +1843,14 @@ protected:
      * later question about the cut is asked against that value, because an ack
      * for a *different* request says nothing about this capture.
      *
-     * The caller must be holding the run's execution claim: the capture reads
-     * `queue_tails[q]`, which is stable only while no producer is running.
+     * The caller must arm at or after the owning run's device completion. A
+     * successor may already be producing into the same queues by the time the
+     * capture happens, and that is sound rather than merely tolerated: a ready
+     * queue is FIFO, so every entry this run will publish was queued before any
+     * of the successor's. Successor traffic in `queue_tails[q]` can only enlarge
+     * the target, never let this run's cut complete with one of its own entries
+     * still outstanding. What the capture may not precede is this run's own
+     * completion, which is what makes its tail final.
      */
     int cut_arm(uint64_t *request_out) {
         if (request_out == nullptr) return -1;
@@ -1526,6 +2021,100 @@ protected:
     /** A transport counter ran out of headroom; no cut can be trusted after this. */
     bool cut_counters_exhausted() const { return cut_counter_exhausted_.load(std::memory_order_acquire); }
 
+    struct TransportFailureSnapshot {
+        struct Shard {
+            uint64_t capture_ack{0};
+            uint64_t control_ack{0};
+            uint64_t pushed{0};
+            uint64_t processed{0};
+            uint64_t watermark{0};
+            uint8_t stage1{0};
+        };
+        struct Queue {
+            uint64_t consumed{0};
+            uint8_t state{0};
+        };
+        std::array<Shard, Manager::kMaxCollectorShards> shards{};
+        std::array<Queue, kMaxCutQueues> queues{};
+        uint64_t capture_request{0};
+        uint64_t control_epoch{0};
+        int shard_count{0};
+        int queue_count{0};
+        int cut_state{-1};
+        bool exhausted{false};
+    };
+
+    /**
+     * Failure evidence only: these acquire loads are a mixed-time observation,
+     * never a completion proof. Dimensions are fixed before workers start.
+     * No device read, plain cut target or worker-owned container is inspected.
+     */
+    TransportFailureSnapshot transport_failure_snapshot(int slot) const noexcept {
+        TransportFailureSnapshot out;
+        out.shard_count = std::max(0, std::min(shard_count_, Manager::kMaxCollectorShards));
+        out.queue_count = std::max(0, std::min(queue_count_, static_cast<int>(kMaxCutQueues)));
+        out.capture_request = cut_request_.load(std::memory_order_acquire);
+        out.control_epoch = control_epoch_.load(std::memory_order_acquire);
+        out.exhausted = cut_counter_exhausted_.load(std::memory_order_acquire);
+        const CutSlot *cut = slot >= 0 && static_cast<size_t>(slot) < kMaxCutSlots ? &cut_slots_[slot] : nullptr;
+        if (cut != nullptr) out.cut_state = cut->state.load(std::memory_order_acquire);
+        for (int i = 0; i < out.shard_count; i++) {
+            auto &shard = out.shards[i];
+            shard.capture_ack = cut_ack_[i].load(std::memory_order_acquire);
+            shard.control_ack = control_acked_[i].load(std::memory_order_acquire);
+            shard.pushed = pushed_total_[i].load(std::memory_order_acquire);
+            shard.processed = ring_processed_[i].load(std::memory_order_acquire);
+            if (cut != nullptr) {
+                shard.stage1 = cut->stage1[i].load(std::memory_order_acquire);
+                shard.watermark = cut->push_watermark[i].load(std::memory_order_acquire);
+            }
+        }
+        for (int q = 0; q < out.queue_count; q++) {
+            out.queues[q].consumed = consumed_total_[q].load(std::memory_order_acquire);
+            if (cut != nullptr) out.queues[q].state = cut->qstate[q].load(std::memory_order_acquire);
+        }
+        return out;
+    }
+
+    /** Bounded failure-only output; a logger failure cannot replace the original error. */
+    void log_transport_failure(
+        const char *reason, uint64_t run_epoch, int slot, uint64_t cut_request, uint64_t reference_request
+    ) const noexcept {
+        try {
+            const auto snapshot = transport_failure_snapshot(slot);
+            LOG_ERROR(
+                "%s transport failure: reason=%s run=%llu cut=%d request=%llu capture_now=%llu "
+                "reference_request=%llu control_now=%llu state=%d exhausted=%d shards=%d queues=%d "
+                "mixed_time=1 (diagnostic only)",
+                Module::kSubsystemName, reason, static_cast<unsigned long long>(run_epoch), slot,
+                static_cast<unsigned long long>(cut_request), static_cast<unsigned long long>(snapshot.capture_request),
+                static_cast<unsigned long long>(reference_request),
+                static_cast<unsigned long long>(snapshot.control_epoch), snapshot.cut_state, snapshot.exhausted ? 1 : 0,
+                snapshot.shard_count, snapshot.queue_count
+            );
+            for (int i = 0; i < snapshot.shard_count; i++) {
+                const auto &shard = snapshot.shards[i];
+                LOG_ERROR(
+                    "%s transport shard: run=%llu cut=%d shard=%d capture_ack=%llu control_ack=%llu "
+                    "stage1=%u pushed=%llu watermark=%llu processed=%llu",
+                    Module::kSubsystemName, static_cast<unsigned long long>(run_epoch), slot, i,
+                    static_cast<unsigned long long>(shard.capture_ack),
+                    static_cast<unsigned long long>(shard.control_ack), static_cast<unsigned>(shard.stage1),
+                    static_cast<unsigned long long>(shard.pushed), static_cast<unsigned long long>(shard.watermark),
+                    static_cast<unsigned long long>(shard.processed)
+                );
+            }
+            for (int q = 0; q < snapshot.queue_count; q++) {
+                LOG_ERROR(
+                    "%s transport queue: run=%llu cut=%d queue=%d state=%u consumed=%llu", Module::kSubsystemName,
+                    static_cast<unsigned long long>(run_epoch), slot, q,
+                    static_cast<unsigned>(snapshot.queues[q].state),
+                    static_cast<unsigned long long>(snapshot.queues[q].consumed)
+                );
+            }
+        } catch (...) {}
+    }
+
     /**
      * Publish a reference-release request and wait for every collector shard.
      *
@@ -1534,7 +2123,8 @@ protected:
      * the caller marked an epoch non-admitting. Returns false on timeout, and a
      * false return is never permission to free: the caller quarantines.
      */
-    bool request_run_reference_release(int timeout_ms) {
+    bool request_run_reference_release(int timeout_ms, uint64_t *request_out = nullptr) {
+        if (request_out != nullptr) *request_out = 0;
         // One requester at a time. Two overlapping requests would each wait for
         // their own epoch value while a shard, which only ever adopts the
         // newest, could skip the older one entirely — so the older waiter would
@@ -1545,6 +2135,7 @@ protected:
             return false;
         }
         const uint64_t epoch = control_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (request_out != nullptr) *request_out = epoch;
         manager_.notify_ready_waiters();
         std::unique_lock<std::mutex> wait_lk(cut_mu_);
         return cut_cv_.wait_for(wait_lk, std::chrono::milliseconds(timeout_ms), [this, epoch] {
@@ -1603,6 +2194,11 @@ private:
         }
     }
 
+    /**
+     * One drain shard: sweep its queues while the collector runs, then make a
+     * final pass over them. Both passes gate every entry on the same settled
+     * identity verdict.
+     */
     void mgmt_drain_loop(int queue_start, int queue_stride) {
         DataHeader *header = Module::header_from_shm(manager_.shared_mem_host());
         using Alg = ProfilerAlgorithms<Module>;
@@ -1621,7 +2217,7 @@ private:
         // budget.
         std::vector<std::chrono::steady_clock::time_point> stalled_since(static_cast<size_t>(queue_count_));
 
-        while (mgmt_running_.load(std::memory_order_relaxed)) {
+        while (mgmt_running_.load(std::memory_order_acquire)) {
             // An ack covers only a sweep that starts after this epoch is observed.
             const uint64_t requested = drain_quiesce_epoch_.load(std::memory_order_acquire);
             // `found_any` gates quiescence — it means a queue still holds an entry
@@ -1639,16 +2235,32 @@ private:
                 // one whose last outcome was a retry, so a busy sibling can never
                 // hide a pending request.
                 run_drain_boundary(header, queue_start, queue_stride);
+                if (queue_ownership_unknown_[static_cast<size_t>(q)]) continue;
                 ReadyEntry entry;
                 int served = 0;
                 const int quantum = drain_quantum_.load(std::memory_order_relaxed);
-                while (Alg::try_peek_aicpu_entry(manager_, header, q, entry, true)) {
+                while (mgmt_running_.load(std::memory_order_acquire) &&
+                       Alg::try_peek_aicpu_entry(manager_, header, q, entry, true)) {
+                    // Settled with an entry already in hand, never ahead of
+                    // one: that is what makes a "no declaration" answer a fact
+                    // about the producer rather than about when this shard
+                    // happened to look.
+                    const HandoffTrust trust = settle_handoff_trust(header);
+                    if (trust == HandoffTrust::kUnsettled) {
+                        // The entry stays at the head and keeps the queue live.
+                        // Only a bounded number of refused reads can land here.
+                        found_any = true;
+                        break;
+                    }
                     // A null free_queue is the "nothing to retry" sentinel;
                     // process_entry only writes this on a short top-up.
                     EntrySite<Module> short_site{};
                     auto &since = stalled_since[static_cast<size_t>(q)];
                     const bool exhausted = entry_retries_exhausted(since);
-                    const EntryOutcome outcome = Alg::process_entry(manager_, header, q, entry, &short_site, exhausted);
+                    RetiredHandoff<Module> retired;
+                    const EntryOutcome outcome = Alg::process_entry(
+                        manager_, header, q, entry, &short_site, exhausted, &retired, trust == HandoffTrust::kDeclared
+                    );
                     if (outcome == EntryOutcome::kRetry) {
                         if (since == std::chrono::steady_clock::time_point{}) {
                             since = std::chrono::steady_clock::now();
@@ -1666,11 +2278,23 @@ private:
                         // to the next queue rather than spinning on it.
                         break;
                     }
+                    if (outcome == EntryOutcome::kOwnershipUnknown) {
+                        // Settled exactly once, then the queue stops. The
+                        // consumed count stays where it is on purpose.
+                        note_handoff_retired(retired);
+                        quarantine_queue(q);
+                        retired_or_delivered = true;
+                        break;
+                    }
                     found_any = true;
                     retired_or_delivered = true;
                     since = std::chrono::steady_clock::time_point{};
                     if (outcome == EntryOutcome::kDropped) {
-                        drain_dropped_buffers_.fetch_add(1, std::memory_order_relaxed);
+                        // Before `note_buffer_retired`, which advances the
+                        // per-queue consumed count a cut completes on: a loss
+                        // has to be on the books before the boundary it falls
+                        // inside can be declared finished.
+                        note_handoff_retired(retired);
                         note_buffer_retired(q);
                     } else {
                         note_buffer_delivered(q, queue_start);
@@ -1713,12 +2337,29 @@ private:
             }
         }
 
+        if (!drain_device_queues_on_stop_.load(std::memory_order_relaxed)) return;
         for (int q = queue_start; q < queue_count_; q += queue_stride) {
+            if (static_cast<size_t>(q) < kMaxCutQueues && queue_ownership_unknown_[static_cast<size_t>(q)]) {
+                // Already stopped, and the final drain cannot re-establish where
+                // the device's consumer index is any more than the sweep could.
+                continue;
+            }
             ReadyEntry entry;
             auto since = std::chrono::steady_clock::time_point{};
             while (Alg::try_peek_aicpu_entry(manager_, header, q, entry, true)) {
+                // Same gate as the sweep, and for the same reason: the last
+                // entry of a run is as entitled to its identity as the first,
+                // and this pass may be the first time any shard sees one.
+                const HandoffTrust trust = settle_handoff_trust(header);
+                if (trust == HandoffTrust::kUnsettled) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    continue;
+                }
                 const bool exhausted = entry_retries_exhausted(since);
-                const EntryOutcome outcome = Alg::process_entry(manager_, header, q, entry, nullptr, exhausted);
+                RetiredHandoff<Module> retired;
+                const EntryOutcome outcome = Alg::process_entry(
+                    manager_, header, q, entry, nullptr, exhausted, &retired, trust == HandoffTrust::kDeclared
+                );
                 if (outcome == EntryOutcome::kRetry) {
                     // Past the budget the acknowledgement write is what is
                     // failing; leave the queue alone rather than retrying a dead
@@ -1734,8 +2375,13 @@ private:
                     continue;
                 }
                 since = std::chrono::steady_clock::time_point{};
+                if (outcome == EntryOutcome::kOwnershipUnknown) {
+                    note_handoff_retired(retired);
+                    quarantine_queue(q);
+                    break;
+                }
                 if (outcome == EntryOutcome::kDropped) {
-                    drain_dropped_buffers_.fetch_add(1, std::memory_order_relaxed);
+                    note_handoff_retired(retired);
                 }
             }
         }
@@ -1793,6 +2439,16 @@ private:
             if (s.state.load(std::memory_order_acquire) != static_cast<int>(CutState::Published)) continue;
             for (int q = queue_start; q < queue_count_ && static_cast<size_t>(q) < kMaxCutQueues; q += queue_stride) {
                 if (s.qstate[static_cast<size_t>(q)].load(std::memory_order_relaxed) != 0) continue;
+                if (queue_ownership_unknown_[static_cast<size_t>(q)]) {
+                    // Applied while this cut is captured, not after it is
+                    // published. `cut_arm` resets qstate to zero, so a cut armed
+                    // after the queue stopped would otherwise capture a target
+                    // its consumed count already meets -- head==tail on a queue
+                    // nobody drains -- reach stage one, and be read as a cut
+                    // with no failed queues.
+                    s.qstate[static_cast<size_t>(q)].store(2, std::memory_order_release);
+                    continue;
+                }
                 uint32_t tail = 0;
                 uint32_t head = 0;
                 if (!capture_run_queue(header, q, &head, &tail)) {
@@ -2071,6 +2727,7 @@ private:
     std::vector<std::thread> mgmt_drain_threads_;
     std::thread mgmt_replenish_thread_;
     std::atomic<bool> mgmt_running_{false};
+    std::atomic<bool> drain_device_queues_on_stop_{true};
 
     // Written by every drain shard, read once per run by reconcile_counters().
     std::atomic<uint64_t> drain_dropped_buffers_{0};
@@ -2094,6 +2751,34 @@ private:
     std::array<CutSlot, kMaxCutSlots> cut_slots_{};
     std::atomic<uint64_t> cut_request_{0};
     std::array<std::atomic<uint64_t>, Manager::kMaxCollectorShards> cut_ack_{};
+    /**
+     * Queues whose consumer position is no longer known.
+     *
+     * Set when an acknowledgement could not be decided. From then on the queue
+     * is not peeked -- the device may or may not consider its head entry
+     * consumed, so both serving it again and skipping it can lose or duplicate
+     * a record -- and every cut that spans it is marked unknown rather than
+     * satisfied, which is what keeps a run from sealing as if the boundary had
+     * been reached.
+     *
+     * One entry per ready queue and each queue has exactly one drain owner, so
+     * this needs no synchronisation beyond that ownership. It is never cleared:
+     * nothing in this teardown-bound path can re-establish where the device's
+     * consumer index is.
+     */
+    std::array<bool, kMaxCutQueues> queue_ownership_unknown_{};
+    /**
+     * This region's settled identity verdict, and the exclusion that produced
+     * it. The mutex serializes the device read and the one shared-shadow word
+     * it lands in; `handoff_schema_attempts_` is the bound on how long a link
+     * that refuses the read may keep entries waiting, and is guarded by it.
+     * Both are reset with the region they describe, because a new region
+     * carries a new producer's declaration.
+     */
+    static constexpr unsigned kMaxSchemaReadAttempts = 8;
+    std::mutex handoff_schema_mu_;
+    unsigned handoff_schema_attempts_{0};
+    std::atomic<HandoffTrust> handoff_trust_{HandoffTrust::kUnsettled};
     std::array<std::atomic<uint64_t>, kMaxCutQueues> consumed_total_{};
     std::array<std::atomic<uint64_t>, Manager::kMaxCollectorShards> pushed_total_{};
     std::array<std::atomic<uint64_t>, Manager::kMaxCollectorShards> ring_processed_{};

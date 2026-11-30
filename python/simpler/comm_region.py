@@ -43,6 +43,7 @@ from .comm_endpoints import (
     EndpointRecord,
     EndpointRegistry,
     EndpointResolveError,
+    EndpointResolveReason,
     MemberAttachmentPlan,
     RegionLayoutSpec,
     RegionPartPlan,
@@ -325,6 +326,7 @@ class RefusalReason(str, Enum):
     UNSUPPORTED_BACKEND_KIND = "UNSUPPORTED_BACKEND_KIND"
     UNSUPPORTED_ATTACHMENT = "UNSUPPORTED_ATTACHMENT"
     REGISTRY_MISMATCH = "REGISTRY_MISMATCH"
+    MPI_SESSION_UNAVAILABLE = "MPI_SESSION_UNAVAILABLE"
 
 
 class MaterializationError(RuntimeError):
@@ -490,6 +492,31 @@ class RegionInstanceRegistry:
         if instance._data_plane_error is None:
             instance._data_plane_error = error
 
+    def record_data_plane_failure_by_allocation_identity(
+        self,
+        run_scope: object,
+        session_instance_id: bytes,
+        transaction_id: int,
+        error: BaseException,
+    ) -> None:
+        session = bytes(session_instance_id)
+        transaction = int(transaction_id)
+        matches: list[RegionInstance] = []
+        for instance in self._iter_run(run_scope):
+            try:
+                identity = instance._allocation_identity
+            except MaterializationError:
+                continue
+            if identity == (session, transaction):
+                matches.append(instance)
+        if not matches:
+            raise MaterializationError("no region instance for allocation identity")
+        if len(matches) > 1:
+            raise MaterializationError("duplicate region instances for allocation identity")
+        instance = matches[0]
+        if instance._data_plane_error is None:
+            instance._data_plane_error = error
+
     def _iter_run(self, run_scope: Any) -> tuple[RegionInstance, ...]:
         return tuple(instance for key, instance in self._instances.items() if self._run_scopes[key] is run_scope)
 
@@ -549,6 +576,16 @@ class RegionInstance:
     @property
     def provider_resource_id(self) -> int:
         return int(self._provider_resource_id)
+
+    @property
+    def _allocation_identity(self) -> tuple[bytes, int]:
+        session = self._delegated_session_instance_id
+        if not isinstance(session, (bytes, bytearray)) or len(bytes(session)) != _SESSION_INSTANCE_ID_BYTES:
+            raise MaterializationError("region allocation identity is incomplete")
+        transaction_id = self._delegated_transaction_id
+        if type(transaction_id) is not int or transaction_id < 1 or transaction_id > _UINT64_MAX:
+            raise MaterializationError("region allocation identity is incomplete")
+        return bytes(session), int(transaction_id)
 
     @property
     def data_plane_error(self) -> BaseException | None:
@@ -1003,6 +1040,7 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                 )
             request = _delegated_allocate_request(shape, ctx.plan, ctx.layout, session_instance_id, transaction_id)
             staged = encode_request(request, staged_capacity=max(ALLOCATE_REQUEST_HARD_CEILING, ALLOCATE_REPLY_BYTES))
+            _validate_registry_matches_worker(ctx)
             raw_reply = dispatcher(memoryview(staged))
             if isinstance(raw_reply, (bytes, bytearray, memoryview)):
                 reply_payload = raw_reply
@@ -1014,7 +1052,6 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
             try:
                 if outcome.result is None or outcome.payload_view is None or outcome.counter_view is None:
                     raise MaterializationError("delegated ALLOCATED reply is missing result or local views")
-                _validate_registry_matches_worker(ctx)
                 validate_committed_region_allocation(
                     ctx.plan,
                     spec,
@@ -1035,6 +1072,7 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
             payload_lease = None
             counter_lease = None
             try:
+                _validate_registry_matches_worker(ctx)
                 payload_lease = ctx.worker._import_region_part_lease(
                     instance.worker_id,
                     instance._provider_resource_id,
@@ -1069,6 +1107,7 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                     RegionPartKind.COUNTER, counter_desc, counter_lease
                 )
                 counter_lease = None
+                _validate_registry_matches_worker(ctx)
             except BaseException as primary:
                 cleanup_errors: list[BaseException] = []
                 if counter_lease is not None:
@@ -1298,6 +1337,24 @@ def _validate_registry_matches_worker(ctx: MaterializationContext) -> None:
             RefusalReason.REGISTRY_MISMATCH,
             "Region materialization requires a registry from the current worker endpoint epoch",
         )
+    validator = getattr(ctx.worker, "_validate_endpoint_registry", None)
+    if callable(validator):
+        try:
+            members = (
+                tuple(ctx.registry._record_for(identity) for identity in ctx.plan.ordered_members)
+                if isinstance(ctx.plan, BackendPlan)
+                else ()
+            )
+            validator(ctx.registry, members)
+        except EndpointResolveError as error:
+            reason = (
+                RefusalReason.MPI_SESSION_UNAVAILABLE
+                if error.reason is EndpointResolveReason.MPI_SESSION_UNAVAILABLE
+                else RefusalReason.REGISTRY_MISMATCH
+            )
+            raise MaterializationRefusal(reason, str(error)) from error
+        except ValueError as error:
+            raise MaterializationRefusal(RefusalReason.REGISTRY_MISMATCH, str(error)) from error
 
 
 def _validate_part(part: RegionPartPlan, provider: EndpointRecord, consumer: EndpointRecord) -> None:

@@ -12,8 +12,42 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include "common/chip_swimlane_extension.h"
+#include "common/launch_entry_args.h"
+#include "host/scheduler_notifications.h"
+
+/**
+ * The arena bank selected for each pooled device region of one run.
+ *
+ * Each region is selected from its own declaration: a runtime may share its
+ * heap while still delivering a per-run image. A missing kind keeps zero,
+ * which is the only bank a context without that region can name.
+ */
+struct RegionBanks {
+    uint32_t heap;
+    uint32_t sm;
+    uint32_t image;
+};
+
+using HostCalendarCacheFactory = std::shared_ptr<void> (*)();
+
+// Borrowed source views, valid through stage_launch_metadata; the platform
+// captures values and never takes ownership of the source containers.
+struct HostMetadataRegion {
+    void *device_target;
+    const void *host_source;
+    size_t bytes;
+    // Onboard RTS delivers this snapshot to AICPU for Program and Kernel launches.
+    bool execution_image{false};
+    uint64_t mutable_prefix_bytes{UINT64_MAX};
+    const HbgImageReference *image_references{nullptr};
+    size_t reference_count{0};
+};
 
 /**
  * Host API function pointers for device memory operations.
@@ -82,15 +116,29 @@ struct HostApiOps {
     // caller owns the layout inside both and the offsets it hands to the device
     // are its own. Grow-only retention: a request that fits the retained
     // capacity reuses it, a larger one replaces it, both are released at Worker
-    // finalization. `alignment` must be a power of two, and the device block is
-    // aligned to it and zeroed when (re)allocated, so a region no upload has
-    // covered reads as zero rather than as a stale object. Lets every
-    // submission of one run reference a device-resident Definition instead of
-    // carrying a full copy. Execution storage needs no counterpart here — it is
-    // the tail of the outer Graph task's own heap allocation. Returns 0 on
-    // success.
-    int (*acquire_graph_definition_block)(
-        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **staging_out
+    // finalization. `alignment` must be a power of two and the returned base
+    // carries it, so a recorder may build its objects straight into the block at
+    // the offsets it claims. Host memory only: a Definition's bytes reach the
+    // device inside the run's AICPU launch package, so nothing here allocates,
+    // uploads or frees device storage. Growth preserves the bytes already in
+    // the block, because the recorders' objects are already in its prefix by
+    // the time a bind knows the run's total. Execution storage needs no
+    // counterpart here — it is the tail of the outer Graph task's own heap
+    // allocation. Returns 0 on success.
+    int (*acquire_graph_staging)(
+        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out
+    );
+    // Take this run's packed Definition section into whatever carrier this
+    // platform delivers it by, and report which one that is. Onboard it is the
+    // AICPU launch package RTS copies with the launch, and `base_out` is 0
+    // because that section's address is each reading thread's own; in simulation
+    // it is a run-owned host snapshot whose address `base_out` returns. No
+    // device allocation, upload or free is involved on either, and no runtime
+    // keeps a device copy of a Definition. Returns 0 on success; a length the
+    // carrier cannot represent is refused here, before any submission.
+    int (*publish_graph_section)(
+        void *runner_ctx, uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out,
+        uint64_t *base_out
     );
     // The retained host staging block as it stands, without allocating or growing:
     // {nullptr, 0} until a run has acquired one. A bind reads it before
@@ -98,34 +146,19 @@ struct HostApiOps {
     // into it — the run's total is not known until every recording has ended, so
     // the capacity on offer is whatever the previous bind left behind.
     void (*get_graph_definition_staging)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
-    // Runner-owned storage for one pipeline slot's device-side scheduler state,
-    // both sides of it: `device_out` receives the device block the scheduler
-    // reads and `host_out` the block the caller builds that state in before the
-    // single H2D that ships it. Both are aligned to `alignment` (a power of
-    // two) with at least `bytes` usable behind them, and the caller owns every
-    // offset inside them. Both are the aligned base rather than the allocation
-    // it sits in; nothing here hands out a pointer a free would take.
-    //
-    // Grow-only retention per slot: a request that fits the retained capacity
-    // reuses it, a larger one replaces it, and both sides are released at Worker
-    // finalization. Neither block is cleared here — the caller re-initializes
-    // and re-uploads the whole range it uses on every run, so a retained block
-    // carries nothing between runs.
-    //
-    // Reuse is the slot's, never a run's: the caller acquires during its bind,
-    // and a slot admits one run at a time, so the storage a bind receives was
-    // last used by a run of the same slot that has already released its
-    // bindings. A runner that cannot accept a run refuses this outright rather
-    // than handing back storage whose previous device writer was never proven
-    // stopped. Returns 0 on success.
-    //
-    // This table is internal to one build: it carries no version and callers
-    // index it by member, so the platform library and every runtime library
-    // that reads it are compiled and installed together. Adding an entry here
-    // therefore needs no compatibility handling and offers none.
+    // The bind builds scheduler state at host_out for publication to device_out.
+    // Both bases satisfy alignment and cover bytes. Onboard retains slot-local
+    // host staging and selects shared device scratch for serialized execution,
+    // or a distinct readback target when this run collects scheduler profiling.
     int (*acquire_scheduler_state_storage)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
     );
+    // Records which device-side scheduler a bind selected, so a caller can
+    // observe the choice after the run. The runtime publishes the same value
+    // into its own launch descriptor, but that field is cleared when the run
+    // releases its bindings; the runner's copy is what outlives the run.
+    // Called only where a selection is published, never where one is cleared.
+    void (*record_scheduler_runtime_mode)(void *runner_ctx, uint32_t pipeline_slot, uint32_t mode);
     // Runner-owned host mirror of the runtime shared memory, one retained buffer
     // per pipeline slot: the block a host-side orchestrator (host_build_graph)
     // writes its shared-memory image into before the bounded H2D ships the live
@@ -153,12 +186,13 @@ struct HostApiOps {
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out
     );
     // Commit the three pooled regions (GM heap, runtime shared memory, and
-    // prebuilt runtime arena) of the arena bank selected by this run, as three
-    // independent device allocations. `runtime_arena_size == 0` skips the
-    // third region. Idempotent on identical sizes; returns 0 on success, -1 on
-    // allocation failure.
+    // prebuilt runtime arena) into the bank each one selects, as independent
+    // device allocations. `runtime_arena_size == 0` skips the third region.
+    // Idempotent on identical sizes; returns 0 on success, -1 on allocation
+    // failure.
     int (*setup_static_arena)(
-        void *runner_ctx, uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size
+        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
+        size_t runtime_arena_size
     );
     // Return the per-Worker pooled pointer for the GM heap / runtime shared
     // memory / prebuilt runtime arena. setup_static_arena must have already
@@ -169,7 +203,7 @@ struct HostApiOps {
     // The runtime-arena region exists only when setup_static_arena was invoked
     // with runtime_arena_size > 0; otherwise acquire_pooled_runtime_arena
     // returns nullptr.
-    void *(*acquire_pooled_gm_heap)(void *runner_ctx, uint32_t arena_bank);
+    void *(*acquire_pooled_gm_heap)(void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank);
     void *(*acquire_pooled_gm_sm)(void *runner_ctx, uint32_t arena_bank);
     void *(*acquire_pooled_runtime_arena)(void *runner_ctx, uint32_t arena_bank);
     // Prebuilt runtime-arena image cache (trb): look up a previously built
@@ -205,19 +239,25 @@ struct HostApiOps {
     // chip-swimlane level, `producer_wants_records` carries the producer's own
     // (a runtime knob the platform does not read).
     uint32_t (*get_chip_swimlane_level)(void *runner_ctx);
+    int (*get_pmu_enabled)(void *runner_ctx);
     void *(*host_phase_pool_arm)(void *runner_ctx, uint32_t pipeline_slot, int producer_wants_records);
     void (*host_phase_pool_finish)(
         void *runner_ctx, uint32_t pipeline_slot, uint64_t submitted_tasks, uint64_t invocation_id
     );
+    // One host-side JSON section this run produced. `run_epoch` is the
+    // publication's identity: a retaining collector keeps one bucket per open
+    // run and the section goes into this run's, because a predecessor publishes
+    // after its successor has been admitted and no shared slot belongs to
+    // either of them then.
     bool (*publish_chip_swimlane_extension)(
-        void *runner_ctx, ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
+        void *runner_ctx, uint64_t run_epoch, ChipSwimlaneExtensionSection section, const char *json_value,
+        size_t json_size
     );
-    // This run's device-published result payload, or nullptr when the run
-    // published none. The platform holds one region per pipeline slot and never
-    // interprets the bytes — the layout is the runtime's own. `run_epoch` is the
-    // epoch the caller's run was given: a region still carrying an earlier run's
-    // epoch reads as absent, so a predecessor's payload cannot be returned as
-    // this run's. See common/device_run_result.h for why the region exists and
+    // This live call's device-published result payload, or nullptr when absent
+    // or unpublished for its own `run_epoch`. The platform retains a call's
+    // result across pipeline-slot reuse; another epoch's payload is not this
+    // call's result. The platform validates the common result header, while
+    // the payload layout belongs to the runtime. See common/device_run_result.h
     // for what "absent" does and does not mean.
     const void *(*get_run_result)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, size_t *bytes_out);
     // Declare which caller device allocations this run produces. Taken from the orchestration
@@ -237,6 +277,35 @@ struct HostApiOps {
     // input has no declared producer and stays readable. Zero for a runner with no such
     // allocation, no other declaring run, or no table at all.
     int (*caller_device_span_written_by_other_run)(void *runner_ctx, uint64_t run_id, uint64_t addr, uint64_t bytes);
+    // Appending entries preserves existing offsets. All providers and consumers
+    // must be built with the same table definition; null fallback applies only
+    // to optional callbacks zero-initialized within that definition. An older,
+    // shorter binary table cannot safely expose these fields.
+    // Host-only runtime scratch, isolated by pipeline slot and released with
+    // the slot's retained mirrors. No pointer in this object travels to device.
+    std::shared_ptr<void> (*get_orchestration_scratch)(void *runner_ctx, uint32_t pipeline_slot);
+    void (*set_orchestration_scratch)(void *runner_ctx, uint32_t pipeline_slot, std::shared_ptr<void> scratch);
+    // An unpublished host plan survives native prepare attempts on the same slot.
+    // Optional: only automatic onboard admission can park a managed commit.
+    std::shared_ptr<void> (*get_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot);
+    void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, std::shared_ptr<void> plan);
+    // Replaces this slot's pending launch metadata with owned byte snapshots.
+    // An empty batch clears a previous unpublished batch. No device work is
+    // submitted here; the onboard launch owns publication and source lifetime.
+    int (*stage_launch_metadata)(
+        void *runner_ctx, uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count
+    );
+    int (*acquire_scheduler_notifications)(
+        void *runner_ctx, uint32_t pipeline_slot, SchedulerNotificationPurpose purpose, size_t count,
+        SchedulerDoneNotifications *out
+    ) = nullptr;
+    bool launch_owns_execution_image{false};
+    int (*stage_owned_references)(
+        void *, uint32_t, const HostMetadataRegion *, size_t, std::vector<HbgImageReference> *
+    ) = nullptr;
+    std::shared_ptr<void> (*acquire_callable_calendar_cache)(
+        void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory
+    ) = nullptr;
 };
 
 /**
@@ -247,19 +316,70 @@ struct HostApiOps {
  */
 struct HostApi {
 public:
+    bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
+
+    int stage_launch_metadata(const HostMetadataRegion *regions, size_t count) const {
+        if (ops_->stage_launch_metadata != nullptr)
+            return ops_->stage_launch_metadata(runner_ctx_, pipeline_slot_, regions, count);
+        // CPU transports publish during prepare and have no asynchronous reader.
+        for (size_t i = 0; i < count; ++i) {
+            const auto &region = regions[i];
+            const int rc = copy_to_device(region.device_target, region.host_source, region.bytes);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    int stage_metadata_with_references(
+        const HostMetadataRegion *regions, size_t count, std::vector<HbgImageReference> &owner
+    ) const {
+        if (!owner.empty() && ops_->stage_owned_references)
+            return ops_->stage_owned_references(runner_ctx_, pipeline_slot_, regions, count, &owner);
+        return stage_launch_metadata(regions, count);
+    }
+
+    struct DiagnosticConfig {
+        uint32_t chip_swimlane_level;
+        bool pmu_enabled;
+    };
+
+    // Native runs supply their own selection before bind. Registration and
+    // prewarm callers without a run retain the runner-query fallback.
     HostApi(
-        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, uint64_t run_epoch, const HostApiOps *ops
+        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
+        std::optional<DiagnosticConfig> diagnostics = std::nullopt
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
-        arena_bank_(arena_bank),
+        banks_(banks),
         run_epoch_(run_epoch),
-        ops_(ops) {}
+        ops_(ops),
+        diagnostics_(diagnostics) {}
+
+    // Compatibility constructor for callers whose regions share one bank.
+    HostApi(
+        void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank, uint64_t run_epoch, const HostApiOps *ops,
+        std::optional<DiagnosticConfig> diagnostics = std::nullopt
+    ) noexcept :
+        HostApi(
+            runner_ctx, pipeline_slot, RegionBanks{arena_bank, arena_bank, arena_bank}, run_epoch, ops, diagnostics
+        ) {}
 
     // The epoch this run was given. Runtimes that build their own swimlane
     // record streams stamp it into each row: per-task tokens restart every run,
     // so a row without it cannot be attributed once one file holds several runs.
     uint64_t run_epoch() const { return run_epoch_; }
+
+    int acquire_scheduler_notifications(
+        SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
+    ) const {
+        if (out == nullptr) return -1;
+        if (ops_->acquire_scheduler_notifications != nullptr)
+            return ops_->acquire_scheduler_notifications(runner_ctx_, pipeline_slot_, purpose, count, out);
+        // CPU and simulator backends use the canonical GM protocol.
+        *out = {std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
+        return 0;
+    }
 
     void *device_malloc(size_t size) const { return ops_->device_malloc(runner_ctx_, size); }
     void device_free(void *dev_ptr) const { ops_->device_free(runner_ctx_, dev_ptr); }
@@ -291,11 +411,15 @@ public:
     int acquire_retained_temp(size_t bytes, void **addr_out, size_t *size_out) const {
         return ops_->acquire_retained_temp(runner_ctx_, pipeline_slot_, bytes, addr_out, size_out);
     }
-    int acquire_graph_definition_block(size_t bytes, size_t alignment, void **device_out, void **staging_out) const {
-        if (ops_->acquire_graph_definition_block == nullptr) return -1;
-        return ops_->acquire_graph_definition_block(
-            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, staging_out
-        );
+    int acquire_graph_staging(size_t bytes, size_t alignment, void **staging_out) const {
+        if (ops_->acquire_graph_staging == nullptr) return -1;
+        return ops_->acquire_graph_staging(runner_ctx_, pipeline_slot_, bytes, alignment, staging_out);
+    }
+    int publish_graph_section(const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out) const {
+        if (source_out != nullptr) *source_out = 0;
+        if (base_out != nullptr) *base_out = 0;
+        if (ops_->publish_graph_section == nullptr) return -1;
+        return ops_->publish_graph_section(runner_ctx_, pipeline_slot_, bytes, length, source_out, base_out);
     }
     void get_graph_definition_staging(void **addr, size_t *size) const {
         if (ops_->get_graph_definition_staging == nullptr) {
@@ -315,6 +439,27 @@ public:
             runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out
         );
     }
+    std::shared_ptr<void> get_orchestration_scratch() const {
+        return ops_->get_orchestration_scratch == nullptr ?
+                   std::shared_ptr<void>{} :
+                   ops_->get_orchestration_scratch(runner_ctx_, pipeline_slot_);
+    }
+    void set_orchestration_scratch(std::shared_ptr<void> scratch) const {
+        if (ops_->set_orchestration_scratch != nullptr)
+            ops_->set_orchestration_scratch(runner_ctx_, pipeline_slot_, std::move(scratch));
+    }
+    std::shared_ptr<void> get_prepare_plan() const {
+        return ops_->get_prepare_plan == nullptr ? std::shared_ptr<void>{} :
+                                                   ops_->get_prepare_plan(runner_ctx_, pipeline_slot_);
+    }
+    void set_prepare_plan(std::shared_ptr<void> plan) const {
+        if (ops_->set_prepare_plan != nullptr)
+            ops_->set_prepare_plan(runner_ctx_, pipeline_slot_, run_epoch_, std::move(plan));
+    }
+    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, HostCalendarCacheFactory factory) const {
+        if (ops_->acquire_callable_calendar_cache == nullptr) return {};
+        return ops_->acquire_callable_calendar_cache(runner_ctx_, callable_id, factory);
+    }
     int acquire_sm_mirror(size_t bytes, size_t alignment, void **addr_out) const {
         if (ops_->acquire_sm_mirror == nullptr) {
             if (addr_out != nullptr) *addr_out = nullptr;
@@ -330,17 +475,21 @@ public:
         return ops_->acquire_run_image_staging(runner_ctx_, pipeline_slot_, bytes, alignment, addr_out);
     }
     int setup_static_arena(size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) const {
-        return ops_->setup_static_arena(runner_ctx_, arena_bank_, gm_heap_size, gm_sm_size, runtime_arena_size);
+        return ops_->setup_static_arena(
+            runner_ctx_, pipeline_slot_, banks_, gm_heap_size, gm_sm_size, runtime_arena_size
+        );
     }
-    void *acquire_pooled_gm_heap() const { return ops_->acquire_pooled_gm_heap(runner_ctx_, arena_bank_); }
-    void *acquire_pooled_gm_sm() const { return ops_->acquire_pooled_gm_sm(runner_ctx_, arena_bank_); }
-    void *acquire_pooled_runtime_arena() const { return ops_->acquire_pooled_runtime_arena(runner_ctx_, arena_bank_); }
+    void *acquire_pooled_gm_heap() const {
+        return ops_->acquire_pooled_gm_heap(runner_ctx_, pipeline_slot_, banks_.heap);
+    }
+    void *acquire_pooled_gm_sm() const { return ops_->acquire_pooled_gm_sm(runner_ctx_, banks_.sm); }
+    void *acquire_pooled_runtime_arena() const { return ops_->acquire_pooled_runtime_arena(runner_ctx_, banks_.image); }
     bool lookup_prebuilt_runtime_arena_cache(
         uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
         void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
     ) const {
         return ops_->lookup_prebuilt_runtime_arena_cache(
-            runner_ctx_, arena_bank_, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
+            runner_ctx_, banks_.image, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
             image_data, image_size
         );
     }
@@ -349,7 +498,7 @@ public:
         void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
     ) const {
         ops_->mark_prebuilt_runtime_arena_cached(
-            runner_ctx_, arena_bank_, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
+            runner_ctx_, banks_.image, hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off,
             image_data, image_size
         );
     }
@@ -357,7 +506,19 @@ public:
         return ops_->upload_chip_callable_buffer(runner_ctx_, callable);
     }
     uint32_t chip_swimlane_level() const {
+        if (diagnostics_) return diagnostics_->chip_swimlane_level;
         return ops_->get_chip_swimlane_level != nullptr ? ops_->get_chip_swimlane_level(runner_ctx_) : 0;
+    }
+    /**
+     * Whether this bind's run collects PMU.
+     *
+     * A runtime that reserves per-run storage for an owner asks this so a run
+     * with the owner off does not pay for it. Absent means "assume it does":
+     * a platform that cannot answer must not be told an owner is off.
+     */
+    bool pmu_enabled() const {
+        if (diagnostics_) return diagnostics_->pmu_enabled;
+        return ops_->get_pmu_enabled == nullptr || ops_->get_pmu_enabled(runner_ctx_) != 0;
     }
     /**
      * Arm this pass's host phase pool.
@@ -382,6 +543,19 @@ public:
             ops_->host_phase_pool_finish(runner_ctx_, pipeline_slot_, submitted_tasks, invocation_id);
         }
     }
+    void record_scheduler_runtime_mode(uint32_t mode) const noexcept {
+        if (ops_->record_scheduler_runtime_mode != nullptr) {
+            ops_->record_scheduler_runtime_mode(runner_ctx_, pipeline_slot_, mode);
+        }
+    }
+    /**
+     * Publish one host-side JSON section as this run's.
+     *
+     * The run epoch travels with it, taken from this instance rather than from
+     * the runner: a runner serves every run and a retained predecessor
+     * publishes while its successor is already admitted, so only the caller's
+     * own identity says whose section this is.
+     */
     bool publish_chip_swimlane_extension(
         ChipSwimlaneExtensionSection section, const char *json_value, size_t json_size
     ) const noexcept {
@@ -389,7 +563,7 @@ public:
             json_value == nullptr)
             return false;
         try {
-            return ops_->publish_chip_swimlane_extension(runner_ctx_, section, json_value, json_size);
+            return ops_->publish_chip_swimlane_extension(runner_ctx_, run_epoch_, section, json_value, json_size);
         } catch (...) {
             return false;
         }
@@ -403,6 +577,9 @@ public:
      * its publish point both read as absent. A caller decides that a run failed
      * from the execution error channel and comes here for the detail.
      */
+    void set_observed_run_status(int32_t code) noexcept { observed_run_status_ = code; }
+    std::optional<int32_t> observed_run_status() const noexcept { return observed_run_status_; }
+
     const void *run_result(size_t *bytes_out) const noexcept {
         if (ops_->get_run_result == nullptr) {
             if (bytes_out != nullptr) *bytes_out = 0;
@@ -445,17 +622,19 @@ public:
     }
 
 private:
+    std::optional<int32_t> observed_run_status_;
     /**
      * This run's identity for the caller-buffer table: its pipeline slot, offset so it is never
-     * zero. A slot holds one run for that run's whole lifetime, so it names the declaring run for
-     * exactly as long as the declaration may exist, and it is the same identity the lane's
-     * reference uses.
+     * zero. The lane ends its declarations and device borrows after physical
+     * last use, before that slot can name another execution. A late host-output
+     * observer holds separate call-owned staging and never clears this identity.
      */
     uint64_t run_identity() const noexcept { return static_cast<uint64_t>(pipeline_slot_) + 1; }
 
     void *runner_ctx_{nullptr};
     uint32_t pipeline_slot_{0};
-    uint32_t arena_bank_{0};
+    RegionBanks banks_{};
     uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
+    std::optional<DiagnosticConfig> diagnostics_;
 };

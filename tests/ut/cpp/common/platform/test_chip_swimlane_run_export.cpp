@@ -283,6 +283,26 @@ TEST(ChipSwimlaneRunExportTest, SealCapturesEveryPopulatedFieldGroup) {
     collector.finalize(nullptr, fixture::fixture_free);
 }
 
+TEST(ChipSwimlaneRunExportTest, CalendarEventsTravelWithTheSealedRunAndAreNotInherited) {
+    ScratchDir first("calendar_events");
+    ScratchDir second("calendar_events_next");
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector), 0);
+    fixture::PhaseBuffers buffers;
+    fixture::populate(collector, buffers, first.path);
+    const auto section = ChipSwimlaneExtensionSection::CalendarTaskEvents;
+    const std::string payload = R"({"schema":"calendar-task-events","producer":"aicore","records":[]})";
+    EXPECT_FALSE(collector.set_json_extension(fixture::kEpoch, section, "[]", 2));
+    ASSERT_TRUE(collector.set_json_extension(fixture::kEpoch, section, payload.c_str(), payload.size()));
+    EXPECT_FALSE(collector.set_json_extension(fixture::kEpoch, section, "{}", 2));
+    const auto sealed = collector.seal_run_export();
+    collector.begin_run(second.path, ChipSwimlaneLevel::SCHED_PHASES);
+    EXPECT_TRUE(collector.seal_run_export().json_extensions[static_cast<size_t>(section)].empty());
+    collector.finalize(nullptr, fixture::fixture_free);
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(sealed), 0);
+    EXPECT_NE(read_file(artifact_path(first.path)).find("\"calendar_task_events\": " + payload), std::string::npos);
+}
+
 // A run that produced nothing still refuses, still writes no file, and still
 // returns the same rc through the production entry point.
 TEST(ChipSwimlaneRunExportTest, SealedRunWithNoDataWritesNoArtifact) {

@@ -49,8 +49,7 @@
 // OUT_OF_ORDER_FULL_BARRIER - no-op on real hardware (dcci handles full cache coherency)
 #define OUT_OF_ORDER_FULL_BARRIER() ((void)0)
 
-// EXITED acknowledges quiescence, not permission to return. The AICPU owns
-// this isolated line; bypass reads must not allocate a cached handshake copy.
+// AICPU owns the release line; AICore only observes it.
 __aicore__ inline void wait_for_post_close_release(__gm__ uint32_t *release) {
     while (static_cast<uint32_t>(ld_dev(release, 0)) != AICORE_POST_CLOSE_RELEASE) {
         SPIN_WAIT_HINT();
@@ -178,3 +177,58 @@ __aicore__ inline uint32_t get_physical_core_id() { return static_cast<uint32_t>
  * @return Hardware counter value (ticks)
  */
 __aicore__ __attribute__((always_inline)) inline uint64_t get_sys_cnt_aicore() { return get_sys_cnt(); }
+
+// The caller has observed this run's EXIT after the gate reset. The
+// unique retirement owner publishes one request, possibly after that EXIT.
+// Echo it after quiescence; no subsequent instruction writes an SPR.
+__aicore__ inline void acknowledge_aicore_cond_nonce_and_wait(__gm__ AicoreTeardownControl *control) {
+    dsb(DSB_DDR);
+    while (true) {
+        const uint32_t request = static_cast<uint32_t>(ld_dev(&control->exit_request, 0));
+        if (request == AICORE_EXIT_NONCE_0 || request == AICORE_EXIT_NONCE_1) {
+            set_cond(request);
+            break;
+        }
+        SPIN_WAIT_HINT();
+    }
+    wait_for_post_close_release(&control->post_close_release);
+}
+
+__aicore__ inline void publish_startup_markers(
+    __gm__ volatile uint64_t *ack, __gm__ volatile uint32_t *done, __gm__ volatile uint64_t *stamp, uint32_t ready,
+    uint64_t report_epoch
+) {
+    if (report_epoch != 0) {
+        // A captured replay retains its prepared epoch. Reset the Core-owned
+        // ACK before publishing this execution's startup report.
+        *ack = 0;
+        // A repeated epoch makes aicore_done the fresh startup marker too.
+        OUT_OF_ORDER_STORE_BARRIER();
+        // Native program run: `aicore_done` is payload, and `report_epoch` is
+        // the marker that commits it. The barrier separates the two, so the
+        // AICPU cannot see this run's epoch without the report it stands for.
+        *done = ready;
+        OUT_OF_ORDER_STORE_BARRIER();
+        *stamp = report_epoch;
+    } else {
+        // Kernel/persistent launch: unchanged. `aicore_done` is itself the
+        // marker, its per-run reset is what makes it meaningful, and no stamp
+        // is written.
+        OUT_OF_ORDER_STORE_BARRIER();
+        *done = ready;
+    }
+}
+
+// The current startup report commits a cleared ACK. After EXIT, publish the
+// exact epoch once, then wait on the CPU-owned post-CLOSE release line.
+__aicore__ inline void
+publish_aicore_epoch_and_wait(__gm__ volatile uint64_t *ack, __gm__ AicoreTeardownControl *control, uint64_t epoch) {
+    dsb(DSB_DDR);
+    *ack = epoch;
+    dcci((__gm__ void *)ack, SINGLE_CACHE_LINE, CACHELINE_OUT);
+    dsb(DSB_DDR);
+    while (ld_dev(&control->release_epoch, 0) != epoch) {
+        SPIN_WAIT_HINT();
+    }
+    dsb(DSB_DDR);
+}

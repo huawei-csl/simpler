@@ -40,6 +40,7 @@
 #include "assert_compat.h"
 #include "utils/device_arena.h"
 #include "host_build_graph/runtime_types.h"
+#include "host_build_graph/runtime_status.h"
 
 // =============================================================================
 // Shared Memory Header
@@ -98,6 +99,10 @@ struct alignas(64) SharedMemoryTaskHeader {
     // claimed, and the bytes past task_states[total_tasks - 1] are not states.
     int32_t total_tasks;
 
+    // An onboard launch relocates this pointer to its immutable task records.
+    // task_storage always names the writable records after the handle attaches.
+    const ChipTaskStorage *initial_storage;
+
     // The byte holds a ChipTaskState and only ever advances:
     //   PENDING -> PUBLISHED -> COMPLETED
     // Both transitions are plain stores; monotonicity is by construction, not
@@ -130,6 +135,18 @@ struct alignas(64) SharedMemoryTaskHeader {
         task_states[local_id].store(CHIP_TASK_PENDING, std::memory_order_relaxed);
     }
 
+    // Serial invocation boundary: no scheduler or completion writer may still use this table.
+    // Restore all producers before classification can inspect their state or register a waiter.
+    void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
+        for (int32_t id = 0; id < total_tasks; ++id) {
+            auto &entry = task_storage[id];
+            if (initial != nullptr) entry.bind_initial_task(initial[id]);
+            entry.slot.reset_execution_state();
+            entry.payload.reset_execution_state();
+            task_states[id].store(entry.slot.initial_task_state, std::memory_order_relaxed);
+        }
+    }
+
     // A task id is its own storage index, so the three records it names are reached
     // by one index into one array.
     ChipTaskStorage &storage_at(int32_t local_id) { return task_storage[local_id]; }
@@ -159,9 +176,31 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     // copy of this header. The orchestrator runs on the host and latches its own
     // fatal code in OrchestratorState, so no orchestrator error crosses here.
     std::atomic<uint32_t> sched_error_bitmap;  // Bit X set = thread X had error
-    std::atomic<int32_t> sched_error_code;     // Last scheduler error code (last-writer-wins)
-    std::atomic<int32_t> sched_error_thread;   // Thread index of last error writer
+    std::atomic<int32_t> sched_error_code;     // Scheduler error selected for this run
+    std::atomic<int32_t> sched_error_thread;   // Reporting thread, or -1 when unavailable
+
+    // Exclusive invocation initialization, before publishing readiness to schedulers.
+    // Historical fault evidence belongs to NativeInvocationEvidence, not this header.
+    void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
+        tasks.reset_execution_state(initial);
+        sched_error_bitmap.store(0, std::memory_order_relaxed);
+        sched_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
+        sched_error_thread.store(-1, std::memory_order_relaxed);
+    }
 };
+
+// During execution the detector publishes the failure for all scheduler threads.
+// A thread observing an existing failure must not report itself as its source.
+inline void report_scheduler_error(SharedMemoryHeader &header, int32_t thread_idx, int32_t code) {
+    if (code == SIMPLER_ERROR_NONE) return;
+    int32_t expected = SIMPLER_ERROR_NONE;
+    if (header.sched_error_code.compare_exchange_strong(expected, code, std::memory_order_acq_rel) && thread_idx >= 0) {
+        header.sched_error_thread.store(thread_idx, std::memory_order_release);
+    }
+    if (thread_idx >= 0 && thread_idx < 32) {
+        header.sched_error_bitmap.fetch_or(1U << static_cast<uint32_t>(thread_idx), std::memory_order_acq_rel);
+    }
+}
 
 static_assert(sizeof(SharedMemoryHeader) == 128, "SharedMemoryHeader layout drift");
 static_assert(
@@ -443,6 +482,7 @@ inline uint64_t compact_live_image(
     // lands where it already was.
     std::memcpy(out_base, mirror_base, to.storage);
     auto &out_tasks = reinterpret_cast<SharedMemoryHeader *>(out_base)->tasks;
+    out_tasks.initial_storage = nullptr;
     out_tasks.task_storage = nullptr;
     out_tasks.task_states = nullptr;
 

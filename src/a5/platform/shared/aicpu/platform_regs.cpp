@@ -21,8 +21,8 @@
 #include <cstdint>
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
+#include "common/memory_barrier.h"
 #include "common/platform_config.h"
-#include "common/unified_log.h"
 #include "spin_hint.h"
 
 static uint64_t g_platform_regs = 0;
@@ -36,26 +36,122 @@ void platform_init_aicore_regs(uint64_t reg_addr) {
     write_reg(reg_addr, RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
 }
 
-int32_t platform_deinit_aicore_regs(uint64_t reg_addr) {
-    // Send exit signal to AICore
-    write_reg(reg_addr, RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
+void platform_open_aicore_exit_window(uint64_t) {
+    // A5 has no separate FAST_PATH enable register. EXIT itself opens the window.
+}
 
-    // Wait for AICore to acknowledge exit by writing AICORE_EXITED_VALUE to COND.
-    // Timeout is variant-specific (sim wider than onboard) — see
-    // inner_get_deinit_timeout_ticks declaration in platform_regs.h.
-    const uint64_t deinit_timeout_ticks = inner_get_deinit_timeout_ticks();
-    uint64_t t0 = get_sys_cnt_aicpu();
-    while (read_reg(reg_addr, RegId::COND) != AICORE_EXITED_VALUE) {
-        if (get_sys_cnt_aicpu() - t0 > deinit_timeout_ticks) {
-            LOG_ERROR("Timed out waiting for AICore exit ack at reg_addr=0x%lx", static_cast<unsigned long>(reg_addr));
-            return -1;
-        }
-        SPIN_WAIT_HINT();
-    }
+void platform_signal_aicore_exit(uint64_t reg_addr) { write_reg(reg_addr, RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL); }
 
+// Timeout is variant-specific (sim wider than onboard) — see
+// inner_get_deinit_timeout_ticks declaration in platform_regs.h.
+uint64_t platform_aicore_exit_deadline() { return get_sys_cnt_aicpu() + inner_get_deinit_timeout_ticks(); }
+
+void publish_aicore_lifecycle_word(volatile uint32_t *word, uint32_t value) {
+    wmb();
+    __atomic_store_n(word, value, __ATOMIC_RELEASE);
+    // Drain the posted SET before any later publication or release of the lease.
+    (void)__atomic_load_n(word, __ATOMIC_RELAXED);
+    rmb();
+}
+
+void platform_close_aicore_window(uint64_t reg_addr) {
     // Initialize task dispatch register to idle state
     write_reg(reg_addr, RegId::DATA_MAIN_BASE, AICPU_IDLE_TASK_ID);
-    return 0;
+    // Complete the posted MMIO close. The store retires into the bus's
+    // outstanding queue on its early write-ack and is not a device-write
+    // completion fence on its own; a load to the same register cannot pass it,
+    // so this readback is what drains it. The drain that pairs with this read is
+    // the caller's, so several windows share one.
+    (void)read_reg(reg_addr, RegId::DATA_MAIN_BASE);
+}
+
+int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t count, uint64_t deadline, bool *released) {
+    // `released` is filled before anything can return, rejection included, so a
+    // caller may read it without initializing the buffer. An over-large `count`
+    // says nothing about how big that buffer is, so the fill stops at the one
+    // size the contract guarantees.
+    if (released != nullptr) {
+        const size_t reportable = count < PLATFORM_MAX_CORES ? count : PLATFORM_MAX_CORES;
+        for (size_t i = 0; i < reportable; ++i)
+            released[i] = false;
+    }
+    if (count > PLATFORM_MAX_CORES || (count != 0 && targets == nullptr)) return -1;
+    for (size_t i = 0; i < count; ++i) {
+        if (targets[i].reg_addr == 0 || targets[i].teardown == nullptr) return -1;
+    }
+
+    // COND can retain a prior launch's EXITED or nonce. Only this physical
+    // core writes it; ordinary task tokens cannot use the reserved encodings.
+    // The unique retirement owner selects a value different from that actual
+    // retained value, so only a response to this request can acknowledge exit.
+    uint32_t exit_requests[PLATFORM_MAX_CORES];
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t old_cond = static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND));
+        const uint32_t request = old_cond == AICORE_EXIT_NONCE_0 ? AICORE_EXIT_NONCE_1 : AICORE_EXIT_NONCE_0;
+        exit_requests[i] = request;
+        __atomic_store_n(&targets[i].teardown->exit_request, request, __ATOMIC_RELAXED);
+    }
+    // The request is Normal memory and EXIT is posted Device memory. Publish
+    // every request before any core can observe the EXIT that asks for it.
+    wmb();
+
+    // Broadcast to the whole group before waiting on any member, so the cores
+    // drain concurrently and a dead core's wait does not serialize behind the
+    // cores ahead of it.
+    for (size_t i = 0; i < count; ++i) {
+        if (targets[i].uses_dispatch_register) platform_signal_aicore_exit(targets[i].reg_addr);
+    }
+    wmb();
+
+    // Round-robin rather than blocking on one core at a time. Blocking spends
+    // the shared deadline on whichever core happens to come first, and every
+    // core behind it is then judged on a peer's timeout instead of its own.
+    // Sweeping non-blockingly gives each core the whole budget: a core is only
+    // abandoned once the deadline passes with it still silent.
+    // The sweep below reads an entry before it writes it, so the first `count`
+    // must start false. Entries past `count` are never read.
+    bool acknowledged[PLATFORM_MAX_CORES];
+    for (size_t i = 0; i < count; ++i)
+        acknowledged[i] = false;
+    size_t remaining = count;
+    while (remaining != 0) {
+        for (size_t i = 0; i < count; ++i) {
+            if (acknowledged[i]) continue;
+            const uint32_t cond = static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND));
+            if (cond == exit_requests[i]) {
+                acknowledged[i] = true;
+                --remaining;
+            }
+        }
+        if (remaining == 0 || get_sys_cnt_aicpu() > deadline) break;
+    }
+
+    // No window closes until every ACK above is in, so a core is never quiesced
+    // while a peer is still being waited on. COND is not re-read here: the
+    // passes above already established it.
+    int32_t rc = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (remaining != 0 && targets[i].retain_until_all_ack) acknowledged[i] = false;
+        if (acknowledged[i]) {
+            if (targets[i].uses_dispatch_register) platform_close_aicore_window(targets[i].reg_addr);
+        } else {
+            rc = -1;
+        }
+    }
+    // One drain covers every readback the close pass issued, and it is what
+    // orders every store below after the close it belongs to: a dsb blocks every
+    // later instruction until it completes.
+    rmb();
+    for (size_t i = 0; i < count; ++i) {
+        if (acknowledged[i]) {
+            __atomic_store_n(&targets[i].teardown->post_close_release, AICORE_POST_CLOSE_RELEASE, __ATOMIC_RELAXED);
+        }
+    }
+    if (released != nullptr) {
+        for (size_t i = 0; i < count; ++i)
+            released[i] = acknowledged[i];
+    }
+    return rc;
 }
 
 uint32_t platform_get_physical_cores_count() {

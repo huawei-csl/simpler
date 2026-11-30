@@ -126,8 +126,8 @@ def build_chip_callable(platform: str) -> ChipCallable:
 # to the channel layout or the MarkerType X-macro fails the run instead of
 # silently relabelling the lane.
 TRACR_CHANNEL_NAME = "AIVector_0"
-TRACR_EVENT_PHASE2 = 7
-TRACR_EVENT_BARRIER = 17
+TRACR_EVENT_COMM_NOTIFY = 19
+TRACR_EVENT_COMM_WAIT = 20
 TRACR_EVENT_RESET = 0xFFFF
 TRACR_EVENT_FLOW_START = 0xFFFE
 TRACR_EVENT_FLOW_END = 0xFFFD
@@ -167,7 +167,7 @@ def resolve_tracr_channel(meta: dict) -> int:
 def verify_tracr_events(meta: dict) -> None:
     """Fail loudly if the kernel's hard-coded event ids have drifted."""
     marker_types = [meta["markerTypes"][k] for k in sorted(meta["markerTypes"])]
-    for event_id, want in ((TRACR_EVENT_PHASE2, "Phase2"), (TRACR_EVENT_BARRIER, "Barrier")):
+    for event_id, want in ((TRACR_EVENT_COMM_NOTIFY, "CommNotify"), (TRACR_EVENT_COMM_WAIT, "CommWait")):
         got = marker_types[event_id] if event_id < len(marker_types) else None
         if got != want:
             raise RuntimeError(
@@ -224,8 +224,8 @@ def report_barrier_timing(host_tracr, nranks: int) -> None:
                     open_span = None
             else:
                 open_span = (event, extra, ts)
-        notify = "  ".join(f"notify={d:.1f}us" for e, _x, d in spans if e == TRACR_EVENT_PHASE2)
-        waits = "  ".join(f"peer{x}={d:.1f}us" for e, x, d in spans if e == TRACR_EVENT_BARRIER)
+        notify = "  ".join(f"notify={d:.1f}us" for e, _x, d in spans if e == TRACR_EVENT_COMM_NOTIFY)
+        waits = "  ".join(f"peer{x}={d:.1f}us" for e, x, d in spans if e == TRACR_EVENT_COMM_WAIT)
         dropped = host_tracr[rank].tolist()[1] & 0xFFFFFFFFFFFFFFFF
         drop_note = f"  [{dropped} DROPPED - buffer too small]" if dropped else ""
         flows = sum(1 for _c, e, _x, _t in payloads if e in (TRACR_EVENT_FLOW_START, TRACR_EVENT_FLOW_END))

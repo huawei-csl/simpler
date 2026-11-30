@@ -12,7 +12,7 @@
  * host_build_graph runtime maker (host orchestration).
  *
  * The HOST runs the orchestrator to completion, populates shared memory + the
- * prebuilt arena, and H2Ds the image; the device boots scheduler-only.
+ * prebuilt arena, and publishes the execution image. The device boots the scheduler.
  *
  * register_callable_impl:
  *   - dlopens the orchestration SO on the host and resolves its entry points,
@@ -61,14 +61,16 @@
 
 #include "assert_compat.h"
 #include "host_build_graph/runtime_status.h"
-#include "host_build_graph/dep_gen_host_graph.h"
+#include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/graph_execution.h"
-#include "host_build_graph/host_tensor_access.h"
-#include "host_build_graph/graph_host_state.h"
-#include "host_build_graph/host_phase_trace.h"
-#include "host_build_graph/orchestrator.h"
-#include "host_build_graph/ready_queue_sizing.h"
-#include "host_build_graph/graph_recorder_pool.h"
+#include "host_build_graph/host/host_tensor_access.h"
+#include "host_build_graph/host/retained_prepare_plan.h"
+#include "host_build_graph/host/graph_host_state.h"
+#include "host_build_graph/host/host_phase_trace.h"
+#include "host_build_graph/host/orchestrator.h"
+#include "host_build_graph/host/orch_ops.h"
+#include "host_build_graph/host/ready_queue_sizing.h"
+#include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/types.h"
@@ -103,28 +105,17 @@ static_assert(
     "host-side C API codes must stay below the negation of every latched device code"
 );
 
-extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *, PipelineContract *) {
-    return PTO_RUNTIME_ERR_UNSUPPORTED;
-}
-
 extern "C" const PipelineContract *get_pipeline_contract(void) {
-    // Host orchestration materializes this run's own graph into the image it
-    // uploads, so every device-resident region carries per-run content.
-    //
-    // PTO_PIPELINE_GM_SM is absent because hbg has no separate shared-memory
-    // region: the image is the tail of the runtime-image region, so it shares that
-    // region's classification. The arena-topology check skips an absent kind.
-    // `pipeline_depth` is the maximum this runtime supports, not a configured
-    // count: every device-resident region it names carries per-run content and
-    // is selected by the caller's lease, so three runs can hold three of them.
-    // What a context actually grants is the smaller of this and the request.
+    // Each launch supplies its initial image. Ordered executions share the
+    // device heap and the writable portion of the runtime arena.
+    // pipeline_depth bounds supported resource sets without preallocating them.
     static const PipelineContract contract = {
         PTO_PIPELINE_CONTRACT_ABI_VERSION,
         4,
-        PTO_PIPELINE_MAX_DEPTH,
+        UINT32_MAX,
         {
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_HOST_PER_RUN, 0},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_HOST_PER_RUN, 0},
+            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_POOLED_SCRATCH, 0},
+            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_POOLED_SCRATCH, 0},
             {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
             {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
         },
@@ -132,10 +123,25 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
+extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    // Retained preparations keep the heap allocation alive, while caller
+    // ordering permits eager executions and recorded replays to reuse its contents.
+    *out = *get_pipeline_contract();
+    return 0;
+}
+
 extern "C" int concurrent_native_prepare_supported_impl(void) {
-    // HBG can materialize a complete graph into the lease-selected unpublished
-    // arena bank.
+    // Each prepare assembles its own host image.
     return 1;
+}
+
+extern "C" int
+prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const uint64_t *, const uint64_t *) {
+    // Bind writes host staging. The device writes shared scratch only after
+    // launch ordering takes effect, and growth retains the previous backing.
+    return api != nullptr && api->launch_owns_execution_image();
 }
 
 extern "C" int teardown_report_supported_impl(void) {
@@ -146,11 +152,32 @@ extern "C" int teardown_report_supported_impl(void) {
 }
 
 extern "C" int joined_native_launch_supported_impl(void) {
-    // Every per-run device region this runtime names is selected by the run's
-    // own lease — the graph heap and the runtime image are both HOST_PER_RUN
-    // above — so a second launched run reads and writes nothing the first is
-    // still executing against. What orders the two on the device is a queued
-    // event wait, not this answer.
+    // A queued device event wait orders use of the shared heap and scheduler scratch.
+    return 1;
+}
+
+extern "C" int joined_diagnostic_launch_supported_impl(void) {
+    // The swimlane collector can hold two runs open on this runtime: buffers
+    // carry the run that produced them, each run's loss is charged to its own
+    // bucket, and the per-queue cut proves one run's hand-offs are all drained
+    // without waiting for the queue to be empty. The producer also clears its
+    // own record counters at init, so no host write lands on a predecessor
+    // that is still recording.
+    //
+    // Declared separately from the ordering capability above because the two
+    // ask different things: that one is about which device regions a run owns,
+    // this one about whether a collector can hold a second run open. Making
+    // either imply the other would tie ordinary non-diagnostic early enqueue
+    // to swimlane bucket capacity.
+    return 1;
+}
+
+extern "C" int args_dump_capture_supported_impl(void) {
+    // An AICPU scheduler thread hands each task to its core and reaps its
+    // completion on this runtime — there is no on-core scheduling route here —
+    // so `dump_args_for_task` runs at both of a task's own boundaries
+    // (scheduler_dispatch.cpp, scheduler_completion.cpp, and the cold path's
+    // inline dispatch).
     return 1;
 }
 
@@ -387,9 +414,10 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
 }
 
 static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, SharedMemoryHeader *host_header) {
-    if (runtime == nullptr || api == nullptr || host_header == nullptr) {
-        return 0;
-    }
+    if (api == nullptr || host_header == nullptr) return 0;
+    // The shared scheduler header can already belong to a successor.
+    if (const auto observed = api->observed_run_status(); observed.has_value()) return *observed;
+    if (runtime == nullptr || api->launch_owns_execution_image()) return 0;
 
     void *device_sm = runtime->get_gm_sm_ptr();
     if (device_sm == nullptr) {
@@ -415,12 +443,6 @@ static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
 }
 
 namespace {
-
-// host_build_graph is host-orchestration-first: the HOST dlopens the
-// orchestration .so and runs it to completion. Every cross-task reference the
-// shared memory and arena carry is an offset or an index from its own block, so
-// the image the device schedules is the bytes the host wrote — there is nothing
-// to fix up after the H2D copy.
 
 bool write_all_bytes(int fd, const uint8_t *data, size_t size) {
     size_t total = 0;
@@ -461,16 +483,20 @@ bool create_orch_so_tempfile(const uint8_t *data, size_t size, std::string *out_
 
 // The orchestration .so exports these (submit_task form).
 typedef void (*OrchestrationEntryFunc)(const ChipTaskArgs &);
-typedef void (*OrchestrationBindFunc)(RuntimeContext *);
+typedef void (*OrchestrationBindFunc)(OrchContext *);
+typedef void (*OrchestrationFinishFunc)();
 
 // Resolved orchestration .so entry points. register_callable_impl allocates one
-// of these (the entry, plus the .so's own framework_bind_runtime, which sets
-// the .so-private g_current_runtime its inline rt_submit_* read) and stores its
+// of these (the entry, plus the .so's own framework_bind_orch_context, which sets
+// the .so-private context pointer its inline rt_submit_* read) and stores its
 // pointer in CallableArtifacts::host_orch_func_ptr. Owned for the callable's
 // lifetime alongside host_dlopen_handle.
 struct HostOrchEntryPoints {
     OrchestrationEntryFunc entry{nullptr};
     OrchestrationBindFunc bind{nullptr};
+    // Lets the .so release what it holds for a bind, once that bind's entry has returned.
+    // Optional: a .so built before this entry point existed holds nothing per bind.
+    OrchestrationFinishFunc finish{nullptr};
 };
 
 // host_build_graph host-orch: the orchestrator builds the task graph in a host
@@ -491,7 +517,7 @@ struct DefinitionUploads {
 
 // Prepare the run's Definition objects and bind every outer Graph task to the one
 // with its key. The recorders built most or all of them in place in the block's
-// host staging, each as [GraphDefinitionHeader][Definition image] at the offset it
+// host staging, each as [GraphImageHeader][Definition image] at the offset it
 // claimed, so this pass writes the headers, copies in whatever did not fit, and
 // records the used prefix for synchronous publication. Device initial classify
 // replaces each task's graph_context with an execution constructed in its own heap.
@@ -501,7 +527,7 @@ bool bind_graph_definitions(
 ) {
     *uploads = DefinitionUploads{};
     const size_t count = graph_host_upload_count(graph_state);
-    GraphHostDefinitionList definitions = graph_host_definitions(graph_state);
+    std::vector<GraphHostImage> definitions = graph_host_definitions(graph_state);
     const auto align_up = [](size_t value) {
         return (value + GRAPH_DEFINITION_OBJECT_ALIGN - 1) & ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1);
     };
@@ -517,28 +543,31 @@ bool bind_graph_definitions(
     // offsets they claimed, so the block starts out that long and the rest are
     // appended past them.
     size_t block_bytes = graph_host_arena_used(graph_state);
-    for (const GraphHostDefinition &entry : definitions.entries) {
-        if (entry.bytes < sizeof(GraphDefinition)) continue;
+    for (const GraphHostImage &entry : definitions) {
+        if (entry.bytes < sizeof(Graph)) continue;
         if (entry.spill == nullptr) {
-            packed.emplace(entry.full_key, PackedDefinition{entry.object_offset, entry.bytes, nullptr, {}, false});
+            packed.emplace(entry.graph_key, PackedDefinition{entry.object_offset, entry.bytes, nullptr, {}, false});
             continue;
         }
         const size_t object_offset = block_bytes;
-        block_bytes += align_up(sizeof(GraphDefinitionHeader) + entry.bytes);
-        packed.emplace(entry.full_key, PackedDefinition{object_offset, entry.bytes, entry.spill, {}, false});
+        block_bytes += align_up(sizeof(GraphImageHeader) + entry.bytes);
+        packed.emplace(entry.graph_key, PackedDefinition{object_offset, entry.bytes, entry.spill, {}, false});
         uploads->spilled++;
     }
 
-    void *block = nullptr;
+    // Named before anything is packed, so a run with no Graph task leaves the
+    // device expecting nothing rather than inheriting a predecessor's section.
+    runtime->publish_graph_section(GraphSectionSource::None, 0, 0);
+
     std::byte *staging = nullptr;
     if (block_bytes != 0) {
+        const BindPhaseMark pack_phase = bind_phase_begin();
         void *staging_addr = nullptr;
         // Growing the staging preserves what the recorders wrote into it, and the
         // offsets above name positions rather than addresses, so a block that moves
         // here costs nothing. Nothing is recording by now, which is what makes the
         // move safe at all.
-        if (api->acquire_graph_definition_block(block_bytes, GRAPH_DEFINITION_OBJECT_ALIGN, &block, &staging_addr) !=
-            0) {
+        if (api->acquire_graph_staging(block_bytes, GRAPH_DEFINITION_OBJECT_ALIGN, &staging_addr) != 0) {
             LOG_ERROR(
                 "host-orch: failed to retain %zu bytes for %zu Graph Definition object(s)", block_bytes, packed.size()
             );
@@ -547,29 +576,48 @@ bool bind_graph_definitions(
         staging = static_cast<std::byte *>(staging_addr);
         for (const auto &[key, object] : packed) {
             std::byte *base = staging + object.object_offset;
-            std::byte *image = base + sizeof(GraphDefinitionHeader);
+            std::byte *image = base + sizeof(GraphImageHeader);
             if (object.copy != nullptr) std::memcpy(image, object.copy, object.image_bytes);
             // Built value-initialized and copied over the whole header, so every byte
             // of the object's framing — padding included — is defined by this write
             // rather than by what the retained staging held before it.
-            const auto *definition = reinterpret_cast<const GraphDefinition *>(image);
-            GraphDefinitionHeader framing{};
+            const auto *definition = reinterpret_cast<const Graph *>(image);
+            GraphImageHeader framing{};
             framing.magic = GRAPH_DEFINITION_OBJECT_MAGIC;
-            framing.full_key = definition->full_key;
+            framing.graph_key = definition->graph_key;
             framing.definition_bytes = definition->total_bytes;
             std::memcpy(base, &framing, sizeof(framing));
-            const size_t object_bytes = sizeof(GraphDefinitionHeader) + object.image_bytes;
+            const size_t object_bytes = sizeof(GraphImageHeader) + object.image_bytes;
             const size_t padded = align_up(object_bytes);
             std::memset(base + object_bytes, 0, padded - object_bytes);
         }
         uploads->count = packed.size();
         uploads->bytes = block_bytes;
+        // Into the run's AICPU launch package, which RTS copies with the launch:
+        // no device block is allocated, uploaded or freed for these bytes, and a
+        // length the package cannot represent is refused here, before any
+        // submission.
+        uint32_t section_source = static_cast<uint32_t>(GraphSectionSource::None);
+        uint64_t section_base = 0;
+        if (api->publish_graph_section(staging, block_bytes, &section_source, &section_base) != 0) {
+            LOG_ERROR("host-orch: failed to carry %zu Definition byte(s) to the device", block_bytes);
+            return false;
+        }
+        // Which carrier delivered it is the platform's answer, not this bind's:
+        // onboard it is the launch package RTS copies, in simulation a run-owned
+        // host snapshot.
+        runtime->publish_graph_section(
+            static_cast<GraphSectionSource>(section_source), section_base, static_cast<uint32_t>(block_bytes)
+        );
         char attrs[kBindAttrsCapacity];
         snprintf(
             attrs, sizeof(attrs), "defs=%zu bytes=%zu submissions=%zu spilled=%zu", uploads->count, block_bytes, count,
             uploads->spilled
         );
-        runtime->add_pending_metadata(block, staging, block_bytes, HostPhaseKind::BindGraphUpload, attrs);
+        // Packing, not an upload: the phase measures assembling the section and
+        // taking it into the launch package, and the transfer it used to name is
+        // now part of the launch RTS makes.
+        record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, block_bytes);
     }
 
     for (size_t index = 0; index < count; ++index) {
@@ -578,24 +626,24 @@ bool bind_graph_definitions(
             LOG_ERROR("host-orch: invalid pending Graph task");
             return false;
         }
-        auto object_it = packed.find(upload->full_key);
-        if (object_it == packed.end() || block == nullptr || staging == nullptr) {
+        auto object_it = packed.find(upload->graph_key);
+        if (object_it == packed.end() || staging == nullptr) {
             LOG_ERROR("host-orch: Graph task has no matching prepared Definition object");
             return false;
         }
         // Validate the prepared bytes that publication will copy to the device.
-        const auto *definition = reinterpret_cast<const GraphDefinition *>(
-            staging + object_it->second.object_offset + sizeof(GraphDefinitionHeader)
-        );
+        const auto *definition =
+            reinterpret_cast<const Graph *>(staging + object_it->second.object_offset + sizeof(GraphImageHeader));
         if (definition->total_bytes != object_it->second.image_bytes) {
             LOG_ERROR("host-orch: Graph task has no matching prepared Definition object");
             return false;
         }
         GraphExecutionStorageLayout storage_layout{};
         if (definition->task_count <= 0 || definition->task_count > SUB_TASK_MAX_NUM ||
-            definition->full_key != upload->full_key ||
+            definition->graph_key != upload->graph_key ||
             !graph_execution_storage_layout(
-                definition->task_count, definition->tensor_arg_count, definition->scalar_arg_count, &storage_layout
+                definition->task_count, definition->tensor_arg_count, definition->scalar_arg_count,
+                definition->edge_count, &storage_layout
             ) ||
             storage_layout.total_bytes != definition->execution_storage_bytes ||
             upload->outer_slot->to_payload().tensor_count != definition->boundary_tensor_count ||
@@ -631,17 +679,21 @@ bool bind_graph_definitions(
                 // singles out GRAPH and routes everything else by shape, and a Graph
                 // body member is never the shell, so the shape decides. Derived here
                 // the same way the device derives it, so the two cannot drift.
-                const ActiveMask mask(tasks[i].active_mask);
+                const LaneMask mask(tasks[i].active_mask);
                 packed_definition.ready_queue_populations.add_task(
-                    mask, TaskAttrs(tasks[i].task_attrs), mask.is_dummy() ? TaskKind::DUMMY : TaskKind::KERNEL
+                    mask, TaskAttrs(tasks[i].task_attrs), mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL
                 );
             }
             packed_definition.populations_ready = true;
         }
         ready_queue_populations->add(packed_definition.ready_queue_populations);
-        upload->outer_slot->graph_context = reinterpret_cast<GraphDefinition *>(
-            reinterpret_cast<uintptr_t>(block) + object_it->second.object_offset + sizeof(GraphDefinitionHeader)
-        );
+        // The Definition is named by its position in this run's section, not by an
+        // address: the bytes reach the device as the tail of each AICPU thread's
+        // own launch arguments, so no address in them is shared. graph_context
+        // stays null until the device installs this task's execution.
+        upload->outer_slot->to_descriptor().graph_definition_offset =
+            static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphImageHeader));
+        upload->outer_slot->graph_context = nullptr;
     }
     return true;
 }
@@ -656,10 +708,118 @@ struct GraphHostStateBinding {
     OrchestratorState &orchestrator;
 };
 
+using HostPreparePlan = RetainedHostPreparePlan<RuntimeArenaLayout>;
+
+int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
+    const auto &layout = plan.layout;
+    auto &host_arena = plan.host_arena;
+    void *host_sm = plan.host_sm;
+    const uint64_t task_capacity = plan.task_capacity;
+    const uint64_t heap_bytes = plan.heap_bytes;
+    const uint64_t image_bytes = plan.image_bytes;
+    const int32_t total_tasks = plan.total_tasks;
+    const auto &bind_usage = plan.bind_usage;
+    const uint64_t device_arena_bytes = layout.off_copied_end + image_bytes;
+    const BindPhaseMark static_arena_phase = bind_phase_begin();
+    runtime->dev.sm_image_bytes = image_bytes;
+    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes); rc != 0) {
+        return rc;
+    }
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, device_arena_bytes);
+        record_bind_phase(HostPhaseKind::BindStaticArena, static_arena_phase, attrs);
+    }
+
+    const BindPhaseMark sm_phase = bind_phase_begin();
+    void *device_arena = api->acquire_pooled_runtime_arena();
+    if (device_arena == nullptr) {
+        LOG_ERROR("%s", "host-orch: failed to acquire the pooled runtime arena");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    char *arena_dev = static_cast<char *>(device_arena);
+    void *device_sm = arena_dev + layout.off_copied_end;
+    runtime->set_gm_sm_ptr(device_sm);
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, image_bytes);
+        record_bind_phase(HostPhaseKind::BindSharedMem, sm_phase, attrs, image_bytes);
+    }
+
+    const BindPhaseMark heap_phase = bind_phase_begin();
+    void *gm_heap = api->acquire_pooled_gm_heap();
+    record_bind_phase(HostPhaseKind::BindGmHeap, heap_phase);
+    if (gm_heap == nullptr) {
+        LOG_ERROR("host-orch: failed to acquire the pooled GM heap");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    // The virtual heap window sits above every device address, which is what keeps
+    // a real address from being mistaken for one the rebase has to move. Device
+    // memory is the only source of addresses this pass cannot inspect one by one,
+    // so its base is checked here.
+    always_assert(
+        reinterpret_cast<uint64_t>(gm_heap) < HEAP_VIRTUAL_BASE && "device memory reaches into the virtual heap window"
+    );
+    // The alignment bind_graph_definitions checked on the virtual base — a Graph
+    // task's runtime storage must land on alignof(ChipTaskStorage) — carries to
+    // the real base only while the two are congruent: both are aligned to
+    // kDefaultBaseAlign, and that covers the storage's own requirement.
+    static_assert(
+        HEAP_VIRTUAL_BASE % DeviceArena::kDefaultBaseAlign == 0,
+        "the virtual heap base must share the committed region's alignment"
+    );
+    static_assert(
+        alignof(ChipTaskStorage) <= DeviceArena::kDefaultBaseAlign,
+        "a sub-task's storage alignment must be covered by the heap region's base alignment"
+    );
+    always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
+    const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
+
+    // The publication contains the runtime header followed by the compact SM
+    // image. This layout keeps every argument delta relative to its own record.
+    // Over-allocated and rounded up because every segment offset is
+    // CHIP_ALIGN_SIZE-aligned and ChipTaskSlotState is alignas(64), which a byte
+    // vector's data() is not.
+    const uint64_t copied_bytes = layout.off_copied_end - layout.off_copied_begin;
+    const uint64_t upload_bytes = copied_bytes + image_bytes;
+    // Assembled in staging the runner retains rather than in a buffer that dies
+    // with this frame: publication is a separate step, so the bytes have to still
+    // be here when it reads them. Over-allocated by the alignment the layout
+    // needs, and handed over uninitialized: what this bind writes are the copied
+    // zone and the live segments `compact_live_image` emits, so the alignment gaps
+    // between segments carry whatever the block last held. No device code reads a
+    // gap — every reader indexes a segment through the layout — which is what makes
+    // clearing the whole block per bind unnecessary rather than merely expensive.
+    void *staging_addr = nullptr;
+    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), CHIP_ALIGN_SIZE, &staging_addr) != 0 ||
+        staging_addr == nullptr) {
+        LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    char *upload_base = static_cast<char *>(staging_addr);
+
+    // The copied zone carries no host address by construction: the orchestrator and
+    // the ops table live on the host-side OrchContext, which never enters this image.
+    std::memcpy(upload_base, static_cast<const char *>(host_arena.base()) + layout.off_copied_begin, copied_bytes);
+    const uint64_t compacted = sm_layout::compact_live_image(
+        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
+    );
+    always_assert(compacted == image_bytes);
+
+    // Prepared, not published: `publish_run_image_impl` stages this write for
+    // the launch-owned upload and records its host staging cost. The pool counters travel
+    // with the record because only this bind knows them; the rest of that
+    // segment's attributes the publication rebuilds from `dev` and the length.
+    runtime->set_pending_publication(
+        arena_dev + layout.off_copied_begin, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems,
+        bind_usage.scalar_elems
+    );
+    return total_tasks;
+}
+
 int32_t run_host_orchestration(
-    Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt,
-    DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
-    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2
+    Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt, uint64_t sm_size,
+    uint64_t task_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -684,12 +844,24 @@ int32_t run_host_orchestration(
     std::memset(host_sm, 0, sm_segs.storage);
 
     // Re-point the orchestrator half at the host SM (scheduler keeps device SM).
-    // Host-owned and destroyed with this frame, so rt->orchestrator is dropped on
-    // every exit — it must never outlive the object it names.
-    OrchestratorState orchestrator;
-    rt->orchestrator = &orchestrator;
-    RAIIScopeGuard orchestrator_binding([rt]() {
-        rt->orchestrator = nullptr;
+    // Storage is retained per slot; the orchestrator and its context belong to this bind.
+    auto scratch = api->get_orchestration_scratch();
+    if (!scratch) {
+        try {
+            scratch = std::make_shared<OrchestrationScratch>();
+        } catch (const std::bad_alloc &) {
+            LOG_ERROR("host-orch: failed to allocate retained orchestration storage");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        api->set_orchestration_scratch(scratch);
+    }
+    auto &storage = *static_cast<OrchestrationScratch *>(scratch.get());
+    OrchestratorState orchestrator{};
+    storage.swap_storage(orchestrator);
+    OrchContext orch_ctx{};
+    orch_ctx.orchestrator = &orchestrator;
+    RAIIScopeGuard retained_storage_return([&storage, &orchestrator]() {
+        storage.swap_storage(orchestrator);
     });
     // The graph heap is allocated out of the HEAP_VIRTUAL_BASE window: its device
     // region is committed below, once this pass has revealed how many bytes it
@@ -713,8 +885,8 @@ int32_t run_host_orchestration(
     // until every recording has ended. What does not fit is built in its own
     // buffer and copied by the upload, which then grows the block, so the arena
     // reaches a run's high-water mark within one bind of needing it.
-    GraphDefinitionArena definition_arena{};
-    definition_arena.object_prefix_bytes = sizeof(GraphDefinitionHeader);
+    GraphImageArena definition_arena{};
+    definition_arena.object_prefix_bytes = sizeof(GraphImageHeader);
     definition_arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
     {
         void *staging = nullptr;
@@ -742,43 +914,50 @@ int32_t run_host_orchestration(
         LOG_ERROR("host-orch: worker_count %d yields no clusters", runtime->get_worker_count());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    runtime_bind_ops(rt);
+    orch_bind_ops(&orch_ctx);
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     rt->mode = MODE_EXECUTE;
-    // get_tensor_data/set_tensor_data resolve buffer.addr through the host
-    // views registered at copy-in time (host_build_graph/host_tensor_access.h),
-    // so the host orchestrator can read control tensors (e.g. paged_attention's
-    // context_lens/block_table) whether or not the platform maps device memory
-    // into the host address space.
-
+    // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
+    // arguments and runtime outputs are DEVICE tensors and cannot be read here.
     const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     if (entry_points->bind == nullptr) {
-        LOG_ERROR("host-orch: orch .so framework_bind_runtime was not resolved");
+        LOG_ERROR("host-orch: orch .so framework_bind_orch_context was not resolved");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    rt->active_callable_hash = reinterpret_cast<uint64_t>(entry_points->entry);
-    rt->tensor_access = &tensor_access;
-    // Binds the orchestration .so's own framework_current_runtime, which its
+    orch_ctx.tensor_access = &tensor_access;
+    // Binds the orchestration .so's own framework_current_orch_context, which its
     // inline rt_submit_* read. The host library links a same-named copy from
     // orchestration/common.cpp, but nothing outside the .so includes
     // orchestration_api.h, so nothing reads that one — rt_scope_* and
-    // rt_orchestration_done take the runtime as an argument.
-    entry_points->bind(rt);
+    // rt_orchestration_done take the context as an argument.
+    entry_points->bind(&orch_ctx);
+
+    // What the .so holds for this bind is released when this function leaves, by whichever
+    // path: the state it covers -- the Graph Config registry today -- is paired with
+    // graph_state below, which is a local of this function and dies the same way. The
+    // bound context is one of them: orch_ctx is a local of this frame, so the .so's
+    // global may not outlive it. Unbinding after finish() keeps the context reachable
+    // for whatever the .so still does there.
+    RAIIScopeGuard orch_finish([entry_points]() {
+        if (entry_points->finish != nullptr) entry_points->finish();
+        entry_points->bind(nullptr);
+    });
 
     const BindPhaseMark orch_phase = bind_phase_begin();
     {
         // Recorder jobs borrow this build's state and execute code from its SO.
         // Drain before commit can retire their entries, and before unwinding can
         // release graph_state, orchestrator, or the tensor-access views.
-        RAIIScopeGuard recorder_completion([rt]() {
-            rt->ops->graph_record_wait(rt);
+        RAIIScopeGuard recorder_completion([&orch_ctx]() {
+            orch_ctx.ops->graph_record_wait(&orch_ctx);
         });
-        rt_scope_begin(rt);
+        rt_scope_begin(&orch_ctx);
         entry_points->entry(orch_l2);
-        rt_scope_end(rt);
+        rt_scope_end(&orch_ctx);
     }
-    rt_orchestration_done(rt);
+    rt_orchestration_done(&orch_ctx);
+    rt->inline_completed_tasks = orchestrator.inline_completed_tasks;
 #if SIMPLER_ORCH_PROFILING
     // Per-sub-step cumulatives across this bind's submits. The accumulators only
     // exist in a SIMPLER_ORCH_PROFILING build (build_runtimes.py --profiling-orch 1),
@@ -835,12 +1014,8 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    ReadyQueuePopulations ready_queue_populations{};
-    SharedMemoryTaskHeader &tasks = host_sm_handle.header->tasks;
-    for (int32_t task_id = 0; task_id < total_tasks; ++task_id) {
-        const ChipTaskSlotState &slot = tasks.get_slot_state_by_task_id(task_id);
-        ready_queue_populations.add_task(slot.active_mask, slot.task_attrs, slot.task_kind);
-    }
+    // Submission already classified each slot while its fields were hot.
+    ReadyQueuePopulations ready_queue_populations = orchestrator.ready_queue_populations;
 
     // Bind Graph tasks to retained Definition addresses. The slot holds the
     // prepared source until synchronous publication consumes it.
@@ -851,19 +1026,8 @@ int32_t run_host_orchestration(
 
     ReadyQueueCapacities ready_queue_capacities{};
     const int32_t ready_queue_status = derive_ready_queue_capacities(ready_queue_populations, &ready_queue_capacities);
-    if (ready_queue_status != 0) {
-        LOG_ERROR(
-            "host-orch: ready queue reachable population exceeds %" PRIu64 " (ready=%" PRIu64 "/%" PRIu64 "/%" PRIu64
-            ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ", graph_prepare=%" PRIu64 ")",
-            READY_QUEUE_CAPACITY_LIMIT, ready_queue_populations.ready[0], ready_queue_populations.ready[1],
-            ready_queue_populations.ready[2], ready_queue_populations.ready_sync[0],
-            ready_queue_populations.ready_sync[1], ready_queue_populations.ready_sync[2], ready_queue_populations.dummy,
-            ready_queue_populations.graph_prepare
-        );
-        LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, SIMPLER_ERROR_READY_QUEUE_OVERFLOW, ready_queue_status);
-        return ready_queue_status;
-    }
-    rt->prebuilt_layout.sched.capacities = ready_queue_capacities;
+    if (ready_queue_status != 0) return ready_queue_status;
+    plan.layout.sched.capacities = ready_queue_capacities;
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
     // The count travels inside the header the restack copies wholesale, which is
@@ -896,16 +1060,10 @@ int32_t run_host_orchestration(
     const uint64_t image_bytes = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage)).end;
     runtime->dev.sm_image_bytes = image_bytes;
 
-    // Only now are both sizes known, so this is where the two device regions are
-    // committed: the arena up to its shared-memory tail, and the graph heap to the
-    // bytes orchestration actually handed out. setup_static_arena commits per
-    // region and short-circuits a request an existing one already covers, so a
-    // repeated workload pays for neither twice and the heap is grow-only across a
-    // Worker's binds.
-    const BindPhaseMark static_arena_phase = bind_phase_begin();
+    // Orchestration determines the required span. Bind checks it against the
+    // configured fixed capacity before committing any device heap or image.
     // The compact shared-memory image is the only per-run tail in the device
     // arena. GraphExecution is initialized later in each outer Graph heap.
-    const uint64_t device_arena_bytes = layout.off_copied_end + image_bytes;
     // A graph whose every output is caller-owned allocates nothing, but its tasks
     // still carry the window's base as their zero-length packed buffer, so the
     // region has to exist for that address to be rebasable. Asking for 0 would
@@ -919,107 +1077,58 @@ int32_t run_host_orchestration(
         std::max<uint64_t>(orchestrator.task_allocator.heap_used_bytes(), CHIP_ALIGN_SIZE),
         DeviceArena::kDefaultBaseAlign
     );
-    if (api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes) != 0) {
-        LOG_ERROR(
-            "host-orch: failed to commit %" PRIu64 " bytes of graph heap + %" PRIu64 " bytes of device runtime arena",
-            heap_bytes, device_arena_bytes
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, device_arena_bytes);
-        record_bind_phase(HostPhaseKind::BindStaticArena, static_arena_phase, attrs);
-    }
-
-    const BindPhaseMark sm_phase = bind_phase_begin();
-    void *device_arena = api->acquire_pooled_runtime_arena();
-    if (device_arena == nullptr) {
-        LOG_ERROR("%s", "host-orch: failed to acquire the pooled runtime arena");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    char *arena_dev = static_cast<char *>(device_arena);
-    void *device_sm = arena_dev + layout.off_copied_end;
-    runtime->set_gm_sm_ptr(device_sm);
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, image_bytes);
-        record_bind_phase(HostPhaseKind::BindSharedMem, sm_phase, attrs, image_bytes);
-    }
-
-    const BindPhaseMark heap_phase = bind_phase_begin();
-    void *gm_heap = api->acquire_pooled_gm_heap();
-    record_bind_phase(HostPhaseKind::BindGmHeap, heap_phase);
-    if (gm_heap == nullptr) {
-        LOG_ERROR("host-orch: failed to acquire the pooled GM heap");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    // The virtual heap window sits above every device address, which is what keeps
-    // a real address from being mistaken for one the rebase has to move. Device
-    // memory is the only source of addresses this pass cannot inspect one by one,
-    // so its base is checked here.
-    always_assert(
-        reinterpret_cast<uint64_t>(gm_heap) < HEAP_VIRTUAL_BASE && "device memory reaches into the virtual heap window"
-    );
-    // The alignment bind_graph_definitions checked on the virtual base — a Graph
-    // task's runtime storage must land on alignof(ChipTaskStorage) — carries to
-    // the real base only while the two are congruent: both are aligned to
-    // kDefaultBaseAlign, and that covers the storage's own requirement.
-    static_assert(
-        HEAP_VIRTUAL_BASE % DeviceArena::kDefaultBaseAlign == 0,
-        "the virtual heap base must share the committed region's alignment"
-    );
-    static_assert(
-        alignof(ChipTaskStorage) <= DeviceArena::kDefaultBaseAlign,
-        "a sub-task's storage alignment must be covered by the heap region's base alignment"
-    );
-    always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
-    const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
-
-    // One host source for one copy: the copied zone and shared-memory image at
-    // exactly the offsets they occupy on the device.
-    // Over-allocated and rounded up because every segment offset is
-    // CHIP_ALIGN_SIZE-aligned and ChipTaskSlotState is alignas(64), which a byte
-    // vector's data() is not.
-    const uint64_t copied_bytes = layout.off_copied_end - layout.off_copied_begin;
-    const uint64_t upload_bytes = copied_bytes + image_bytes;
-    // Assembled in staging the runner retains rather than in a buffer that dies
-    // with this frame: publication is a separate step, so the bytes have to still
-    // be here when it reads them. Over-allocated by the alignment the layout
-    // needs, and handed over uninitialized: what this bind writes are the copied
-    // zone and the live segments `compact_live_image` emits, so the alignment gaps
-    // between segments carry whatever the block last held. No device code reads a
-    // gap — every reader indexes a segment through the layout — which is what makes
-    // clearing the whole block per bind unnecessary rather than merely expensive.
-    void *staging_addr = nullptr;
-    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), CHIP_ALIGN_SIZE, &staging_addr) != 0 ||
-        staging_addr == nullptr) {
-        LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    char *upload_base = static_cast<char *>(staging_addr);
-
-    // The copied zone carries no host address: the orchestrator and the ops table are
-    // both host-only, and no device code may reach host memory through the image.
-    // Their work is done, so the pointers go early rather than at the guard's scope
-    // exit.
-    rt->orchestrator = nullptr;
-    rt->ops = nullptr;
-    std::memcpy(upload_base, static_cast<const char *>(host_arena.base()) + layout.off_copied_begin, copied_bytes);
-    const uint64_t compacted = sm_layout::compact_live_image(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
-    );
-    always_assert(compacted == image_bytes);
-
-    // Prepared, not published: `publish_run_image_impl` performs this write, and
-    // records the BindArenaH2d segment that measures it. The pool counters travel
-    // with the record because only this bind knows them; the rest of that
-    // segment's attributes the publication rebuilds from `dev` and the length.
-    runtime->set_pending_publication(
-        arena_dev + layout.off_copied_begin, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems,
-        bind_usage.scalar_elems
-    );
+    plan.host_sm = host_sm;
+    plan.sm_size = sm_size;
+    plan.task_capacity = task_capacity;
+    plan.heap_bytes = heap_bytes;
+    plan.image_bytes = image_bytes;
+    plan.total_tasks = total_tasks;
+    plan.bind_usage = bind_usage;
     return total_tasks;
+}
+
+// Re-enter only the resource commit. The callback and HOST copies have already
+// completed, and their outputs stay owned by the slot while it waits.
+int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
+    if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
+    api->set_prepare_plan(plan);
+    plan->resume(*runtime);
+    host_phase_trace_note_submitted(static_cast<uint64_t>(plan->total_tasks));
+    if (plan->staging_bytes != 0) {
+        void *staging = nullptr;
+        size_t capacity = 0;
+        api->get_retained_temp_buffer(&staging, &capacity);
+        // Device addresses are baked into the callback's graph. Its stamped
+        // slot excludes trim, so this is a current-epoch reference, never a grow.
+        if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
+        const int rc = api->acquire_retained_temp(plan->staging_bytes, &staging, &capacity);
+        if (rc != 0) {
+            if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+                if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+                plan->park(*runtime);
+            }
+            return rc;
+        }
+        if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const int32_t result = commit_host_plan(runtime, api, *plan);
+    if (result == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+        // A backend without retained-plan support must fail rather than invoke
+        // an already completed callback again on the caller's retry.
+        if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+        plan->park(*runtime);
+        return result;
+    }
+    if (result < 0) return result;
+    runtime->dev.host_total_tasks = result;
+    void *device_arena = api->acquire_pooled_runtime_arena();
+    if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    runtime->set_prebuilt_arena(device_arena, plan->layout.off_runtime);
+    plan->committed = true;
+    if (api->get_prepare_plan() != plan) {
+        dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);
+    }
+    return 0;
 }
 
 }  // namespace
@@ -1054,8 +1163,8 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     for (const ChildKernelAddr &c : out->kernel_addrs) {
-        if (c.func_id < 0 || c.func_id >= RUNTIME_MAX_FUNC_ID) {
-            LOG_ERROR("func_id=%d is out of range [0, %d)", c.func_id, RUNTIME_MAX_FUNC_ID);
+        if (c.func_id < 0 || c.func_id >= CHIP_MAX_FUNC_ID) {
+            LOG_ERROR("func_id=%d is out of range [0, %d)", c.func_id, CHIP_MAX_FUNC_ID);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
@@ -1115,12 +1224,12 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
             dlclose(handle);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        // The orch .so has its own framework_bind_runtime / g_current_runtime
-        // (orchestration/common.cpp is compiled into it); resolve it now so the
-        // per-run bind can set it before the .so's inline rt_submit_* run.
-        void *bind_sym = dlsym(handle, "framework_bind_runtime");
+        // The orch .so has its own framework_bind_orch_context and the context
+        // pointer it sets (orchestration/common.cpp is compiled into it); resolve it
+        // now so the per-run bind can set it before the .so's inline rt_submit_* run.
+        void *bind_sym = dlsym(handle, "framework_bind_orch_context");
         if (bind_sym == nullptr) {
-            LOG_ERROR("host-orch: orch .so does not export framework_bind_runtime: %s", dlerror());
+            LOG_ERROR("host-orch: orch .so does not export framework_bind_orch_context: %s", dlerror());
             dlclose(handle);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1137,6 +1246,11 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         auto *eps = new HostOrchEntryPoints{};
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
+        // Optional, and looked up without failing the registration: a .so built before this
+        // entry point existed holds nothing per bind. dlerror() is drained here so the next
+        // caller does not read this miss as its own failure.
+        eps->finish = reinterpret_cast<OrchestrationFinishFunc>(dlsym(handle, "framework_finish_orch"));
+        (void)dlerror();
         out->host_dlopen_handle = handle;
         out->host_orch_func_ptr = eps;
         LOG_INFO("host-orch: loaded orchestration entry '%s' on host", orch_func_name);
@@ -1184,7 +1298,7 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_ERROR("orch_args pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int transfer_status = validate_program_tensor_transfers(orch_args);
+    const int transfer_status = validate_program_tensor_transfers(orch_args, true, signature, sig_count);
     if (transfer_status != 0) return transfer_status;
     // host_build_graph host-orch: register_callable_impl resolved the
     // orchestration entry on the host and passed it here as host_orch_func_ptr;
@@ -1192,6 +1306,15 @@ extern "C" int bind_callable_to_runtime_impl(
     int tensor_count = orch_args->tensor_count();
     int scalar_count = orch_args->scalar_count();
     LOG_INFO("RT2 bind: %d tensors + %d scalars, host orchestration mode", tensor_count, scalar_count);
+
+    if (auto saved = api->get_prepare_plan()) {
+        const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
+        if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
+        host_phase_trace_begin(api);
+        const int rc = resume_host_plan(runtime, api, plan);
+        if (rc != 0) host_phase_trace_end(api);
+        return rc;
+    }
 
     // Rebinding an unpublished run must not replace its source or device owners.
     if (runtime->pending_publication().bytes != 0 || !runtime->pending_publication().prerequisites.empty()) {
@@ -1203,6 +1326,7 @@ extern "C" int bind_callable_to_runtime_impl(
     auto host_phase_guard = RAIIScopeGuard([runtime, api, &prepared]() {
         if (!prepared) {
             runtime->clear_pending_publication();
+            runtime->clear_prepared_publication();
             host_phase_trace_end(api);
         }
     });
@@ -1211,27 +1335,30 @@ extern "C" int bind_callable_to_runtime_impl(
     if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // The heap takes no configuration, so a set ring_heap reaches nothing in this
-    // runtime — most often it is a config written for the reclaiming one, whose knob
-    // it still is.
-    if (read_ring_override(ring_heap, 0) != 0) {
-        LOG_WARN(
-            "%s", "host_build_graph ignores ring_heap: its graph heap is committed after orchestration at the "
-                  "size the graph turned out to need"
-        );
+    const uint64_t heap_override = read_ring_override(ring_heap, 0);
+    const uint64_t heap_capacity = heap_override == 0 ? 256ULL * 1024 * 1024 : heap_override;
+    if (heap_capacity < 1024 || heap_capacity > MAX_HEAP_CAPACITY) {
+        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
     ChipStorageTaskArgs device_args;
 
-    // This run's host-view window. The accessor owns every mapping it
-    // registers and releases them on every exit path, so no host view outlives
-    // the point at which a task could make it stale.
-    HostTensorAccessor tensor_access(api);
+    // Explicit HOST/NONE views are validated before any tensor copy and remain
+    // bound until all host recording threads have finished.
+    HostTensorAccessor tensor_access;
+    for (int i = 0; i < tensor_count; ++i) {
+        const ChipTensor &t = orch_args->tensor(i);
+        if (t.address_space == AddressSpace::HOST && t.transfer == TensorTransfer::NONE &&
+            !tensor_access.add(t, signature[i])) {
+            LOG_ERROR("host-orch: invalid or overlapping HOST argument %d", i);
+            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        }
+    }
 
-    // The caller device buffers this run produces, collected from the signature below and
-    // declared before orchestration runs — a concurrently preparing run asks about them from
-    // inside its own graph build, so the answer has to be in place by then.
+    // Caller device writes remain recorded for the lane's dependency and
+    // lifetime checks; they do not grant a host view of the allocation.
     std::vector<CallerBufferSpan> written_spans;
 
     // A lease recorded by an earlier bind names an offset this bind is about to
@@ -1254,9 +1381,8 @@ extern "C" int bind_callable_to_runtime_impl(
     const BindPhaseMark args_phase = bind_phase_begin();
     RetainedTempBump bump;
     const size_t required_temp_bytes = packed_temp_bytes(orch_args);
-    if (!bump.begin(api, required_temp_bytes)) {
-        LOG_ERROR("Retained temp buffer grow failed: required bytes %zu", required_temp_bytes);
-        return PTO_RUNTIME_ERR_INTERNAL;
+    if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
+        return rc;
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
@@ -1270,23 +1396,8 @@ extern "C" int bind_callable_to_runtime_impl(
         if (t.is_device_memory()) {
             always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "caller tensor reaches into the virtual heap window");
             LOG_DEBUG("  ChipTensor %d: child memory, pass-through (0x%" PRIx64 ")", i, t.buffer.addr);
-            // The bytes stay where the caller put them, so orchestration has no
-            // copy-in buffer to read them from. Claim the span now and let the
-            // platform resolve a means only if an access actually lands in it.
-            if (!tensor_access.add_child_memory(t.buffer.addr, t.buffer.size)) {
-                LOG_ERROR("host-orch: could not claim child-memory tensor %d (0x%" PRIx64 ")", i, t.buffer.addr);
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
-            // This is the one place an argument's direction is known, so it is where this run
-            // says which caller buffers it produces. Another run's host graph build asks that
-            // question before reading one; merely naming an allocation says nothing, so an input
-            // shared read-only by two runs stays readable to both.
-            //
-            // A device tensor the signature does not cover is refused. Direction is the only thing
-            // this argument's handling turns on — it is passed through rather than copied either
-            // way — so an uncovered index is an argument list the callable does not describe, and
-            // neither answer is available: declaring it would refuse a legal shared read, and not
-            // declaring it would let a concurrently preparing run read bytes nobody has produced.
+            // The signature supplies the caller-write set. An uncovered device
+            // argument cannot be classified as read-only or writable.
             if (signature == nullptr || i >= sig_count) {
                 LOG_ERROR(
                     "host-orch: device tensor %d has no entry in this callable's %d-entry signature. A device "
@@ -1302,11 +1413,18 @@ extern "C" int bind_callable_to_runtime_impl(
             continue;
         }
 
+        if (t.transfer == TensorTransfer::NONE) {
+            device_args.add_tensor(t);
+            continue;
+        }
+
         void *host_ptr = reinterpret_cast<void *>(static_cast<uintptr_t>(t.buffer.addr));
         size_t size = static_cast<size_t>(t.nbytes());
         // An empty tensor addresses nothing, so it takes no slice and carries a
         // null address rather than one aliasing the next tensor's.
         if (size == 0) {
+            t.address_space = AddressSpace::DEVICE;
+            t.transfer = TensorTransfer::NONE;
             t.buffer.addr = 0;
             device_args.add_tensor(t);
             continue;
@@ -1351,18 +1469,8 @@ extern "C" int bind_callable_to_runtime_impl(
         );
         LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
-        // host_build_graph runs the orchestrator on the host, which may read
-        // host-memory control tensors (e.g. paged_attention's context_lens and
-        // block_table) via get_tensor_data to shape the graph. A pure output
-        // has no valid readable bytes before execution, and a5 cannot map it;
-        // exposing its caller buffer would therefore make reads unsafe. Leave
-        // it unregistered so both get_tensor_data and set_tensor_data fail
-        // closed during orchestration.
-        if (!is_pure_output && !tensor_access.add(reinterpret_cast<uint64_t>(dev_ptr), size, host_ptr)) {
-            LOG_ERROR("host-orch: no host view for tensor %d (dev_ptr %p, %zu bytes)", i, dev_ptr, size);
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-
+        t.address_space = AddressSpace::DEVICE;
+        t.transfer = TensorTransfer::NONE;
         t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
         always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
         device_args.add_tensor(t);
@@ -1379,58 +1487,22 @@ extern "C" int bind_callable_to_runtime_impl(
     // Lay out the per-Worker static device arena. The GM heap and the prebuilt
     // runtime arena are two independent pooled device allocations, and neither is
     // committed here: the arena's size is known only once orchestration has
-    // submitted its tasks, and the heap's only once orchestration has allocated
-    // its intermediate buffers. Both are committed by the single
-    // setup_static_arena in run_host_orchestration. Owned by DeviceRunner across
-    // runs — do NOT record in tensor_leases(); the free is deferred to
-    // DeviceRunner::finalize(). The runtime-arena size is determined by replaying
-    // the reserve sequence on a host-side arena.
+    // submitted its tasks and reported the queue populations it can reach, and
+    // the heap's only once orchestration has allocated its intermediate buffers.
+    // Both are committed by the single setup_static_arena in commit_host_plan.
+    // Owned by DeviceRunner across runs — do NOT record in tensor_leases(); the
+    // free is deferred to DeviceRunner::finalize().
     uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
 
-    const BindPhaseMark arena_build_phase = bind_phase_begin();
-    DeviceArena host_arena;
-    RuntimeArenaLayout layout = runtime_reserve_layout(host_arena, task_capacity);
-    if (host_arena.commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
-        LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, static_cast<uint64_t>(layout.arena_size));
-        record_bind_phase(HostPhaseKind::BindArenaBuild, arena_build_phase, attrs);
-    }
+    auto plan = std::make_shared<HostPreparePlan>();
+    plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
+    size_t staging_capacity = 0;
+    api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
+    DeviceArena &host_arena = plan->host_arena;
+    RuntimeArenaLayout &layout = plan->layout;
 
     // Set up orchestration state (consumed by the host orchestrator below)
     runtime->set_orch_args(device_args);
-
-    // -------------------------------------------------------------------------
-    // Build the prebuilt runtime-arena image on host.
-    //
-    // We pre-compute every byte the AICPU's runtime arena would otherwise have
-    // to write at boot: layout offsets, sub-structure init data, and pointers
-    // back to the SM / GM heap. Then we rtMemcpy the image into the pooled
-    // runtime-arena region that DeviceRunner keeps alive across runs. AICPU
-    // boot becomes attach + wire (cheap pointer fixup) + sm_handle->init (SM
-    // reset) + a handful of device-only field fixups.
-    // -------------------------------------------------------------------------
-    const BindPhaseMark runtime_init_phase = bind_phase_begin();
-    // No SM base: the scheduler and sm_handle are device-written now, so nothing
-    // here stores one, and the region is not even committed yet.
-    RuntimeContext *rt =
-        runtime_init_data_from_layout(host_arena, layout, MODE_EXECUTE, /*sm_dev_base=*/nullptr, sm_size);
-    if (rt == nullptr) {
-        LOG_ERROR("runtime_init_data_from_layout failed");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    runtime_wire_arena_pointers(host_arena, layout, rt);
-    // Stash the layout inside the RuntimeContext image so the AICPU can recover every
-    // arena-internal offset after the copy. It is written before orchestration
-    // because orchestration assembles the image this header is part of, and the
-    // publication uploads what it assembled. The runtime arena's device base does
-    // NOT travel — it is on the host Runtime (set_prebuilt_arena below), since the
-    // AICPU needs that pointer before it can dereference the image.
-    rt->prebuilt_layout = layout;
-    record_bind_phase(HostPhaseKind::BindRuntimeInit, runtime_init_phase);
 
     // host_build_graph host-orch: run the orchestrator on the host now, against
     // a host SM mirror, and ship the populated SM to the device. The arena
@@ -1456,52 +1528,16 @@ extern "C" int bind_callable_to_runtime_impl(
         );
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    RuntimeContext orch_rt{};
     {
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2
+            runtime, api, tensor_access, &orch_rt, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
         );
-        // The orchestrator is the only host-view reader; from here the device
-        // owns these buffers, so drop the window on both exits.
-        const size_t view_count = tensor_access.mapping_count();
-        const uint64_t view_bytes = tensor_access.mapped_bytes();
-        const uint64_t device_copies = tensor_access.device_copy_count();
-        // Read before the close, which is where every other observation of this window is taken.
-        const bool tensor_access_deferred = tensor_access.dependency_wait_is_this_runs_cause();
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
-        {
-            char attrs[kBindAttrsCapacity];
-            snprintf(
-                attrs, sizeof(attrs), "count=%zu bytes=%" PRIu64 " devcopy=%" PRIu64, view_count, view_bytes,
-                device_copies
-            );
-            record_bind_phase(HostPhaseKind::BindHostViewClose, view_close_phase, attrs);
-        }
-        // A failed orchestration whose *first* failure was a deferred access: the access is
-        // refused to keep a value nobody has produced out of the graph, and that refusal latches
-        // the fatal which stops the run. Both halves are required, and the mark carries the first
-        // half on its own — the accessors that set it short-circuit once a fatal is latched, so an
-        // orchestration that failed for a reason of its own never reaches here and reports that
-        // reason below. A run's own error is never converted into a retry, because nothing
-        // guarantees a stateful callback raises it again.
-        //
-        // Reported as the depth-one fallback rather than as this run's error. The bytes do not
-        // exist *yet* — the declaring run is still executing — and the lane's answer to that is
-        // the one it already gives a prepared successor it cannot place: leave the run queued and
-        // prepare it again once it reaches the front, which is after its predecessor has retired
-        // and released the declaration. So the build waits for the value it needs, which is the
-        // behaviour this program had before a device argument could be enqueued early, and the
-        // live predecessor is untouched. A cleanup that cannot complete still takes precedence
-        // over this code and fails the run, which is what `cleanup_failed_prepare` grades.
-        if (total_tasks < 0 && tensor_access_deferred) {
-            LOG_INFO(
-                "%s", "host-orch: this run's graph build needs the bytes of a device argument another live run is "
-                      "still producing; preparing at depth one after that run's fence"
-            );
-            return PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
-        }
+        record_bind_phase(HostPhaseKind::BindHostViewClose, view_close_phase, "");
         if (total_tasks < 0) {
             LOG_ERROR("host-orch: orchestration run failed");
             return total_tasks;
@@ -1510,14 +1546,62 @@ extern "C" int bind_callable_to_runtime_impl(
         LOG_INFO("host-orch: submitted %d tasks on host", total_tasks);
     }
 
-    // Orchestration is what committed the device region, sized to cover its
-    // shared-memory tail, so this is the first point at which its base exists.
-    void *runtime_arena_dev = api->acquire_pooled_runtime_arena();
-    if (runtime_arena_dev == nullptr) {
-        LOG_ERROR("%s", "Failed to acquire the pooled runtime arena after orchestration");
+    // -------------------------------------------------------------------------
+    // Build the prebuilt runtime-arena image on host.
+    //
+    // Orchestration has now reported the queue populations its graph can reach
+    // and the shared-memory image size, so the arena is laid out against the run
+    // rather than the queue capacity limits. We pre-compute every byte the AICPU's
+    // runtime arena would otherwise have to write at boot: layout offsets,
+    // sub-structure init data, and pointers back to the SM / GM heap. Then we
+    // rtMemcpy the image into the pooled runtime-arena region that DeviceRunner
+    // keeps alive across runs. AICPU boot becomes attach + wire (cheap pointer
+    // fixup) + sm_handle->init (SM reset) + a handful of device-only field fixups.
+    // -------------------------------------------------------------------------
+    const BindPhaseMark arena_build_phase = bind_phase_begin();
+    const ReadyQueueCapacities ready_queue_capacities = layout.sched.capacities;
+    layout = runtime_reserve_layout(host_arena, task_capacity, ready_queue_capacities);
+    if (host_arena.commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
+        LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    runtime->set_prebuilt_arena(runtime_arena_dev, layout.off_runtime);
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, static_cast<uint64_t>(layout.arena_size));
+        record_bind_phase(HostPhaseKind::BindArenaBuild, arena_build_phase, attrs);
+    }
+
+    const BindPhaseMark runtime_init_phase = bind_phase_begin();
+    // No SM base: the scheduler and sm_handle are device-written now, so nothing
+    // here stores one.
+    RuntimeContext *rt =
+        runtime_init_data_from_layout(host_arena, layout, MODE_EXECUTE, /*sm_dev_base=*/nullptr, sm_size);
+    if (rt == nullptr) {
+        LOG_ERROR("runtime_init_data_from_layout failed");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    rt->inline_completed_tasks = orch_rt.inline_completed_tasks;
+    runtime_wire_arena_pointers(host_arena, layout, rt);
+    // Stash the layout inside the RuntimeContext image so the AICPU can recover
+    // every arena-internal offset after the copy. The runtime arena's device base
+    // does NOT travel — it is on the host Runtime (set_prebuilt_arena below),
+    // since the AICPU needs that pointer before it can dereference the image.
+    rt->prebuilt_layout = layout;
+    record_bind_phase(HostPhaseKind::BindRuntimeInit, runtime_init_phase);
+
+    if (plan->heap_bytes > heap_capacity) {
+        LOG_ERROR(
+            "HBG heap capacity exceeded: required=%" PRIu64 " configured=%" PRIu64 " bytes", plan->heap_bytes,
+            heap_capacity
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    plan->heap_bytes = heap_capacity;
+
+    plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
+    plan->park(*runtime);
+    const int commit_rc = resume_host_plan(runtime, api, plan);
+    if (commit_rc != 0) return commit_rc;
 
     LOG_INFO("Device orchestration ready: %d tensors + %d scalars", tensor_count, scalar_count);
 
@@ -1526,9 +1610,9 @@ extern "C" int bind_callable_to_runtime_impl(
 }
 
 /**
- * Consume this run's metadata in dependency order, synchronously.
- * A failed copy stops publication and consumes the remaining sources. Device
- * destinations remain owned until the failed-prepare cleanup releases them.
+ * Stage this run's metadata in dependency order for the existing launch owner.
+ * A failed stage consumes the pending sources. Device destinations remain
+ * owned until the failed-prepare cleanup releases them.
  */
 extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
@@ -1543,20 +1627,22 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("publish_run_image_impl: no prepared runtime image to publish");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    for (const auto &region : publication.prerequisites) {
-        const BindPhaseMark phase = bind_phase_begin();
-        if (api->copy_to_device(region.device_target, region.source, region.bytes) != 0) {
-            LOG_ERROR("host-orch: metadata prerequisite publication failed");
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        if (region.phase != HostPhaseKind::Count) {
-            record_bind_phase(region.phase, phase, region.attributes.c_str(), region.bytes);
-        }
-    }
-    const BindPhaseMark h2d_phase = bind_phase_begin();
-    if (api->copy_to_device(publication.device_target, publication.source, publication.bytes) != 0) {
-        LOG_ERROR("host-orch: H2D of the runtime image failed");
-        return PTO_RUNTIME_ERR_INTERNAL;
+    // The platform snapshots the sources before this record dies. Onboard
+    // launches carry the image in the RTS packet and queue prerequisites
+    // before AICPU entry. Synchronous backends copy all regions.
+    std::vector<HostMetadataRegion> metadata;
+    metadata.reserve(publication.prerequisites.size() + 1);
+    for (const auto &region : publication.prerequisites)
+        metadata.push_back({region.device_target, region.source, region.bytes});
+    metadata.push_back(
+        {publication.device_target, publication.source, publication.bytes, true, publication.mutable_prefix_bytes,
+         publication.image_references.data(), publication.image_references.size()}
+    );
+    const BindPhaseMark staging_phase = bind_phase_begin();
+    const int metadata_rc = api->stage_launch_metadata(metadata.data(), metadata.size());
+    if (metadata_rc != 0) {
+        LOG_ERROR("host-orch: launch metadata staging failed: %d", metadata_rc);
+        return metadata_rc;
     }
     {
         // The image size and the task count are on the descriptor this bind
@@ -1564,9 +1650,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         // the pool counters had to travel.
         const uint64_t image_bytes = runtime->dev.sm_image_bytes;
         const uint64_t copied_bytes = publication.bytes - image_bytes;
-        // The widest attribute string a segment formats: eight uint64 fields plus
-        // their labels. With the counters ahead of it in the recorded string, this
-        // is the tail a truncation eats first.
+        // Keep the workspace address visible even when the attribute buffer fills.
         char attrs[kBindAttrsCapacity];
         snprintf(
             attrs, sizeof(attrs),
@@ -1574,8 +1658,15 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
             static_cast<uint64_t>(runtime->dev.host_total_tasks), publication.bytes, copied_bytes, image_bytes,
             publication.fanin_elems, publication.tensor_elems, publication.scalar_elems
         );
-        record_bind_phase(HostPhaseKind::BindArenaH2d, h2d_phase, attrs, publication.bytes);
+        record_bind_phase(HostPhaseKind::BindImageStage, staging_phase, attrs, publication.bytes);
     }
+    if (auto saved = api->get_prepare_plan()) {
+        // Keep diagnostics owned by the plan until publication succeeds. An
+        // unpublished abort or failed stage must not strand its graph in TLS.
+        const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
+        dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);
+    }
+    runtime->retain_prepared_publication(std::move(publication));
     return 0;
 }
 
@@ -1605,6 +1696,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     // Close only this run's trace; another run may already own the recorder.
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
+    runtime->clear_prepared_publication();
     release_run_tensor_leases(runtime, api);
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
     // before replaying the active callable's addresses. The chip-callable device
@@ -1631,7 +1723,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
  * @return 0 on success, -1 on failure
  */
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
-    if (runtime == nullptr) {
+    if (runtime == nullptr && execution_rc == 0) {
         LOG_ERROR("Runtime pointer is null");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1645,8 +1737,8 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     LOG_INFO("=== Copying Results Back to Host ===");
 
     // Copy all recorded tensors from device back to host
-    const TensorLease *tensor_leases = runtime->tensor_leases().data();
-    int tensor_lease_count = static_cast<int>(runtime->tensor_leases().size());
+    const TensorLease *tensor_leases = runtime != nullptr ? runtime->tensor_leases().data() : nullptr;
+    int tensor_lease_count = runtime != nullptr ? static_cast<int>(runtime->tensor_leases().size()) : 0;
 
     LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
 
@@ -1655,14 +1747,25 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     SharedMemoryHeader host_header;
     memset(&host_header, 0, sizeof(host_header));
 
-    // The shared-memory status is device state, readable only for a run that
-    // reached a stream.
+    // A common observer's status has no shared-header scheduler provenance.
+    // Only the legacy fallback reads the shared header of a launched run.
     if (execution_rc != 0 && launched != 0) {
         runtime_status = read_runtime_status(runtime, api, &host_header);
+        size_t bytes = 0;
+        const void *payload = api->run_result(&bytes);
+        if (payload != nullptr && bytes == sizeof(int32_t)) {
+            int32_t retirement_rc = 0;
+            memcpy(&retirement_rc, payload, sizeof(retirement_rc));
+            LOG_ERROR("AICore retirement failed: retirement_rc=%d", retirement_rc);
+        }
     }
     if (runtime_status != 0) {
-        int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
-        LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, sched_error_code, runtime_status);
+        if (api->observed_run_status().has_value()) {
+            LOG_ERROR("Observed runtime status: %d (shared scheduler header not read)", runtime_status);
+        } else {
+            int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
+            LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, sched_error_code, runtime_status);
+        }
     }
 
     if (skip_tensor_copy_back) {
@@ -1702,10 +1805,6 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     }
 
     LOG_INFO("=== Result Copy-Back Complete ===");
-
-    if (rc == 0 && runtime_status != 0) {
-        rc = runtime_status;
-    }
 
     return rc;
 }

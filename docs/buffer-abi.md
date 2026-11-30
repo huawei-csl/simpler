@@ -109,9 +109,79 @@ it is the resolved `addr` + `size`. That is the whole of what materialization do
 `AddressSpace` describes the backing's physical HOST/DEVICE location. `Tensor` holds
 only the backing descriptor and view geometry. `TensorTransfer` belongs to each
 TaskArgs entry: `NONE` borrows storage, `H2D` requests Program-managed device storage,
-and `D2H` is reserved and rejected. Callable direction still controls input copies
+`MAP` requests local direct Device access to Host storage, and `D2H` is reserved
+and rejected. Callable direction still controls input copies
 and output copy-back; H2D does not mean every argument is copied in. Buffer identity,
 import grants and `TensorArgType` access checks are unchanged.
+
+`Worker.create_buffer(nbytes)` retains ordinary shared Host backing and its native
+grant. A direct A3 or A5 L2 Worker accepts an explicit per-call mapping request:
+
+```python
+buffer = l2.create_buffer(nbytes)
+tensor = buffer.tensor(shape, DataType.BFLOAT16)
+args.add_tensor(tensor, TensorArgType.INPUT, transfer=TensorTransfer.MAP)
+l2.submit(entry, args).wait()  # entry declares IN; MTE finishes before completion
+l2.release_buffer(buffer)
+```
+
+`add_tensor` records MAP without registering memory or changing the Tensor. During
+submission the owning L2 Worker validates the source grant, retains the Buffer,
+and registers its whole POSIX_SHM backing in the current device context. The A3
+backend obtains the mapped address from `aclrtHostRegister`; the A5 backend uses
+`aclrtHostRegisterV2` and `aclrtHostGetDevicePointer`. Registration is cached
+until Buffer release. Subsequent calls and views reuse the registration while
+preserving their own offsets and geometry. MAP uses the Host backing directly.
+
+For A3 and A5 registration and unregistration, an unbound calling thread becomes
+bound to the Worker's device context. If the calling thread already has a
+different context, the operation restores it before returning. A restoration
+failure after successful registration refuses the submission and keeps the
+registration tracked for cleanup. After successful unregistration, a
+restoration failure is reported and a retry can finish releasing the Buffer
+without unregistering it again.
+
+The ImportRegistry resolves each argument separately as `(base, address_space,
+execution_transfer)`. MAP lowers to the mapped Device base with DEVICE/NONE;
+native NONE and H2D entries keep their own address and transfer. Canonical Buffer
+identity remains common for grants, aliasing and dependency tracking. Overlapping
+H2D/MAP arguments with a callable writer are rejected before preparation.
+
+Tensor remains 144 bytes and BufferDescriptor 88 bytes. Byte 141 is the per-call
+transfer carrier; bytes 142–143 remain padding. No mapping reference is stored in
+a Tensor or transmitted on the wire. Mapping ownership stays in the consumer's
+registry. For a local A3 or A5 TMR L3 Worker, each consuming child establishes or reuses
+its mapping while preparing its MAP arguments, alongside native H2D handling.
+Outer arguments need no MAP declaration. Callback-created views of owned shared
+Host backing are supported; each child resolves its own Device address. Multiple
+backings and overlapping calls are supported, including first-time mappings,
+with parent-owned lifetime and coordinated cleanup. L3 HBG, L4+, remote workers, Host compute leaves, borrowed L2 contexts
+and unresolved native ChipWorker execution reject MAP. See the
+[L3 shared-table contract](design/a5-host-ddr.md#l3-shared-tables).
+
+MAP supports callable IN / OUT / INOUT and ordinary TensorArgType grant checks.
+Device writes go directly to Host backing without a D2H copy. Finish CPU writes
+before submission; wait for Device writers before reading their results on CPU,
+and for all Device uses before modifying or releasing Host storage. Successful
+completion releases the call's uses but keeps the cached registration. Failed
+direct and queued calls also release uses when native last-use and cleanup proofs
+permit it. Framework completion also retires owned HOST/NONE uses on borrowed
+contexts before publishing terminal state; unknown completion retains those uses.
+Exceptional owner teardown unregisters idle cache entries before
+finalizing the device context, while retaining mappings with unproven uses. Busy
+release refuses without revoking admission. Once unregister begins, failed cleanup
+retains backing/context and rejects new uses until cleanup succeeds. Unknown
+completion retains resources. Python memoryviews and derived NumPy arrays must
+also be released before closing backing. See the [example](../examples/a5/tensormap_and_ringbuffer/host_ddr_gather/README.md).
+
+L3 terminal close can request a native owner drain while retaining Host backing.
+Only proven last use permits child use retirement; mappings are then explicitly
+unregistered before recovered owners finalize. Failed drain, unregistration or
+owner finalization retains cleanup records for retry. Child task errors and child
+exit alone do not supply this proof. A3 can retire uses when the native run
+reports safe cleanup. When this proof is unavailable, A3 retains the mapping
+and backing because it has no terminal device drain for Host MAP. See the
+[L3 recovery ordering](design/a5-host-ddr.md#l3-shared-tables).
 
 ```python
 view = Tensor(buffer, shapes=(16,), dtype=DataType.FLOAT32)
@@ -127,11 +197,40 @@ changes `view`. Omitted transfer in `TaskArgs.add_tensor` or the transitional L2
 `address_space`. Both spellings use the same add-time defaults.
 
 Mailbox slots preserve each request in byte 141, formerly reserved view padding;
-standalone Tensor values do not carry it. Re-export and L2 materialization preserve
-the request alongside the view. Chip binders accept HOST/H2D and DEVICE/NONE;
-HOST/NONE returns UNSUPPORTED, and invalid pairs return INVALID_ARGUMENT, before
-any tensor content copy or device allocation. Host-only leaves can use HOST/NONE.
-This does not change HBG's existing host-access implementation. Remote protocol v4
+standalone Tensor values do not carry it. Re-export preserves the request alongside
+the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
+Chip binders accept HOST/H2D and DEVICE/NONE.
+HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
+orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
+INVALID_ARGUMENT before tensor content copying or device allocation. HOST/H2D also requires canonical
+row-major strides and zero `ChipTensor.start_offset`, including for OUT arguments:
+the binders allocate and copy `numel * element_size` bytes from `buffer.addr`,
+without packing strided views or rebasing an element offset. Unsupported HOST
+layouts return UNSUPPORTED in the same whole-call preflight. Overlapping HOST/H2D
+views are also rejected when either callable parameter may write: independent
+device copies cannot preserve writable aliasing. Read-only copies may overlap;
+use explicit device storage to preserve device-side writable aliases. Public `Tensor.byte_offset`
+is folded into the imported address during L2 materialization and remains supported
+for contiguous views. DEVICE/NONE views retain their strides and offsets without
+transport. Host-only leaves can use HOST/NONE.
+HBG registers HOST/NONE view bounds before copying any tensor. `get_tensor_data`
+reads only HOST/NONE IN/INOUT, and `set_tensor_data` writes only HOST/NONE
+OUT/INOUT. Before importing a public HOST/NONE argument, each chip entry also
+checks that its Buffer grant covers the callable direction; a weaker TaskArgs
+tag cannot authorize additional host writes. Strided HOST/NONE views are accepted without packing. Overlapping
+HOST/NONE views with a writer are rejected. Empty views bind but have no readable
+or writable elements. Bind does not create a device allocation for these views.
+
+After H2D binding, the orchestration argument is DEVICE/NONE. Device tasks,
+Graph boundaries and dispatch predicates reject HOST arguments. HBG host access
+rejects DEVICE arguments regardless of producer readiness: it performs no hidden
+D2H/H2D, no device mapping, and no mid-call wait for a producer. If both sides need
+a control tensor, pass two entries as above. H2D copying precedes host orchestration,
+so a host-only write changes only the host backing; it does not update the separate
+device argument. To read a prior device result on the host, wait and explicitly
+copy it before submitting the next call. The caller retains host backing through
+completion; argument registration does not transfer its ownership.
+ Remote protocol v4
 represents only legacy location defaults: its encoder rejects other per-call
 requests before emitting a payload instead of silently dropping them.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
@@ -207,15 +306,19 @@ type change rather than a silently wrong address.
 
 ```python
 h  = worker.create_buffer(nbytes)                 # kind3: explicit shared host buffer (POSIX shm)
-h  = worker.alloc_shared_tensor((M, N), dtype)    # kind3: shape-sized create_buffer
-# inside an orch fn, for device (chip-private) memory:
-d  = orch.alloc_child_tensor(worker, (M, N), dtype)  # kind4: DEVICE_MALLOC on that chip
+
+def orch_fn(orch, args, config):
+    intermediate = worker.alloc_shared_tensor((M, N), dtype)  # managed HeapRing allocation
+    d = orch.alloc_child_tensor(worker_id, (M, N), dtype)      # kind4: DEVICE_MALLOC on that chip
 ```
 
 `create_buffer` returns a `Buffer` backed by a POSIX shm the consumer maps
 lazily on first receipt of a tensor over it (map-once, by identity);
-`alloc_shared_tensor` returns a runtime-managed intermediate over a FORK_SHM ring
-VA. `alloc_child_tensor` allocates device memory on a specific next-level worker
+`alloc_shared_tensor` returns a runtime-managed intermediate. After direct A5 L2 initialization, a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts
+its chip children in new interpreters. These children require explicit shared inputs from
+`create_buffer`. Managed intermediates use `SHARED_FD_SLICE` to locate the backing and offset
+independently of the consumer address. Forked chip children retain `FORK_SHM` for managed intermediates.
+`alloc_child_tensor` allocates device memory on a specific next-level worker
 and wraps the pointer; its `.base` is the device pointer (the `orch.copy_to`
 destination), and a tensor over it must be dispatched only to that worker.
 
@@ -236,6 +339,13 @@ backing storage nor reads or transfers its contents. All views keep the same
 Buffer identity. A Tensor snapshot does not retain allocation ownership or prevent
 explicit Buffer close; submission still validates live registration. Constructing
 a new view from a closed Buffer is rejected.
+
+Domains expose the same Buffer/Tensor interface through `domain.member(rank).buffers[name]`.
+Across nodes, existing `REMOTE_SIDECAR` entries locate VMM backings while preserving canonical
+identity, access, extent and view geometry. Sender and receiver revalidate private registration,
+target chip and the complete descriptor; release or name reuse invalidates old references.
+The domain owns its windows; session entries only borrow them, so ordinary remote free/copy/export
+rejects these entries. Pass domain ref/rank explicitly for context, without inferring it from a Tensor.
 
 `buffer.tensor(shapes, dtype, ...)` is a compatibility forwarding method to this
 constructor. The existing descriptor-based constructor remains available for
@@ -294,26 +404,34 @@ read outputs) or **inside a Python sub-worker** (a compute leaf):
 
 ```python
 h = worker.create_buffer(n * 4)
-torch.frombuffer(h.shm.buf, dtype=torch.float32, count=n).fill_(5.0)  # before run()
+torch.frombuffer(h.host_view(), dtype=torch.float32, count=n).fill_(5.0)  # before run()
 worker.run(my_orch, ...)                                             # orch names tensors only
-result = torch.frombuffer(out_h.shm.buf, dtype=torch.float32, count=n)  # after run()
+result = torch.frombuffer(out_h.host_view(), dtype=torch.float32, count=n)  # after run()
 ```
 
-> **`h.shm` is transitional — wrap it.** Byte access belongs on the view, not on the
-> backing object: a `POSIX_SHM` buffer has an `shm` and a device one never will, so
-> code written against `h.shm.buf` forks by backend and cannot be told "this backing
-> has no host mapping" — it just gets `None`. The accessor that replaces it lands with
-> the view algebra; until then, put `h.shm.buf` behind one helper of your own so the
-> switch is a one-line change. Note also that a `frombuffer` tensor keeps the
-> memoryview alive: drop it before `close()`, or the release raises `BufferError`.
+Use `buffer.host_view()` to export a local Host memoryview independently of its
+backing implementation. Device or closed Buffers reject this operation. Release
+the export and any derived views before closing storage; a live buffer-protocol
+export prevents the underlying mapping from closing. Existing `.shm.buf` callers
+remain supported. Libraries that extract raw pointers must keep the export alive
+for the duration of their use. CPU writes are not synchronized with device readers.
 
 ## How a tensor reaches its consumer (three-way split)
+
+Chip consumers share the private `_materialize_chip_task_args` conversion in
+`simpler.task_interface`: it resolves this invocation's descriptors through the
+caller's `ImportRegistry` and builds a fresh `ChipStorageTaskArgs`. Direct L2,
+serial/staged chip-child dispatch, and the compatibility `ChipWorker` use it.
+Endpoint/callable checks and accepted backing references precede conversion;
+import-cache closure stays with each caller, including after a failed conversion.
+This conversion resolves addresses and preserves views, transfer requests and
+scalar bits. It does not copy tensor contents or authorize external allocations.
 
 A `Tensor` on the wire is materialized differently by each consumer:
 
 | Consumer | What it does |
 | -------- | ------------ |
-| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`, then materialize each one to a `ChipTensor` (map-once, keyed by canonical identity) via `ImportRegistry.materialize_args`, including **strided** views, and submit with `_submit_chip_run_materialized`. |
+| **Chip leaf (L2 runtime)** | Decode the POD blob with `read_args_from_blob`, then materialize each one to a `ChipTensor` (native identity or validated mapping reference) via `ImportRegistry.materialize_args`, including **strided** views, and submit with `_submit_chip_run_materialized`. |
 | **Python sub-worker** (compute) | Map each one into a `MappedArg`; the callable computes with `torch.frombuffer(arg.buffer, ...)`. No `ChipTensor`. |
 | **Nested L4→L3 orch** (forwarding) | **Re-export** each backing to a descriptor `H'` that keeps the source's canonical identity — no pass-through, no map on the forwarding hop. |
 
@@ -347,7 +465,8 @@ gates, or keys on it.
 
 | Backend | Materializes to | `body` must be | Used for |
 | ------- | --------------- | -------------- | -------- |
-| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` / `alloc_shared_tensor` |
+| `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` |
+| `SHARED_FD_SLICE` | an allocation-bounded view of a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
@@ -398,11 +517,9 @@ completion token for a downstream task to depend on.
 
 This page describes the memory model end to end. **The dispatch wire is
 connected**: `TaskArgs` carries the `Tensor`, `Tensor(buffer, ...)` reaches a
-consumer, and the submit-time checks above run on every submit. Still absent are
-the other allocators (`alloc_shared_tensor`, `alloc_child_tensor`), and the
-endpoint x `address_space` check inside `materialize` — a device backing resolved
-there yields a pointer meaningful only on its owner chip, and today that is
-enforced where a task is submitted rather than where it is materialized.
+consumer, and the submit-time checks above run on every submit. A device backing
+resolved by `materialize` yields a pointer meaningful only on its owner chip.
+The submit path enforces this endpoint and `address_space` check.
 
 **There is no second blob format.** A `Tensor` travels in the TaskArgs mailbox
 blob that `write_blob` / `read_blob` implement in
@@ -447,9 +564,82 @@ and then closes the backing, so a submission accepted between the sample and the
 close can still map an identity that release is about to unlink. Bringing host
 backing release inside the fence is part of the P2 lifecycle work above.
 
-This boundary covers the public Worker TaskArgs path. The low-level ChipWorker
-POD compatibility entry and external borrowed-pointer construction remain separate
-migration work. It introduces no HOST/NONE chip execution or cross-side mapping.
+This registration boundary covers `Worker` TaskArgs submission, including
+[borrowed device sources](#borrowed-device-sources-at-direct-l2).
+`ChipWorker.run(handle, args)` also accepts `TaskArgs`, using the same snapshot,
+import registry and POD conversion for scalars, contiguous HOST/H2D arguments and explicit HOST/NONE views. It rejects
+DEVICE descriptors before any import: device provenance and source retention
+belong to `Worker(level=2).submit`. The resolved `ChipStorageTaskArgs` entry
+remains a compatibility path with caller-managed addresses.
+
+A synchronous ChipWorker call owns its imported host mappings through native
+return, including output copies. A binding failure releases those mappings.
+`RunPreparationRefused` releases this call's imported host mappings; later calls
+still require a usable context. Other native-call exceptions leave completion
+unproven, so the imports remain alive,
+further public `run` calls are refused, and only successful `finalize` releases
+them. Failed teardown preserves them for retry. Public `run` and `finalize` are
+serialized. Descriptors do not retain the caller's allocation: callers must keep
+host storage valid through successful return or successful teardown after an
+error; no Buffer ownership transfers to ChipWorker. HOST/NONE is consumed by HBG host orchestration; it provides no cross-side mapping.
 Explicit task dependencies stay an L3 orchestration concept: a direct L2
 submission is one task, so no `TaskArgs` dependency entry reaches the chip
 through this path.
+
+## Borrowed device sources at direct L2
+
+```python
+from simpler.buffer import Buffer
+from simpler.task_interface import DataType, TaskArgs, Tensor
+
+# worker is initialized and owns the device context containing ptr.
+source = Buffer.wrap(address=ptr, nbytes=capacity, location=worker.device_location)
+args = TaskArgs()
+args.add_tensor(Tensor(source, shapes=(count,), dtype=DataType.FLOAT32))
+run = worker.submit(callable_handle, args)
+run.result()
+source.close()  # revokes the registration; does not free ptr
+```
+
+`BufferLocation` identifies one native environment binding, not just a device
+ordinal or a Python Worker's READY state. The binding records the process,
+a non-repeating native incarnation, context generation, device and ownership
+policy. Source wrapping, descriptor validation and submission compare against
+the same binding. Successful native teardown invalidates it even if a facade
+still says READY; failed rollback or teardown retains it for cleanup retry.
+The binding's generation is independent of Buffer and pipeline generations.
+
+The public provider is an initialized direct L2 `Worker` with owned or borrowed
+RTS initialization.
+Another Worker, a forked process, or a closed context cannot use that location.
+Reading this descriptor does not require a current RTS context. Device execution
+separately checks the runner's adopted RTS context; the logical identity is not
+an RTS reset detector or a check of the external pointer's actual allocation.
+`Worker.init(borrowed_context_generation=...)` attaches a borrowed RTS context;
+source wrapping does not perform that attachment and does not support HOST/remote
+wrapping.
+No new wire placement field or cross-Worker grant is introduced.
+
+Wrapping creates a source registration, without adding a consumer allocation
+or mapping. Submission checks the complete descriptor and source liveness,
+then installs a private consumer snapshot and reserves the source through run
+finalization. The existing geometry, direction/grant, transfer, exact-worker
+and import checks still apply. Live source ranges cannot overlap; overlap with
+Worker-owned allocations is rejected on attachment. Derive multiple views
+from the existing Buffer rather than wrapping its address again.
+
+`source.close()` refuses in-flight use and revokes an idle registration under
+the same source lock that reserves submissions. Cached consumer metadata
+cannot revive it. Rewrapping a released address mints a different identity.
+`Worker.free` never frees source storage. Worker copy operations currently
+accept owned buffers only; use the external allocator's IO for source storage.
+
+The caller guarantees the actual device, capacity, address stability and
+physical lifetime, including recovery from failed execution. Neither Buffer
+nor Tensor retains a Python allocation owner. A materialization failure
+releases its reservation. An exception after native entry, or a reported run
+error, conservatively retains it: this path has no completion-proof API for
+failed calls. The source context token is also invalidated after these errors.
+Such registrations remain unusable for close/reuse; discarding
+a handle or resetting the device is not reported as proof by this API. Worker
+close drains unawaited successful runs, but may also reset the device it owns.

@@ -17,8 +17,8 @@
  * translation units need only the kinds:
  *
  *   - the host trace and record store, which format and file the records;
- *   - host_build_graph/host/orchestrator.cpp, which raises the kinds but needs
- *     none of the record machinery;
+ *   - the host_build_graph orchestrator's submit translation units, which raise the
+ *     kinds but need none of the record machinery;
  *   - orchestration_api.h, compiled into the orchestration .so, where the
  *     platform's host headers are absent.
  *
@@ -49,10 +49,11 @@ enum class HostPhaseKind : uint32_t {
     BindSharedMem,
     BindRuntimeInit,
     BindHostOrch,
-    BindGraphUpload,
+    BindGraphPack,
     BindArenaH2d,
     BindHostViewClose,
-    // Recorded by the host orchestrator (host_build_graph/host/orchestrator.cpp).
+    // Recorded by the host orchestrator: the ordinary path in
+    // host_build_graph/host/orchestrator.cpp, the Graph path in host/graph_submit.cpp.
     OrchSubmitTask,       // submit_task_common: one ordinary task
     OrchAllocTensors,     // prepare_task: one alloc_tensors slot
     OrchRecordSubTask,    // graph_record_submit_sub_task: one recorded sub-task
@@ -66,6 +67,8 @@ enum class HostPhaseKind : uint32_t {
     OrchSubmitAdmit,    // rt_submit_graph: entry until the Graph is admitted
     OrchRecordHandoff,  // rt_graph_begin's return until the recorder's first sub-task
     OrchGeneratedArgs,  // between two submissions: the generated code's own arg setup
+    // Host metadata snapshotting in publish_run_image_impl; no device upload.
+    BindImageStage,
     Count
 };
 

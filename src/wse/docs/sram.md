@@ -1,0 +1,190 @@
+# Fixed device memory
+
+WSE establishes its memory windows when the Worker initializes. The platform
+provides one local application window per Core, a shared sync SRAM window on
+each chip, and an optional chip-global memory window. Addresses and lengths belong to the
+device context and stay valid until it closes.
+
+The simulation configures each Core's total SRAM capacity and runtime
+reservation in bytes. In the simulated address space each Core occupies one
+contiguous block, starting with Core 0. Its application area starts at the
+beginning of the block and its private runtime area occupies the tail.
+A Core's block starts after the **full capacities** of preceding Cores.
+Applications query each window so their layouts also work on platforms that
+map the windows at different device addresses.
+
+The simulation spec sets the chip-global window capacity with
+`hardware.global_memory_bytes`. A zero capacity disables this window.
+Host copies can populate both local and global windows. Moving data from
+global memory to a Core during execution requires a separate transfer.
+
+The fixed device specification sets two capacities, `hardware.kernel_sync_sram_bytes`
+and `hardware.calendar_sync_sram_bytes`. Each executing Core receives the same
+kernel base and extent in its GlobalContext. The Host planner assigns dependency
+words within the calendar region. The platform initializes the memory when
+creating the Worker. Kernel words persist between submissions until their owners
+reset them at a safe synchronization point.
+
+## Worker usage
+
+```python
+import torch
+from simpler import Worker
+from simpler.task_interface import DataType
+
+worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0)
+worker.init()
+try:
+    core3 = worker.get_base_addr(coreid=3)
+    data = torch.arange(16, dtype=torch.float32)
+    address = core3 + 128
+    worker.copy_to(address, data)
+    tensor = address.tensor(shapes=(16,), dtype=DataType.FLOAT32)
+
+    global_memory = worker.get_base_addr(memory="global")
+    worker.copy_to(global_memory + 128, data)
+finally:
+    worker.close()
+```
+
+`get_base_addr(coreid=0)` also selects local SRAM. The explicit form is
+`get_base_addr(memory="local", coreid=0)`. Global memory has chip scope and
+takes no Core ID. When global memory is disabled, querying it reports that
+the window is unavailable.
+
+Address arithmetic and copy offsets are in bytes. A derived address retains
+its original window identity and available length. Copies must fit in that
+window, including when the adjacent address belongs to another Core.
+Application copies cannot write the runtime reservation. Layouts that need
+object-level overlap checks must also track the offset and length of each
+object placed within a window.
+
+## Lifetime
+
+The Worker owns the fixed windows. `malloc` and `free` are unsupported on
+this platform. Window identity and the existing run-borrowing rules protect
+in-flight device work. Closing the Worker invalidates its addresses after
+execution drains. Device contexts have independent windows and ownership
+registries. The kernel and calendar sync areas are zero on Worker initialization and
+persist across submissions. Kernels may reuse their offsets after consumers
+finish, or after an explicit acknowledgment. Once the preceding execution
+drains, the Host binds a calendar word to its current value plus the number
+of required publications. Every participating PE compares against that bound
+target, including when the 32-bit count wraps.
+
+## Runtime reservation
+
+Each Core stores its own `core_control` record. An idle Core needs only this
+record, which holds the four PE calendar cursors. A Core with work also stores
+its Block records in `block_queue`, the per-PE row indices in `pe_calendar`, the `local_task` record
+for each distinct task it executes, and that task's `dependencies`. Each Block's
+Tensor and scalar descriptors reside with the Core that executes it. Task
+records contain references to their predecessors' completion signals.
+
+Calendar completion, Block joins and Group arrivals use words in the chip-shared
+runtime sync range. Participating PEs independently read or update their
+assigned words. Kernel authors can publish a value in the application sync
+range with a release store, observe it with an acquire load, or use an atomic
+read-modify-write for multiple producers. Use a payload's local or global
+address separately from its synchronization address.
+
+Every Core executing a kernel holds a `region_map` of the fixed SRAM windows
+and the `allocations` admitted for this run's Tensor arguments. A kernel can
+resolve an address in another Core's admitted window, including an address
+passed as a scalar. Preparing these lookup tables does not copy Tensor data.
+
+Set `CallConfig.output_prefix` to obtain `wse_sram.json`. In `sections`, each
+entry gives its `name`, numeric `kind`, owning Core, address and byte length.
+In `cores`, compare each `runtime_used` with its `reserve`. The valid runtime
+address interval is `[runtime_base, runtime_base + reserve)`.
+The `sync_memory` entry gives the chip-wide base and capacity, application
+size, runtime offset and size, and each allocated calendar word's offset,
+width, initial value, target and role. `global_memory` gives the chip-global
+base and capacity. The simulator reserves
+virtual memory at init and the OS backs pages as they are touched. The
+committed-memory count describes modeled capacity, and `application_used`
+includes the whole registered local application window. Tracking written bytes
+requires observing individual transfers and stores.
+
+As an example, place one SS on Core 6, its synchronized Group on Cores 2 and
+6, and a final SS on Core 3. Each of the three participating Cores holds its
+own task records. The Group arrival word belongs to chip-shared sync SRAM.
+Adding SS tasks on Core 6 grows Core 6's task state. Core 0 remains at its fixed
+control-record size. The same rules apply when the caller assigns work to Core 0.
+
+Admission checks each Core against its own reservation before GO. On overflow,
+`wse_prepare_error.txt` identifies the Core and section, the requested bytes,
+remaining bytes and configured reservation. Releasing the rejected run's state
+allows a later valid submission on the same Worker.
+
+All runs use the configured Core count. Tensor ownership remains fixed when
+task placement changes.
+
+## Trace application memory in wsesim
+
+The optional Linux AArch64 collector measures application memory in a run with
+one Worker and one submission. It resolves each executed CPU ELF operand against
+the Worker's configured windows. An access to the issuing Core's SRAM is local,
+an access to another Core's SRAM is remote, and the chip's global window has
+its own category. Host copies are recorded after a successful transfer.
+
+Build the client with the DynamoRIO SDK. Start a workload with the capture
+launcher so it compiles the PE kernels with WSE Tile probes. An existing kernel
+ELF needs to be rebuilt to expose those probes. The workload uses the ordinary
+PTO calls and sets `enable_chip_swimlane` to its desired level for the same
+submission. Use a fresh output directory.
+
+```bash
+cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
+    -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
+cmake --build build/wse-memory-client
+run_dir=build/ss-group-memory
+python -m simpler_setup.tools.wse.memory_capture --mode all \
+    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
+    --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
+    python -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
+python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
+python -m simpler_setup.tools.wse.memory_report "$run_dir"
+```
+
+| Output | How to use it |
+| ------ | ------------- |
+| `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile/scalar accesses with physical issuer, destination window, offset and bytes. The decoded data can be consumed independently. |
+| `merged_swimlane.json` | Open in Perfetto. Inspect the access on the issuing Core / PE in its kernel interval. Swimlane and access records use the same capture ID and monotonic clock. |
+| `wse_memory_report.html` | Open locally. Step through Host copies, local computation and cross-Core transfers, inspect touched byte ranges and compare measured remote traffic with declared expectations. |
+
+The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
+Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar
+read. Core 2 / PE 2 writes the other Core's output with a strided TSTORE and
+a scalar write. Both remote totals are 36 B. Check the measured byte ranges,
+the untouched eight-byte gap and the issuing PE tracks with the workload's
+acceptance commands.
+
+```bash
+python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-capture "$run_dir"
+python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-operations "$run_dir"
+```
+
+Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
+include local, global and Host traffic and see how storage was populated.
+`--tile-detail semantic` (default) aggregates observed operand traffic within
+each PTO operation and leaves ordinary accesses separate. `operands` also
+retains the individual machine operands within a Tile, while `tile_only`
+provides logical Tile footprints and leaves measured totals unavailable.
+Repeated accesses count each time. Byte totals and timestamps describe the
+instrumented CPU ELF run. Instrumentation can change timing and code generation.
+
+The caller can supply `memory_annotations.json` beside the capture. Each
+region specifies `name`, `kind` (weight, activation, kv_cache or runtime_sync),
+`memory` (local or global), byte `offset` and `bytes`; local regions include
+`core_id`. Use `host_origin` for objects initially on the Host.
+Optional `expected_remote_read_bytes` and `expected_remote_write_bytes` specify
+application expectations. Without annotations, access classification and
+measurement use the recorded windows directly.
+
+The collector supports fixed-width contiguous scalar and NEON operands, and
+row-major ND Tile rectangles with unit column stride in one registered window.
+Unsupported accesses that might affect a measured window, a fault in a PE kernel
+or incomplete raw records invalidate the capture. Private runtime SRAM, PE
+temporaries and Host RAM outside the application windows are outside its
+coverage. The observed order alone does not establish data readiness.

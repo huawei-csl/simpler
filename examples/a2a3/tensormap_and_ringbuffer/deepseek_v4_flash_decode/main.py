@@ -43,10 +43,10 @@ either way, so the pytest wrapper beside this file passes ``skip_golden=True``:
 this case has no host-computable expected output, exactly as its former
 ``CASES[*]["skip_golden"]`` said.
 
-``num_tokens_per_owner`` is the one parameter that stays host-backed:
-``host_build_graph`` runs the orchestrator on the host and reads it with
-``get_tensor_data`` to size a task's block count, and a child-memory tensor is
-passed through without a host view. It is 8 bytes and always carries T.
+``num_tokens_per_owner`` has host backing and is uploaded for device consumers.
+``host_build_graph`` additionally passes a HOST/NONE view as a separate argument
+for ``get_tensor_data`` to size the task's block count. Both carry T; host
+orchestration never reads the uploaded DEVICE view.
 
 Run (2 dies; the pytest wrapper next to this file is the same thing under
 ``--manual only``):
@@ -72,6 +72,7 @@ from simpler.task_interface import (
     DataType,
     TaskArgs,
     TensorArgType,
+    TensorTransfer,
 )
 from simpler.worker import Worker
 
@@ -480,7 +481,7 @@ _KERNELS = [
 # Chip orchestration tensor-argument directions (scalars excluded), from kernel_config.py.
 _ORCH_SIG = "iiiiiiiiiiixiiiiiiiixiiiixiiiiiiiixxxxiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiioooxiiiiooioooooi"
 
-# Comm-window buffers from the generated host orchestration (dtype opaque, 32 B aligned).
+# Comm-window logical byte sizes; each physical allocation is padded to 64 B.
 _WINDOW_BUFFERS = [
     ("recv_meta_buf", 256),
     ("recv_x_buf", 2097152),
@@ -496,7 +497,7 @@ _WINDOW_BUFFERS = [
     ("lm_head_logits_done_buf", 8),
 ]
 
-_WINDOW_SIZE = sum(-(-count // 32) * 32 for _, count in _WINDOW_BUFFERS)
+_WINDOW_SIZE = sum(-(-count // 64) * 64 for _, count in _WINDOW_BUFFERS)
 
 # Per-rank TaskArgs build steps, transcribed from the generated host_orch.py:
 #   ("param",  name, argtype)               -> this rank's shard  (child-memory tensor)
@@ -603,16 +604,15 @@ _N_CTX_SCALARS = 12
 # match pypto-lib's daily CI sizing for this network (16384 / 16384). The heap is
 # twice the compile-time default's 1 GiB: the MoE per-expert tile grid is static,
 # so tile scratch is allocated for all 32 experts of every MoE layer whatever the
-# routing turns out to be. host_build_graph commits its graph heap after
-# orchestration at the size the graph needs and warns on a set ring_heap, so it
-# takes none of these.
+# routing turns out to be. HBG reserves a fixed 2 GiB heap per context for the
+# complete graph; its task image and scheduler storage are separate allocations.
 _RUNTIME_ENV = {
     "tensormap_and_ringbuffer": {
         "ring_task_window": 16384,
         "ring_heap": 2 << 30,
         "ring_dep_pool": 16384,
     },
-    "host_build_graph": {},
+    "host_build_graph": {"ring_heap": 2 << 30},
 }
 
 
@@ -628,7 +628,7 @@ def _chip_spec(runtime: str, orchestration_source: str | Path | None) -> dict:
         "orchestration": {
             "source": str(source),
             "function_name": "aicpu_orchestration_entry",
-            "signature": _sig(_ORCH_SIG),
+            "signature": _sig(_ORCH_SIG + ("i" if runtime == "host_build_graph" else "")),
         },
         "incores": [
             {
@@ -736,8 +736,8 @@ def _build_config(
     config.runtime_env.ring_task_window = runtime_env.get("ring_task_window", 0)
     config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
     config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
-    # An args-dump level, not a flag: 0=off, 1=partial, 2=full, 3=hybrid (what
-    # simpler_setup.tools.core_swimlane replays from).
+    # An args-dump level, not a flag: 0=off, 1=partial, 2=hybrid (what
+    # simpler_setup.tools.core_swimlane replays from), 3=full.
     config.enable_dump_args = dump_args
     config.enable_pmu = enable_pmu
     config.enable_dep_gen = enable_dep_gen
@@ -748,7 +748,7 @@ def _build_config(
     return config
 
 
-def _submit(orch, chip_handle, params, whole, config, n_ranks: int, keepalive: list) -> None:
+def _submit(orch, chip_handle, params, whole, config, n_ranks: int, keepalive: list, runtime: str) -> None:
     """One decode step per rank, over a comm domain spanning both ranks.
 
     ``keepalive`` outlives the round: a submitted ``TaskArgs``' raw pointers are
@@ -760,7 +760,7 @@ def _submit(orch, chip_handle, params, whole, config, n_ranks: int, keepalive: l
         workers=list(range(n_ranks)),
         window_size=_WINDOW_SIZE,
         buffers=[
-            CommBufferSpec(name=name, dtype="opaque", count=count, nbytes=-(-count // 32) * 32)
+            CommBufferSpec(name=name, dtype="opaque", count=count, nbytes=-(-count // 64) * 64)
             for name, count in _WINDOW_BUFFERS
         ],
     ) as domain:
@@ -781,6 +781,13 @@ def _submit(orch, chip_handle, params, whole, config, n_ranks: int, keepalive: l
                 else:
                     spec = PARAM_SPEC_BY_NAME[step[1]]
                     args.add_tensor(whole[spec.name].tensor(spec.shape, getattr(DataType, spec.dtype)), arg_type)
+            if runtime == "host_build_graph":
+                spec = PARAM_SPEC_BY_NAME["num_tokens_per_owner"]
+                args.add_tensor(
+                    whole[spec.name].tensor(spec.shape, getattr(DataType, spec.dtype)),
+                    TensorArgType.INPUT,
+                    transfer=TensorTransfer.NONE,
+                )
             args.add_scalar(rank)
             for _ in range(_N_CTX_SCALARS):
                 args.add_scalar(dom.device_ctx)
@@ -840,6 +847,8 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
     output_prefix = str(build_output_prefix(f"{CASE_LABEL}_{runtime}")) if diagnostics_on else ""
 
     print(f"[dsv4] devices={device_ids} rounds={rounds} skip_golden={skip_golden}", flush=True)
+    if runtime == "host_build_graph":
+        print(f"[dsv4] HBG heap capacity per context={_RUNTIME_ENV[runtime]['ring_heap']} bytes", flush=True)
     worker = Worker(
         level=3,
         device_ids=device_ids,
@@ -869,7 +878,7 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
             keepalive: list = []
 
             def task_orch(orch, _args, _cfg, _keep=keepalive):
-                _submit(orch, chip_handle, params, whole, config, N_RANKS, _keep)
+                _submit(orch, chip_handle, params, whole, config, N_RANKS, _keep, runtime)
 
             worker.run(task_orch)
     finally:
@@ -909,7 +918,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Dump per-task args at runtime. Level: 0=off, 1=partial (default when given "
-        "without a value), 2=full, 3=hybrid (what simpler_setup.tools.core_swimlane replays)",
+        "without a value), 2=hybrid (what simpler_setup.tools.core_swimlane replays), 3=full",
     )
     parser.add_argument(
         "--enable-pmu",

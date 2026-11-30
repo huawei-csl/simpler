@@ -135,6 +135,9 @@ constexpr int32_t PLATFORM_SIM_TENSOR_DATA_WAIT_TIMEOUT_MS = 30000;
  */
 constexpr int PLATFORM_STREAM_SYNC_TIMEOUT_MS = 50000;  // 50s (> op-exec 45s)
 
+// Batch spare worker clears on the control stream to avoid synchronous H2D copies.
+constexpr bool PLATFORM_BATCH_SPARE_WORKER_CLEARS = true;
+
 // =============================================================================
 // Derived Platform Limits
 // =============================================================================
@@ -353,6 +356,15 @@ constexpr int PLATFORM_DUMP_TIMEOUT_SECONDS = 30;
 constexpr int PLATFORM_PMU_RECORDS_PER_BUFFER = 512;
 
 /**
+ * PMU counters an A5 core reports per measured window.
+ *
+ * Here rather than beside the PMU record types: the scheduler state sizes its
+ * per-subtask cells by this count, and those layouts are reached from kernel
+ * translation units that must not pull in the records' `TaskId` dependency.
+ */
+constexpr int PMU_COUNTER_COUNT_A5 = 10;
+
+/**
  * Per-core PMU staging ring depth (AICore-side dual-issue slots).
  *
  * Constraints: ≥ in-flight task
@@ -480,6 +492,11 @@ constexpr uint32_t REG_SPR_CTRL_OFFSET = 0x0;             // AICore internal CTR
 
 // Exit signal for AICore shutdown
 constexpr uint32_t AICORE_EXIT_SIGNAL = 0x7FFFFFF0;
+// A calendar lifecycle word advances to a new even START token on each launch.
+// EXIT sets the low bit. Async input visibility is sticky in the high bit.
+constexpr uint32_t AICORE_LIFECYCLE_EXIT_BIT = 1U;
+constexpr uint32_t AICORE_LIFECYCLE_ASYNC_INPUT_BIT = 1U << 31;
+constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = AICORE_LIFECYCLE_ASYNC_INPUT_BIT - 2U;
 
 // Physical core ID mask for get_coreid()
 constexpr uint32_t AICORE_COREID_MASK = 0x0FFF;
@@ -764,6 +781,10 @@ enum : uint32_t {
 #define AICORE_IDLE_VALUE MAKE_FIN_VALUE(AICORE_IDLE_TASK_ID)
 
 #define AICORE_EXITED_VALUE MAKE_FIN_VALUE(AICORE_EXIT_TASK_ID)
+
+// Reserved FIN encodings excluded by the scheduler's task-ID allocator.
+constexpr uint32_t AICORE_EXIT_NONCE_0 = 0xfffffff1U;
+constexpr uint32_t AICORE_EXIT_NONCE_1 = 0xfffffff2U;
 
 // =============================================================================
 // Task State Constants

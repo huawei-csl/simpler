@@ -71,18 +71,14 @@ constexpr int kTracrWordsPerPayload = 2;
  * Lives here, not next to the emitter, because the host computes it too when
  * bounding a decode. One formula, one place.
  */
-TRACR_LAYOUT_FN int tracr_capacity_for_words(int words) {
-    return (words - kTracrHeaderWords) / kTracrWordsPerPayload;
-}
+TRACR_LAYOUT_FN int tracr_capacity_for_words(int words) { return (words - kTracrHeaderWords) / kTracrWordsPerPayload; }
 
 /** Pack a writer's core kind and block index into the identity word. */
 TRACR_LAYOUT_FN int64_t tracr_pack_identity(int core_type, int block_idx) {
     return (static_cast<int64_t>(core_type) << 32) | static_cast<int64_t>(block_idx & 0xFFFFFFFF);
 }
 TRACR_LAYOUT_FN int tracr_identity_core_type(int64_t packed) { return static_cast<int>(packed >> 32); }
-TRACR_LAYOUT_FN int tracr_identity_block_idx(int64_t packed) {
-    return static_cast<int>(packed & 0xFFFFFFFF);
-}
+TRACR_LAYOUT_FN int tracr_identity_block_idx(int64_t packed) { return static_cast<int>(packed & 0xFFFFFFFF); }
 
 // Capacity value that silently disables recording, without counting a drop.
 //
@@ -127,6 +123,5 @@ constexpr int kTracrAicoreWordsPerCore = 512;
  * GlobalContext, index the region this way, so the two agree by construction.
  */
 TRACR_LAYOUT_FN uint64_t tracr_slice_address(uint64_t base, int block_idx) {
-    return base == 0 ? 0
-                     : base + static_cast<uint64_t>(block_idx) * kTracrAicoreWordsPerCore * sizeof(int64_t);
+    return base == 0 ? 0 : base + static_cast<uint64_t>(block_idx) * kTracrAicoreWordsPerCore * sizeof(int64_t);
 }

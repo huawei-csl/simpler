@@ -1,905 +1,338 @@
 ---
 name: review-pr
-description: Review a GitHub PR by analyzing the correct diff (merge-base to HEAD), reconciling stated vs. real goal, and applying type-specific scrutiny. Optionally folds in independent reviews from local `codex` / `gemini` CLIs when the invocation explicitly opts in (`codex`, `gemini`, or `all` in the arguments). Use when the user asks to review a PR, analyze PR changes, or give feedback on a pull request.
+description: Review a GitHub PR, a fixed commit range, or commits on the current branch. Requires an active persistent Goal before collecting review evidence. Read-only by default. Compare with the baseline and self-audit code quality, feature requirements, and repository standards.
 ---
 
-# Review PR Workflow
-
-Analyze and review PR changes using the correct merge-base diff.
-Optionally cross-check against independent local CLI reviewers when
-the user explicitly opts in — see [Input](#input).
-
-## Input
-
-Accept PR number (`123`, `#123`), or no input (review current branch
-against its base).
-
-**User-stated expected goal (optional but high-priority).** When the
-user invokes `/review-pr` they may describe in natural language what
-they think this PR is *supposed* to achieve — possibly more ambitious
-or differently-framed than the PR body itself claims. Treat that
-description as a first-class source of the stated goal (see Step 4),
-ranked **above** the PR body. The most common reason this matters:
-the PR author downgraded the original goal in their own description,
-and the user — who is reviewing — knows the original target.
-
-Examples of user-stated goals to watch for:
-
-- "I thought this PR was supposed to do X" — X is now part of stated goal.
-- "The original design was Y" — Y is now part of stated goal.
-- "The team agreed to Z" — Z is now part of stated goal.
-- "Per issue #N this should do W" — go read issue #N before Step 4.
-
-**Optional external reviewer opt-in.** The arguments may also contain
-the literal tokens `codex`, `gemini`, or `all` — these turn on the
-Step 7 cross-check with the named CLIs. Without an explicit opt-in,
-**Step 7 is skipped** even if the binaries are installed; cross-check
-is slow (3–5 minutes per CLI) and noisy, so don't run it by default.
-
-Examples:
-
-- `/review-pr 773` — your own review only.
-- `/review-pr 773 codex` — also run `codex review`.
-- `/review-pr 773 codex gemini` or `/review-pr 773 all` — both.
-- `/review-pr with codex` — review current branch, also run codex.
-- `/review-pr 773 — this PR is supposed to add symmetric IPC between
-  X and Y` — user-stated goal wins over PR body for Step 4.
-
-## Step 1: Setup
-
-1. [Setup](../../lib/github/setup.md) — authenticate and detect context
-   (role, remotes, state)
-
-## Step 2: Determine Diff Base
-
-**This is the critical step.** Never diff against a stale local branch.
-
-```bash
-# Default base when reviewing the current branch (no PR number).
-# This must be set unconditionally so later steps (Step 7's codex/gemini
-# snippets) can reference $BASE_BRANCH safely.
-BASE_BRANCH="$DEFAULT_BRANCH"
-
-# Ensure upstream is fresh
-git fetch upstream "$BASE_BRANCH" --quiet
-
-# Find the true fork point (merge-base)
-MERGE_BASE=$(git merge-base "upstream/$BASE_BRANCH" HEAD)
-echo "Merge base: $MERGE_BASE"
-```
-
-If reviewing a PR by number (not the current branch), override
-`$BASE_BRANCH` from PR metadata:
-
-```bash
-# Fetch PR metadata
-PR_DATA=$(gh pr view $PR_NUMBER --repo "$PR_REPO_OWNER/$PR_REPO_NAME" \
-  --json headRefName,baseRefName,title,body)
-BASE_BRANCH=$(echo "$PR_DATA" | jq -r '.baseRefName')
-
-# Fetch and compute merge-base against the PR's actual base branch
-git fetch upstream "$BASE_BRANCH" --quiet
-MERGE_BASE=$(git merge-base "upstream/$BASE_BRANCH" HEAD)
-```
-
-**Validation:** Verify the merge-base is NOT a commit on the PR branch
-itself:
-
-```bash
-PR_COMMITS=$(git log --oneline "$MERGE_BASE"..HEAD)
-echo "$PR_COMMITS"
-
-if git log --oneline "$MERGE_BASE"..HEAD | grep -q "$(git rev-parse --short $MERGE_BASE)"; then
-  echo "ERROR: merge-base is on the PR branch — check upstream fetch"
-fi
-```
-
-## Step 3: Gather Diff
-
-All diffs use the three-dot syntax against the merge-base:
-
-```bash
-git diff "$MERGE_BASE"...HEAD --stat
-git diff "$MERGE_BASE"...HEAD --name-only
-git diff "$MERGE_BASE"...HEAD
-```
-
-For large PRs, read diffs per-category (by directory or file type) to
-avoid overwhelming context.
-
-## Step 3.5: Categorize and Size the Changes
-
-Break the diff into buckets and count changed lines (added + deleted,
-i.e. churn) per bucket. This feeds Step 8's Appendix A (Change
-Breakdown) and drives the oversized-PR warnings.
-
-**Precedence:** classify by file type / purpose first (Test/Examples,
-Build, Docs), then by source-tree location (Core), then everything
-left over is Uncategorized. First match wins — so a `CMakeLists.txt`
-under `src/` is still Build, a `README.md` under `python/` is still
-Docs, and a `.py` outside the Core dirs is Uncategorized, not Core.
-
-**Buckets:**
-
-- **Test/Examples** — anything under `test/`, `tests/`, `__tests__/`,
-  `fixtures/`, `testdata/`, `snapshots/`, **`examples/`**; files named
-  `test_*.*`, `*_test.*`, `*Test.*`, `*_spec.*`, `conftest.py`.
-- **Build** — `CMakeLists.txt`, `*.cmake`, `Makefile`/`*.mk`,
-  `*.am`/`*.ac`/`*.in`, `configure`, `config.sub`/`config.guess`,
-  `aclocal.m4`, `meson.build`, `setup.py`, `setup.cfg`,
-  `pyproject.toml`, `requirements*.txt`, `Pipfile*`, `MANIFEST.in`,
-  `package.json`, `*-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
-  `tsconfig.json`, `BUILD`, `BUILD.bazel`, `*.bzl`, `WORKSPACE`.
-- **Docs** — `*.md`, `*.rst`, `*.txt`, `*.adoc`, `*.tex`, images
-  (`png`/`jpg`/`jpeg`/`svg`/`gif`/`webp`); files under `docs/`/`doc/`;
-  `CHANGELOG`, `README`, `CONTRIBUTING`, `LICENSE`, `NOTICE`.
-- **Core** — real source / logic, **only if** the path is under `src/`,
-  `python/`, or `simpler_setup/` (root-anchored). Anything outside
-  those three dirs is not Core even if it looks like source.
-- **Uncategorized** — everything else not matched above (e.g. agent
-  config under `.claude/`, scripts, CI workflows, repo-root config).
-  This bucket exists so odd / out-of-scope files stay visible instead
-  of being silently absorbed into Core or Docs.
-
-```bash
-git diff "$MERGE_BASE"...HEAD --numstat | awk -F'\t' '
-  $1=="-" { next }                               # skip binary
-  {
-    a=$1; d=$2; path=$3; tot=a+d;
-    if (path ~ /(^|\/)(test|tests|__tests__|fixtures|testdata|snapshots|examples)\// ||
-        path ~ /(^|[_\/])(test_|conftest\.py)/ ||
-        path ~ /(_test|Test|_spec)\.[A-Za-z0-9]+$/)
-      c="test";
-    else if (path ~ /(^|\/)CMakeLists\.txt$/ || path ~ /\.cmake$/ ||
-             path ~ /(^|\/)Makefile/ || path ~ /\.(mk|am|ac|in)$/ ||
-             path ~ /(^|\/)(aclocal\.m4|configure|config\.(sub|guess))$/ ||
-             path ~ /(^|\/)meson\.build$/ ||
-             path ~ /(^|\/)(setup\.py|setup\.cfg|pyproject\.toml|requirements.*\.txt|Pipfile.*|MANIFEST\.in)$/ ||
-             path ~ /(^|\/)(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml|tsconfig\.json)$/ ||
-             path ~ /(^|\/)(BUILD|BUILD\.bazel|WORKSPACE)$/ || path ~ /\.bzl$/)
-      c="build";
-    else if (path ~ /\.(md|rst|txt|adoc|tex)$/ ||
-             path ~ /(^|\/)(CHANGELOG|README|CONTRIBUTING|LICENSE|NOTICE)/ ||
-             path ~ /(^|\/)docs?\// ||
-             path ~ /\.(png|jpg|jpeg|svg|gif|webp)$/)
-      c="docs";
-    else if (path ~ /^(src|python|simpler_setup)\//)
-      c="core";
-    else
-      c="uncat";
-    F[c]++; A[c]+=a; D[c]+=d; T[c]+=tot;
-  }
-  END {
-    split("core build test docs uncat", o, " ");
-    label["core"]="Core"; label["build"]="Build"; label["test"]="Test/Ex";
-    label["docs"]="Docs"; label["uncat"]="Uncategorized";
-    tf=ta=td=tt=0;
-    for (i=1;i<=5;i++){k=o[i];
-      printf "  %-13s %3d files  +%5d  -%5d  =%d\n", label[k], F[k]+0, A[k]+0, D[k]+0, T[k]+0;
-      tf+=F[k]; ta+=A[k]; td+=D[k]; tt+=T[k];}
-    printf "  %-13s %3d files  +%5d  -%5d  =%d\n", "TOTAL", tf, ta, td, tt;
-  }
-'
-```
-
-**Thresholds (carry into Step 8):**
-
-- **Total churn > 1000 lines** → ⚠️ oversized-PR warning (review burden + merge-conflict risk; suggest splitting by concern).
-- **Core churn > 1000 lines** → ❌ stronger oversized-PR warning. Core
-  is the real logic under `src/` / `python/` / `simpler_setup/`; when
-  it alone exceeds 1000 lines the PR cannot be held in head in one
-  pass. Recommend split and require the Mechanism Brief (Step 5.5,
-  rendered in §2) plus a reviewer-friendly commit review order.
-
-## Step 4: Extract the Stated Goal(s)
-
-The stated goal can come from **multiple sources**. Gather all of them
-before judging. They are not equal in weight — when they disagree, the
-disagreement itself is a finding.
-
-### Sources, in priority order
-
-1. **User's natural-language description in the `/review-pr` invocation.**
-   See Input. If the user said "this PR is supposed to do X", X is the
-   highest-priority stated goal — they're the reviewer asking for the
-   review, and they may know context (linked design doc, team agreement,
-   parent issue) the PR body omits.
-
-2. **Linked GitHub issue or design doc.** If PR body, commit messages,
-   or the user references an issue number / design doc, **read it
-   before judging**. Issues often carry the original goal the PR body
-   later compressed or downgraded.
-
-   ```bash
-   # If PR body / commits reference an issue:
-   gh issue view "$ISSUE_NUMBER" --repo "$PR_REPO_OWNER/$PR_REPO_NAME"
-   ```
-
-3. **PR body and title.** What the author wrote when opening the PR.
-
-4. **Commit messages.** Often the most precise per-commit intent;
-   useful when PR body is empty or a template.
-
-```bash
-if [ -n "$PR_NUMBER" ]; then
-  gh pr view "$PR_NUMBER" --repo "$PR_REPO_OWNER/$PR_REPO_NAME"
-fi
-git log --format='%s%n%n%b%n---' "$MERGE_BASE"..HEAD
-```
-
-### Producing the Stated Goal
-
-Record the stated goal (rendered in §1 of the review) using **the most
-ambitious / most authoritative** source that's coherent with the
-others. Then explicitly note any *narrower* sources:
-
-- If the user said "should do X" and the PR body says "adds primitive
-  for X-helper", **state X as the goal** and record "PR body downgrades
-  to X-helper" as a discrepancy to track through Steps 5.7 and 8.
-- If a linked issue says "implement Y" and PR body says "first step
-  toward Y", **state Y as the goal** and record "PR body scopes to
-  first step" as a discrepancy.
-- If only the PR body exists and it's a coherent goal statement, use it.
-- If only commit messages exist (current-branch review), synthesize
-  from them.
-- If the PR body is empty or just a template **and** no user
-  description and no linked issue, say so — that itself is a finding.
-
-**Goal downgrade is a high-value finding.** The single most common
-cause of "approved PR turns out to not have done what we wanted" is
-the author silently narrowing the goal in their own PR body. The
-extra Step 4 work catches it before approval.
-
-If reviewing the current branch with no open PR, commit messages and
-any user-stated description are your only sources.
-
-## Step 5: Derive the Real Goal from the Code
-
-Independently of Step 4, read the diff and describe what the code
-actually does. Do not look back at the stated goal while writing this —
-the point is an independent read.
-
-**Length scales with PR size.** One paragraph for a small PR; several
-paragraphs for a medium PR; a full Mechanism Brief (Step 5.5) for any
-PR over ~500 changed lines or 3+ files. A "one paragraph" summary of a
-5000-line PR is not a summary, it's an abdication.
-
-Then **compare your description against the stated goal**:
-
-- **Match** → proceed to Step 5.5 / 5.7 with the agreed goal.
-- **Mismatch** → record it as a Must-fix-or-explain issue. Common
-  mismatches:
-  - Stated as bugfix, but adds new functionality
-  - Stated as refactor, but changes behavior
-  - Stated scope is narrower than the diff (scope creep)
-  - Stated scope is wider than the diff (incomplete work)
-
-The mismatch is the finding — do **not** silently rewrite the stated
-goal to match the code.
-
-## Step 5.5: Mechanism Brief
-
-**Required for PRs over ~500 lines or 3+ files; recommended
-otherwise; a trivial PR (single-file, < ~50 lines) may omit it.**
-
-Write a Mechanism Brief that walks a reader through the PR's design from
-scratch. The audience is anyone who will later need to reason about this
-code — including the PR author re-reading their own work in six months.
-
-This is not the place for findings. It is the place where you prove you
-understood the PR before judging it. Skipping it on a large PR makes the
-rest of the review unreliable: bug-hunting without a mental model
-produces low-signal nitpicks and misses architectural issues.
-
-Cover, in order:
-
-1. **What problem the PR solves** — in your own words, not the PR
-   body's. If you can't restate it, you don't understand it yet.
-2. **Central abstractions introduced or modified** — data structures,
-   state machines, ABI surfaces, on-disk / on-wire formats.
-3. **Lifetime and ownership rules** — who allocates, who frees, what
-   prevents use-after-free / leaks.
-4. **Concurrency / threading model** — invariants, critical sections,
-   what's serialized vs. parallel.
-5. **Cross-boundary contracts** — process / language / ABI / network /
-   IPC. What's the wire format? What's the version story?
-6. **How the existing system absorbed the change** — which extension
-   points were used, what was generalized, what was duplicated.
-
-## Step 5.7: Goal-Method Traceability
-
-Build a table mapping every stated goal to the specific design choice
-and code location that implements it:
-
-| Stated goal | Design choice | Code location | Assessment |
-| :---------- | :------------ | :------------ | :--------- |
-
-For each row, mark one of:
-
-- ✅ **Solid** — choice clearly supports the goal
-- ⚠️ **Underspecified** — choice exists but rationale missing from PR
-  body, comments, or docs
-- ⚠️ **Weak** — choice exists but doesn't fully support the goal
-  (explain how it falls short)
-- ❌ **Missing** — goal stated but no corresponding choice in the diff
-- ➕ **Implicit** — code introduces a choice not covered by any stated
-  goal. This is itself a finding — either the author needs to state
-  the goal, or the code needs to go.
-
-❌ and ➕ rows are must-discuss before approval. ⚠️ rows feed Step 8's
-§4 issue list (typically as Should-fix or Consider). ✅ rows need no
-further action but document that the goal landed.
-
-This table also makes asymmetries obvious: if a PR has 8 stated goals
-and only 3 traceable design choices, the other 5 goals are either
-hand-waving or done implicitly via mechanisms the reader has to guess.
-
-## Step 6: Type-Specific Analysis
-
-Classify the PR as one of the following and apply the matching checklist.
-A PR with multiple types gets multiple checklists.
-
-### Bugfix
-
-CI was green before this PR, which means the existing test suite does
-**not** trigger the bug. Your review must answer:
-
-1. **What is the bug?** State the wrong behavior in one sentence.
-2. **How is it triggered?** Identify the exact input/state/race/timing
-   that exposes it. Explain why existing tests miss this trigger
-   (untested code path, unobserved interleaving, platform-specific gate,
-   etc.).
-3. **How does the fix work?** Walk through the changed lines and explain
-   why they restore correct behavior under the trigger.
-4. **Is there a regression test?** If not, flag it. A bugfix without a
-   test that fails pre-fix and passes post-fix is incomplete (see
-   `.claude/rules/discipline.md` §3).
-
-### Feature
-
-1. **Is it needed?** Cross-reference the stated motivation against
-   existing code — does an equivalent already exist? Is the use case
-   real (linked issue / user request) or speculative?
-2. **How does it fit existing design?** Identify the extension points it
-   touches. Does it follow the patterns in `.claude/rules/ascend.md` and
-   `.claude/rules/project-layout.md` and the surrounding files, or invent
-   a new pattern?
-3. **What is the blast radius?** Which files/runtimes/platforms does it
-   touch? Are tests added for each platform it claims to support?
-4. **Is it complete?** Half-finished features (TODOs, stubs, disabled
-   code paths) should be flagged.
-5. **Stable-boundary discipline.** Identify every boundary the PR
-   touches (C ABI, IPC protocol, on-disk format, public Python API,
-   wire format). For each:
-   - Is there a version field? Is its evolution rule documented?
-   - Are reserved fields constrained at the validator (rejected if
-     non-zero)?
-   - What's the deprecation path if v2 needs to differ?
-   Reserved-but-unvalidated fields and absent version stories are
-   findings.
-6. **Error propagation paths.** Trace each error condition from where
-   it is raised to where the end user sees it. For cross-boundary
-   paths (process / language / ABI):
-   - Are integer codes preserved, or translated to strings and back?
-   - Is the translation rule documented or hardcoded?
-   - Are there any string-matching error translations? Those are bug
-     magnets — flag them.
-7. **Concurrency model.** Enumerate every critical section and every
-   happens-before relation the code relies on. For each:
-   - Where is the invariant stated (comment, doc)?
-   - Which test exercises the path under contention?
-   - What's the failure mode if the invariant breaks?
-   A concurrency-relevant mechanism with no contention test is
-   incomplete, even if the linear-case tests pass.
-8. **Alternatives considered.** What other shape could this feature
-   have taken? For each plausible alternative (extending an existing
-   primitive, reusing an adjacent mechanism, picking a different
-   ownership model), why was this shape chosen? If the PR body
-   doesn't answer this, flag it — the next contributor will have to
-   re-derive the trade-off, and missing rationale is the single most
-   common cause of architectural regressions.
-
-### Other (refactor / docs / config / chore / test-only)
-
-1. **Behavior preservation** (refactor): does any line change semantics?
-   If yes, it is not a pure refactor — re-classify.
-2. **Doc/comment consistency** (any type, but especially docs): apply
-   `.claude/rules/doc-consistency.md` — are referenced identifiers,
-   flags, and paths still valid?
-3. **Codestyle** (any type): apply `.claude/rules/codestyle.md` and any
-   arch-specific rules (`.claude/rules/ascend.md`, etc.).
-
-## Step 6.5: pto-isa Pin Check (repo-specific)
-
-This repo vendors the `pto-isa` headers from a **pinned** git commit. When the pin is active (a concrete SHA, not the "latest main/master" default), the review always carries a pto-isa pin note: a baseline **advisory** that the pinned commit exists and may need bumping, escalating to a **recommendation** when the PR adds or relocates a pto-isa header reference — the case where the pinned revision likely no longer matches what the PR references and a bump is probably required. The risk being mitigated: a PR can silently rely on pto-isa surface the pinned revision does not provide, whose only signal is a broken build or runtime on device.
-
-**Pin source of truth:** repo-root `pto_isa.pin` (a 40-hex SHA). CI
-reads it via `.github/actions/read-pto-isa` and feeds it both to
-test-time (`--pto-isa-commit`) and to the onboard `host_runtime.so`
-build (`SIMPLER_PTO_ISA_BUILD_COMMIT` cmake define; path is
-`-DPTO_ISA_ROOT=` from the managed pin checkout, not ambient env). Unpinned sentinel
-values (use latest HEAD): `""`, `head`, `latest`, `none` — see
-`simpler_setup/pto_isa.py` `_UNPINNED_COMMIT_VALUES`.
-
-```bash
-# 1. Is the pin active? (read the PR's resulting HEAD)
-PIN_VALUE=$(git show "HEAD:pto_isa.pin" 2>/dev/null | tr -d '[:space:]')
-PIN_ACTIVE=0
-case "$(printf '%s' "$PIN_VALUE" | tr 'A-F' 'a-f')" in
-  ""|head|latest|none) PIN_ACTIVE=0 ;;
-  *) printf '%s' "$PIN_VALUE" | grep -qE '^[0-9a-f]{40}$' && PIN_ACTIVE=1 ;;
-esac
-echo "pto_isa.pin=$PIN_VALUE  active=$PIN_ACTIVE"
-
-# 2. Detect pto-isa include-path changes in the diff.
-#    Classify every +/- pto-isa #include by header basename:
-#      CHANGED  = same basename, different path   (pto-isa header reorg)
-#      ADDED    = a pto-isa header newly referenced
-#      REMOVED  = a pto-isa header no longer referenced
-INC_REPORT=$(git diff "$MERGE_BASE"...HEAD -- '*.h' '*.hpp' '*.c' '*.cpp' '*.cc' '*.cxx' '*.cu' '*.cuh' | awk '
-  /^---/ { next }  /^\+\+\+/ { next }
-  /^[+-][[:space:]]*#[[:space:]]*include[[:space:]]*[<"][^>"]*pto/ {
-    sign = substr($0,1,1); line = substr($0,2)
-    if (!match(line, /[<"][^>"]*pto[^>"]*[>"]/)) next
-    hdr = substr(line, RSTART+1, RLENGTH-2)   # strip < > or " "
-    bn = hdr; sub(/^.*\//, "", bn)
-    if (sign == "-") { rem[bn] = hdr } else { add[bn] = hdr }
-    seen[bn] = 1
-  }
-  END {
-    for (b in seen) {
-      if (b in rem && b in add) { if (rem[b] != add[b]) printf "  CHANGED  %s -> %s\n", rem[b], add[b] }
-      else if (b in add)        printf "  ADDED    %s\n", add[b]
-      else                      printf "  REMOVED  %s\n", rem[b]
-    }
-  }')
-
-# (a) the pin file itself touched?
-git diff "$MERGE_BASE"...HEAD --name-only | grep -qx 'pto_isa.pin' \
-  && PIN_TOUCHED=1 || PIN_TOUCHED=0
-
-# (b) referenced pto-isa header PATH changed (the rename/reorg case)
-PTO_REFS=$(printf '%s\n' "$INC_REPORT" | grep '^  CHANGED' || true)
-# (c) a pto-isa header newly referenced (no matching removal)
-NEW_PTO_INC=$(printf '%s\n' "$INC_REPORT" | grep '^  ADDED' || true)
-
-echo "pin_touched=$PIN_TOUCHED"
-echo "pto_refs (path changes):"; printf '%s\n' "$PTO_REFS"
-echo "new pto includes:";        printf '%s\n' "$NEW_PTO_INC"
-```
-
-**Decision — two severity levels:**
-
-- `PIN_ACTIVE=0` → pin check is **skipped** (repo runs on latest main/master). Record one line ("pto-isa unpinned — using latest; pin check skipped") and stop this step.
-- `PIN_ACTIVE=1` **and no** pto-isa header-reference change (`PTO_REFS` and `NEW_PTO_INC` both empty) → render the Step 8 Appendix B (pto-isa Pin Check) paragraph at the default level, an **advisory**: a light, always-on reminder that the pin exists and may need bumping. This level surfaces whenever the pin is active — even when the diff does not touch the pto-isa cone — so the human is nudged to confirm the pinned commit is still adequate. It does not by itself block the merge.
-- `PIN_ACTIVE=1` **and** a pto-isa header reference changed (`PTO_REFS` or `NEW_PTO_INC` non-empty) → escalate one level to a **recommendation**: the pinned commit likely no longer matches the headers the PR references, so a bump is probably required, not merely worth checking. Escalating signals:
-  1. `PTO_REFS` — a referenced pto-isa header **path** changed (e.g. `pto/npu/comm/async/sdma/sdma_workspace_manager.hpp` → `pto/comm/async/sdma/sdma_workspace_manager.hpp`). The PR is adapting to a pto-isa header-tree reorg → the pinned commit almost certainly must bump to the revision with the new layout. This is the strongest pin-bump signal.
-  2. `NEW_PTO_INC` — the PR newly references a pto-isa header not used before → may need a newer pin that provides it.
-
-`PIN_TOUCHED` (the PR itself edited `pto_isa.pin`) is independent of the two levels: the author already bumped explicitly, so the paragraph is rendered at whichever level the header-reference signals dictate (default advisory if no header-ref change), and you additionally verify the new SHA is intentional and that onboard `host_runtime.so` gets rebuilt against it.
-
-Note: this detects *include-path* changes, **not** edits to files that merely happen to `#include` pto-isa. A logic-only change inside an existing pto-isa consumer keeps the paragraph at the default advisory level — it does not by itself escalate.
-
-**What to convey (both levels):** the current pinned SHA from `pto_isa.pin`; and that a pin bump requires rebuilding onboard `a2a3` `host_runtime.so` against the new commit via `--config-settings=cmake.define.SIMPLER_PTO_ISA_BUILD_COMMIT=<sha>` (the SDMA headers are compiled into `host_runtime.so`; see `docs/developer-guide.md`, issue #1067). The exact wording per level is given by the Appendix B blockquotes in Step 8.
-
-## Step 7: Optional Cross-Check with External CLI Reviewers
-
-**Opt-in only.** Skip this entire step unless the user's `/review-pr`
-arguments explicitly include `codex`, `gemini`, or `all`. The
-cross-check is slow (3–5 minutes per CLI), noisy, and unnecessary for
-small or routine PRs — your own analysis from Steps 5–6 is the review
-by default.
-
-Parse the request into flags. The slash-command harness exposes the
-caller's argument string as `$ARGUMENTS`; the line below copies it
-into `$REVIEW_ARGS` so the rest of the snippet is independent of the
-harness's variable name:
-
-```bash
-REVIEW_ARGS="${ARGUMENTS:-}"
-
-WANT_CODEX=0
-WANT_GEMINI=0
-case " $REVIEW_ARGS " in
-  *" all "*)              WANT_CODEX=1; WANT_GEMINI=1 ;;
-esac
-case " $REVIEW_ARGS " in *" codex "*)  WANT_CODEX=1  ;; esac
-case " $REVIEW_ARGS " in *" gemini "*) WANT_GEMINI=1 ;; esac
-
-# Only check availability for the ones the user asked for.
-[ "$WANT_CODEX"  = 1 ] && command -v codex  >/dev/null && HAS_CODEX=1
-[ "$WANT_GEMINI" = 1 ] && command -v gemini >/dev/null && HAS_GEMINI=1
-```
-
-If the user opted in but the requested binary isn't on PATH, note it
-in Appendix C (Independent Reviewer Notes) and proceed without it. If neither
-flag is set, skip the rest of Step 7 entirely.
-
-The CLIs run as **independent** second opinions — each runs in its
-own process and does not see your analysis. Run them in parallel
-(single message, multiple Bash calls). A missing binary, non-zero
-exit, or empty capture file is treated as "skip with note" — same
-as if the user hadn't asked for it.
-
-### Common setup: output capture
-
-Both CLIs take minutes on real PRs (codex 3–5 min, gemini comparable).
-Write each one's output to a fixed scratch path under `.docs/review/`
-— that directory is already in the repo's `.gitignore` (`# Mid-work
-documentation`), so the files persist across the review session for
-inspection but never reach a commit. Do not pipe through `tail`:
-line buffering hides progress until the process exits.
-
-```bash
-mkdir -p .docs/review
-CODEX_OUT=.docs/review/codex.out
-GEMINI_OUT=.docs/review/gemini.out
-```
-
-These paths overwrite on each run. If you want to keep prior output
-for comparison, rename before re-running.
-
-No wall-clock timeout is applied. The caller (you, while running this
-skill) is expected to monitor progress with `wc -c "$CODEX_OUT"` /
-`tail "$CODEX_OUT"` and `kill` the process if it hangs (e.g. gemini's
-backoff loop on a 503 from the model proxy). Hardcoded timeouts in
-the past killed legitimate runs that simply needed more time.
-
-### Codex
-
-`codex review` takes either `--base <branch>` (auto-diff mode) **or** a
-custom `[PROMPT]` — never both; the CLI rejects the combination at
-parse time. Use auto-diff mode for PR review:
-
-```bash
-if [ -n "$HAS_CODEX" ]; then
-  codex review \
-    --base "upstream/$BASE_BRANCH" \
-    --title "PR #${PR_NUMBER:-current}: $(printf '%s' "${PR_DATA:-}" | jq -e -r .title 2>/dev/null || git log -1 --format=%s "$MERGE_BASE"..HEAD)" \
-    >"$CODEX_OUT" 2>&1 \
-    || echo "[codex skipped: exit $?]" >>"$CODEX_OUT"
-fi
-```
-
-If you need to pass a custom prompt instead of `--base` auto-mode, use
-`codex exec "<prompt>"` — `codex exec` accepts a free-form prompt and
-runs non-interactively.
-
-### Gemini
-
-`gemini` is an agent CLI with shell and file access — same model as
-`codex review --base`. Do **not** inline `$(git diff …)` into the
-prompt; that hits `ARG_MAX` on large PRs and is the wrong primitive
-anyway. Pass the merge-base SHA and let gemini run `git diff` itself
-in the current worktree:
-
-```bash
-if [ -n "$HAS_GEMINI" ]; then
-  gemini --yolo -p "$(cat <<EOF
-You are an independent PR reviewer. The working directory is a git
-worktree of the PR branch. Run \`git diff $MERGE_BASE...HEAD\` (and
-inspect surrounding files as needed) to read the changes.
-
-Stated goal of the PR (from its body, may be empty for current-branch
-review):
-$(printf '%s' "${PR_DATA:-}" | jq -e -r .body 2>/dev/null || git log --format='%s%n%n%b%n---' "$MERGE_BASE"..HEAD)
-
-Stated title: $(printf '%s' "${PR_DATA:-}" | jq -e -r .title 2>/dev/null || git log -1 --format=%s "$MERGE_BASE"..HEAD)
-
-Report — terse bullets only:
-- correctness bugs you can verify by reading the diff and the files
-- scope mismatches between the stated goal and the actual diff
-- missing tests for any bugfix in the diff
-Skip style nits and skip anything you cannot verify against the code.
-EOF
-)" >"$GEMINI_OUT" 2>&1 \
-    || echo "[gemini skipped: exit $?]" >>"$GEMINI_OUT"
-fi
-```
-
-`--yolo` auto-approves gemini's shell/file reads so it can run `git
-diff` without prompting; the worktree is read-only from gemini's
-perspective for this use case (it has no instruction to modify
-anything). Drop `--yolo` if you want to inspect each tool call.
-
-Read the captured output with `cat "$CODEX_OUT"` and `cat "$GEMINI_OUT"`
-— do **not** pipe these through `tail` while the process is still
-running; you will block on buffer flush and see no progress.
-
-### Synthesis rules
-
-- **Treat each CLI's output as one independent reviewer's notes**, not
-  ground truth. Verify each claim against the actual code before
-  including it.
-- **Agreement across reviewers** (your read + codex + gemini) raises
-  confidence — surface those findings prominently.
-- **Disagreement** is worth investigating: if codex says a line is
-  buggy and you don't see it, re-read that line before dismissing.
-- **Reviewer hallucinations** (claims about code that isn't in the
-  diff) get dropped silently — do not pass them to the user.
-- If a CLI is unavailable or errors out, note it once in the final
-  review and continue.
-
-### Verification before surfacing
-
-External reviewers routinely confuse "code in the file I'm reading" with
-"code this PR added" — the most common hallucination class. Before
-including any external finding in your final review, run the matching
-check:
-
-1. **Locate the claimed code in the PR diff.** If the reviewer cites a
-   function, file, or line number, open it and confirm the cited lines
-   are in `git diff "$MERGE_BASE"...HEAD -- <path>`. If they're not in
-   the diff, drop the finding — the reviewer is reading current file
-   state, not your PR's contribution.
-
-2. **For "missing test for bugfix" claims, verify the alleged bugfix is
-   in your diff.** Take a distinctive substring from the change the
-   reviewer cites and run:
-
-   ```bash
-   git log -S "distinctive substring" --oneline -- "path/to/file"
-   ```
-
-   If the introducing commit is outside `"$MERGE_BASE"..HEAD`, the
-   "bugfix" was merged earlier — the reviewer is hallucinating PR
-   authorship. Drop it.
-
-3. **For "race condition" / "thread safety" claims, identify the
-   specific interleaving.** If the reviewer can't name two concurrent
-   call paths and the shared state between them, the claim is
-   speculative. Drop it.
-
-4. **For "memory leak" claims, identify the missing free.** A claim
-   without a concrete "allocated here, never freed on path X" trace is
-   speculative. Drop it.
-
-Only findings that survive these checks may be surfaced in the review
-itself — they enter the §4 issue list like any of your own findings.
-Step 8's Appendix C (Independent Reviewer Notes) then records, per
-reviewer, both the findings you surfaced and the ones you dropped (one
-line each) so the human can audit your filtering.
-
-## Step 8: Write the Review
-
-Order the review by **reader logic** — background/problem → solution →
-coverage → residual → verdict — not by the order the analysis steps
-ran. Sections 0–5 are a fixed frame: fill each one, in order, and put
-each piece of analysis output in the section named below — the frame
-exists precisely so the review cannot drift into free-form commentary.
-The mechanical outputs (change breakdown, pin check, external-reviewer
-notes) go in the appendices so they support the narrative without
-interrupting it. Everything Steps 3.5–7 produced still lands somewhere
-below — nothing is dropped, only reordered.
-
-**Trivial-PR exception**: a trivial PR (single-file, < ~50 changed
-lines) may collapse the frame to §0, §4, and §5 — §0 then carries the
-problem and the solution in one sentence each. Anything larger fills
-every section, in order. The appendices follow their own rules
-regardless of size.
+# Review PR
+
+## Mandatory rules for the reviewing agent
+
+1. **Require an active persistent Goal before starting review work.** Follow
+   [the Goal prerequisite](#goal-prerequisite) before collecting evidence or
+   inspecting the change. This applies to read-only reviews and every review
+   depth.
+2. **Preserve the requester's review intent.** Use their instructions and prior
+   context to establish the scope and stopping conditions. A short invocation
+   such as `review 3305` sets the target, invokes the full review workflow, and
+   authorizes direct creation of its persistent Goal.
+   Base any decision to stop after one pass on the agreed completion conditions.
+   Ask the requester to resolve any material ambiguity about when the review
+   ends, including whether the review covers later revisions.
+3. **Complete the agreed review scope.** Treat a first pass and any early
+   finding as interim results while required work remains. Continue through
+   the required checks and agreed follow-ups, and run the review self-audit
+   before delivery.
+4. **Report every review item to the requester.** Give each item an explicit
+   satisfaction status and its evidence or verification limit. Give each
+   unsatisfied item a concrete suggested change. State whether the review Goal
+   was achieved and why. If work remains, name the open items and the blocker.
+
+**Code quality takes priority over completing the feature as proposed.**
+Verify functional correctness and judge how the design affects the next
+supported change. When a routine feature needs extensive coordination,
+trace the complexity to the requirements or the existing structure. Evaluate
+a bounded refactor when the change compounds avoidable complexity. Use the
+[quality guide](references/quality-review.md), baseline, repository rules,
+and CI evidence.
+
+## Start the review
+
+### Scope and permissions
+
+- Accept a PR number (with or without `#`), an explicit `A..B` or `A...B`,
+  or the current branch when the target is omitted. With both a PR number and
+  an explicit range, the range defines the diff and the PR supplies context.
+- Parse target and option tokens before the user's goal text. The first other
+  token starts that text, including any target-like words that follow it.
+  `scope:<path>` limits findings to the change under that path. Read direct
+  callers and dependencies as needed to verify them.
+- `codex` and `claude` opt in to the named external CLI. `subagents` opts in to
+  native read-only subagents. Load [independent review](references/independent-review.md)
+  only when one of those options is requested. Record `gemini` as unsupported
+  if supplied.
+- Once the Goal is active, read code and GitHub evidence and fetch refs as
+  needed. Checkout, edits, builds, tests, hardware runs, publication, and merge
+  require separate authorization. For requested verification use
+  [testing](../testing/SKILL.md).
+  Route maintainer follow-through to [process-pr](../process-pr/SKILL.md) and
+  author-side repairs to [fix-pr](../fix-pr/SKILL.md).
+
+### Goal prerequisite
+
+Before the Goal is active, read workflow instructions, interpret the request,
+and check Goal state. Wait to query PR metadata, discussion, or CI, resolve or
+fetch revisions, inspect source or diffs, or delegate any review work until a
+Goal for this review is active.
+
+- **Matching active Goal.** Reuse it for work within the agreed scope. Restore
+  its checkpoint and continue with the next unfinished item.
+- **New Goal.** The `review-pr` invocation itself grants standing authorization
+  to create its review Goal. Establish the target and completion conditions
+  from the request and existing context, then create the Goal directly and
+  verify that it is active.
+- **Matching paused or blocked Goal.** Wait for the requester to resume the
+  Goal before continuing the review.
+- **Goal cannot become active.** If Goal tooling is unavailable, creation fails,
+  or another unfinished Goal prevents creation, report the specific blocker and
+  stop before collecting evidence. Only an active persistent Goal satisfies this
+  prerequisite.
+
+Keep the Goal objective to the target identifier and the obligation to confirm
+that the review satisfies every applicable requirement of this skill. For
+example, use “Complete the review of PR #3305 and verify through self-audit that
+it satisfies every applicable requirement of the `review-pr` skill.”
+
+Maintain a working checkpoint with the agreed scope and stopping conditions,
+pinned base/head SHAs, changed call paths, feature requirements, quality
+dimensions, and repository checks. Record evidence and unresolved review items
+as you trace the change. Keep the checkpoint current through follow-ups and
+context changes. Use a task-specific directory under `~/tmp/` for scratch files
+as required by the workspace instructions.
+
+### Pin the diff
+
+| Target | Action |
+| ------ | ------ |
+| Explicit range | Resolve both endpoints to commits and use the supplied range semantics. Require a nonempty diff. For a diverged two-dot range, record the divergence and identify base-side reversals before assigning authorship. |
+| GitHub PR | Read the base branch, head SHA, body, linked records, discussion, and checks. Fetch the current base and `pull/<number>/head` from upstream, verify the fetched head against GitHub, and diff from their merge-base. This also works for fork PRs. |
+| Current branch | Fetch its intended upstream base and diff committed changes from the merge-base to the pinned `HEAD`. Record any excluded uncommitted changes in Review limits. |
+
+Use the repository's [GitHub setup](../../lib/github/setup.md) when remote
+resolution needs it. A failed fetch, invalid range, empty diff, or inconsistent
+head must be resolved before analysis proceeds. Use the commit log for the
+pinned range to check the actual commits and exclude unrelated base-side history.
+Inspect existing context at the pinned revisions via `git show <sha>:<path>`
+and `git grep <pattern> <sha>`. A clean checkout at the exact SHA can supply
+that revision's files. Read large diffs by subsystem.
+
+Before delivery recheck a PR's head. If it moved, reconcile the new diff and
+rerun affected checks, or label the result with the reviewed head and its limits.
+
+Use [change breakdown](references/repository-checks.md#change-breakdown) to
+classify churn and flag oversized PRs. Use a brief review for a single file with
+under about 50 changed lines and no concurrency, ABI, ownership, or security
+impact. Review deeply for over about 500 changed lines, three or more files,
+or any of those risk areas. Review depth scales the analysis and report.
+
+## Inspect the change
+
+### Read the baseline and requirements
+
+Establish how the baseline works, the concrete pain it causes, and what success
+would change for the caller or maintainer. Use an example such as a failing
+input or interleaving, a newly supported use case, or a maintenance operation.
+Check relevant design docs and investigations.
+
+Read stated requirements in this order:
+
+1. The user's goal and constraints.
+2. Linked Issues and design contracts.
+3. The PR title and body.
+4. The commits in the pinned range.
+
+Record material disagreements between sources. For example, if the user expects
+end-to-end retry and the PR only supplies a helper, preserve both scopes and
+explain the unmet behavior. If no coherent spec is available, record that limit.
+
+Describe the actual behavior from the diff and its callers, then compare it
+with the stated goal in both directions. Check for unmet requirements and
+extra behavior or obligations. Capture each in the [review checklist](#3-implementation-and-evidence).
+An independently observed quality improvement belongs in the quality
+assessment when it fits the agreed scope.
+
+### Inspect the code and callers
+
+Start with the highest-risk changed paths. Apply **every applicable dimension**
+in the [quality guide](references/quality-review.md), covering architecture,
+coupling, reuse, performance and resources, data and ABI, concurrency and
+lifetime, failure paths, tests, and documentation. Also assess simplicity,
+naming, compatibility and change scope, and operability.
+For each, compare the before and after, cite the evidence, and state the
+benefit, cost, or lack of material change. Assess the actual effects of docs
+and config changes too. Give a reason for each dimension that is inapplicable.
+
+Apply the guide's checks for **security and privacy, build and dependency
+integrity, rollout and data migration, numerical correctness, and
+accessibility and internationalization** when they affect the change. Derive
+further relevant criteria from the diff, callers, supported configurations,
+and deployment boundaries even when the request omits them. Verify unfamiliar
+or version-specific external contracts against primary sources and link the
+evidence. Apply the repository's own constraints to the result.
+
+For incremental changes, check [reuse and consolidation](references/quality-review.md#review-dimensions)
+even when the new logic is correct. Find existing implementations, compare
+their contracts, and evaluate where common behavior belongs. Check whether
+[a bounded refactor is necessary](references/quality-review.md#when-an-extension-spreads-a-rule)
+when an extension spreads an invariant across call sites or exposes a weak
+type or interface. Independently check whether newly introduced types enforce
+their intended constraints, including when their design was previously agreed.
+
+Follow normal entry points and failure, cancellation, retry, and cleanup paths.
+For shared code and protocols, check affected producers and callers, including
+existing variants. Verify that new work fits their contracts under locks, on
+hot or nonblocking paths, and at handoffs between layers. For concurrency and
+ownership, identify who publishes and observes each state, the happens-before
+relations, and when reuse and release are allowed. Tie a race or resource finding
+to a specific interleaving or allocation and cleanup path.
+
+For a deep review, describe the mechanism in the report. Cover the central
+types and state transitions, concurrency and ownership, cross-boundary
+contracts, extension points, and realistic alternatives. Explain the costs
+and benefits with the same example used for the baseline. For a large diff,
+include a practical commit or subsystem review order.
+
+Apply the checks that match the change:
+
+- **Bugfix:** Verify the trigger, why existing coverage missed it, and how the
+  fix restores correctness. Check for a regression test that fails before the
+  fix and passes after it. Name the evidence source.
+- **Feature:** Check the real use case, reuse opportunities, affected runtimes
+  and platforms, and unfinished paths. For stable external contracts, review
+  layout, validation of reserved fields, and evolution rules. Apply the
+  repository's current-only contract for internal formats. Trace error codes
+  to callers and check coverage of concurrency and contention.
+- **Refactor:** Verify caller-visible behavior preservation. Treat any
+  behavior change as part of the review's actual scope.
+
+Distinguish CI status from tests that actually ran. Verify the PR's test claims
+against selected cases, platform, revision, and skips. Qualify performance
+claims using the baseline and candidate, workload, metric, timing boundary,
+and data. Record the missing evidence and its effect on the verdict when an
+important claim remains open.
+
+### Check repository rules
+
+Record **Standards** separately from **Spec**. Check the relevant
+[repository rules](../../rules/), [CLAUDE.md](../../../CLAUDE.md),
+[developer guide](../../../docs/developer-guide.md), and
+[testing guide](../../../docs/testing.md). Keep quick checks scoped to the
+changed files. Cite the rule, changed line, and impact for each violation.
+Hard contract violations are Must-fix. Tool-enforced formatting can rely on
+the relevant check. Record when the standards inspection is clean.
+
+Apply these repository checks alongside the source review:
+
+| Check | Trigger and evidence |
+| ----- | -------------------- |
+| [PTO-ISA pin](references/repository-checks.md#pto-isa-pin) | Read the pin at the reviewed head. Record the advisory or recommendation, the added or relocated includes, and any pin change. |
+| [Feature coverage](references/repository-checks.md#feature-coverage) | A scene case, coverage implementation, or onboard/framework workflow changes. Verify declarations, actual selection, and applicable execution evidence. |
+| [A5 stack realignment](references/repository-checks.md#a5-device-stack-realignment) | A device source under `src/a5/` changes. Use matching scanner evidence or record the limit. The scanner compiles device translation units and needs build authorization. |
+
+## Review self-audit
+
+After each pass, audit the review against every applicable requirement of this
+skill and its required references. Use the findings and checkpoint as evidence.
+
+- Reconcile all changed call paths, goals, quality dimensions, Standards,
+  and triggered checks. Record the evidence and its revision. Check that the
+  baseline comparison and each material conclusion use that evidence.
+- Verify the changed lines behind each finding, its concrete effect, and its
+  severity. Apply the same check to findings from any independent reviewer.
+- Check that every item has a visible [status](#3-implementation-and-evidence),
+  that each status follows from the evidence, and that each **Unsatisfied** row
+  gives a concrete suggested change. State the open judgment for each evidence
+  or inspection limit.
+
+Investigate every gap that available evidence can close, update the conclusion,
+and repeat the self-audit before delivery. Finding a blocker settles the
+recommendation under the [merge rules](#5-merge-recommendation). Finish the
+remaining in-scope review and report all substantiated findings together.
+
+Mark the Goal complete only after the final self-audit confirms all applicable
+review requirements are satisfied, the report accounts for every review item,
+and the verdict follows from the evidence.
+If a blocker leaves any required work unresolved, report the confirmed findings,
+the review items still open, and that the Goal was not achieved.
+
+## Deliver the review
+
+For a full review, use §§0–5 below. A brief review may condense the background
+and solution. Include the review checklist, Goal outcome, review limits, and
+applicable appendices at either depth.
 
 ### 0. Summary
 
-One or two lines: *this PR solves problem P by method M; remaining
-R; verdict: approve / request changes / needs discussion.* After
-this line the reader knows whether they need to read further.
+Lead with the verdict and the quality findings or trade-offs driving it.
+Name the reviewed base/head and summarize coverage of **Quality**, **Spec**,
+and **Standards**, with the material evidence limits.
+State **Review Goal achieved** or **Review Goal not achieved** and give the
+reason. A fully substantiated **Request changes** verdict can satisfy the
+review Goal. Report the change's acceptance criteria in the checklist.
 
-### 1. Background and Problem Statement
+### 1. Background and problem
 
-Written for a reviewer who does **not** know this corner of the
-codebase. Two layers, in this order:
+Explain the baseline, concrete pain, intended outcome, and disagreements
+between requirement sources. Include the triggering input, use case, or
+maintenance example.
 
-- **Background first.** What the relevant mechanism does today and why
-  it has its current shape — the minimum context (from your Step 5.5
-  reading of the surrounding code) without which the problem statement
-  reads as jargon. The test: after the background paragraph, the
-  reader must be able to see *why this problem can arise at all*.
-- **Then the problem.** What is wrong or missing in the current
-  behavior. Merge Step 4 (stated goal) here: state the goal in your
-  own words, and if the goal sources disagree — user description vs.
-  linked issue vs. PR body, especially a goal downgrade — that
-  discrepancy is the **headline of this section**.
+### 2. Solution and rationale
 
-**A concrete example is mandatory:**
+Explain the mechanism and why it addresses the example. Include relevant
+alternatives, responsibilities, invariants, and the observed or expected
+benefits and costs. Keep the design brief proportional to the review depth.
 
-- Bugfix → the triggering input/state and the wrong behavior ("with
-  input X in state Y, output is Z instead of W").
-- Feature → one concrete use case impossible before and possible
-  after (ideally a short code/command snippet).
-- Refactor/chore → a snippet of current code that shows the pain.
+### 3. Implementation and evidence
 
-### 2. Solution and Rationale
+Use Markdown tables under **Quality**, **Spec**, and **Standards** with the
+columns **Item**, **Status**, **Evidence or verification limit**, and
+**Suggested change**. Give each quality dimension, acceptance criterion, and
+repository check its own row, including items with no findings. State the
+status in words in every row. Use the requester's language for column headings
+and status labels.
 
-Two questions, both answered here:
+| Status | Meaning |
+| ------ | ------- |
+| **Satisfied** | Evidence establishes that the criterion is met within the reviewed scope. |
+| **Partially satisfied** | Evidence establishes part of the criterion. Name the parts that still need verification. |
+| **Unsatisfied** | Evidence establishes a defect or a required condition that the change fails to meet. |
+| **Not verified** | Available evidence is insufficient to judge the criterion. Name the missing evidence and mark any source or behavior that could not be inspected as **Not reviewed** in the evidence column. |
+| **Not applicable** | The criterion does not apply to the reviewed change. Give the reason. |
 
-- **What the method is** — the Mechanism Brief (Step 5.5): mechanism,
-  central abstractions, key design choices. Depth scales with PR size
-  exactly as Step 5.5 prescribes — required over ~500 lines or 3+
-  files; recommended otherwise; omittable only for trivial PRs
-  (single-file, < ~50 lines).
-- **Why this method solves the §1 problem** — the causal argument
-  from mechanism to problem. This absorbs the type-specific
-  correctness reasoning from Step 6 (bugfix: how the changed lines
-  restore correct behavior under the trigger; feature: how it fits
-  the existing design and extension points). Also: why this shape
-  rather than the plausible alternatives (Feature checklist #8).
-  The routing rule for all of Step 6's output: checklist items that
-  yield design reasoning (needed-ness, design fit, blast radius,
-  boundary and error-path walkthroughs, the concurrency model) are
-  woven into this section; items that yield findings go to the §4
-  issue list.
+For each row, cite the source and revision of the evidence or name what is
+missing. Identify source inspection, actual CI execution, independent
+verification, or author-reported results as applicable. Explain the material
+impact and the relevant difference from the baseline. For each **Unsatisfied**
+row, give at least one actionable change and the behavior or condition it
+should restore. Link to the detailed finding when more context is needed.
 
-**Reuse the §1 example as a before/after**: show the behavior or code
-path with and without the PR. One example threaded through §1 and §2
-costs the reader one mental context, not two. This is the section
-that proves you understood the PR; omitting it on a large PR makes
-the rest of the review look like nitpicking.
+### 4. Findings and risks
 
-### 3. Implementation–Claim Consistency
+Include uncovered cases, introduced risks or costs, and worthwhile follow-ups.
+Order findings by severity. For Must-fix and Should-fix give a `file:line`,
+the evidence level, the triggering case or affected contract, and the impact.
+Tie each finding to behavior introduced or worsened by the reviewed diff.
 
-A solution narrative can read as valid while the diff does not deliver
-it. This section checks the implementation against the PR body and
-commit messages, in **both** directions:
+- **Must-fix** includes confirmed defects, security or hard-contract
+  violations, unresolved requirement gaps, and demonstrated budget breaches.
+  Show the failing condition, interleaving, violated rule, or measured breach.
+- **Should-fix** includes material test and doc gaps, avoidable coupling or
+  duplication with a concrete cost, and missing evidence for important claims.
+- **Consider** includes optional improvements and hypotheses with a named
+  verification gap.
 
-- The Goal-Method Traceability table (Step 5.7), rendered as a
-  **markdown table plus footnotes — never reformatted into a
-  vertical list or card layout**, no matter how long the content
-  is. Cells hold short phrases only; the detailed explanation of any
-  ⚠️ / ❌ / ➕ row goes into a numbered footnote (`[1]`, `[2]`, ...)
-  directly below the table, referenced from the Assessment cell.
-  ❌ rows = claimed but not implemented (incomplete work); ➕ rows =
-  implemented but never claimed (scope creep). Both are must-discuss.
-  Sole exception to the table form: when the table is short (< 3
-  rows) and every row is ✅, it may be replaced by one prose sentence
-  stating that every stated goal traced to its implementation; any
-  ⚠️ / ❌ / ➕ row forces the table.
-- The stated-vs-real mismatch classes from Step 5 (stated as bugfix
-  but adds functionality, stated as refactor but changes behavior)
-  are reported here — never silently papered over. When the stated
-  and real goals match, say so explicitly in one line: the reader
-  must be able to tell "checked and consistent" from "not checked".
-- Test coverage as claimed: does the PR body's Testing section match
-  what the diff and CI actually ran? For a bugfix, does a regression
-  test exist that fails pre-fix and passes post-fix (Bugfix checklist
-  #4)? A gap found here is recorded and carried into §4 as an issue.
+### 5. Merge recommendation
 
-### 4. Residual Issues and Risks
+Explain how the evidence and trade-offs justify the verdict.
 
-Three sub-lists; give each entry a concrete example where possible:
+- **Approve** when the change meets the goals and contracts and the residual
+  costs and risks are acceptable. List applicable follow-ups.
+- **Request changes** for any confirmed Must-fix, unexplained scope mismatch,
+  or unresolved missing requirement. The first confirmed Must-fix settles the
+  recommendation. Continue through the full review scope, close gaps from the
+  [self-audit](#review-self-audit), and report all substantiated findings in one review.
+- **Needs discussion** when the method can work and a contested design choice,
+  deliberate scope reduction, or extra obligation needs agreement.
 
-- **Uncovered cases** — ❌ traceability rows and stated-goal parts not
-  done; name an input/scenario that still fails after merge.
-- **New risks/costs introduced** — ➕ rows, concurrency or ABI
-  hazards, maintenance weight from churn.
-- **Follow-up work** — TODOs, deferred items, docs to sync.
+### Review limits and appendices
 
-Then the severity-ranked issue list:
-
-- **Must fix**: bugs, correctness issues, security problems,
-  unresolved goal-vs-code mismatches, ❌ / ➕ traceability rows.
-  **Every Must-fix carries a failure example** — concrete input/state
-  → wrong result. "There is a race here" without a named interleaving
-  is not a Must-fix.
-- **Should fix**: style violations per `.claude/rules/`, missing
-  tests for bugfixes, doc/comment drift, ⚠️ traceability rows with
-  user-visible impact, string-matching error translations across
-  boundaries, missing version stories on new ABIs.
-- **Consider**: suggestions, optional improvements, ⚠️ rows that
-  only affect future maintainability.
-
-### 5. Merge Recommendation
-
-Not a bare word — an explicit chain over the sections above:
-
-> problem is real (§1) → method solves it (§2) → implementation
-> matches the claims (§3) → residual is acceptable (§4) →
-> **approve** (list follow-ups)
-
-Decision rule:
-
-- Real problem + working method + claims-matching implementation +
-  residual is only acceptable follow-up → **approve**.
-- Any Must-fix, an unexplained goal-vs-code mismatch, or an
-  unresolved ❌ coverage row (§3) → **request changes**.
-- Method works but a design choice is contested, a goal downgrade
-  has not been confirmed with the author, or an unresolved ➕
-  coverage row still awaits the author's rationale →
-  **needs discussion**.
-
-If the chain breaks, say at which link and why — that link *is* the
-verdict's justification. The oversized-PR warnings from Appendix A
-feed in here: Core churn > 1000 lines biases the verdict toward
-"request changes / needs discussion" unless the author justifies the
-size.
-
-### Appendix A: Change Breakdown
-
-From Step 3.5. Render the bucket table (Core / Build / Test-Ex / Docs /
-Uncategorized, each with file count and +/−/= churn, plus TOTAL) so the
-reviewer can see at a glance how big the PR is and how much churn is
-mechanical vs. real logic.
-
-Apply the oversized-PR warnings from Step 3.5 at the top of this
-section:
-
-- **TOTAL > 1000 lines** → `⚠️ Oversized PR`: review burden and
-  merge-conflict risk are high; recommend splitting by concern. May
-  still be approvable.
-- **Core > 1000 lines** → `❌ Oversized PR (core logic)`: stronger
-  signal — the PR cannot be reviewed in one pass. Recommend split
-  *and* require the Mechanism Brief (§2) plus a commit review order;
-  the §5 decision rule picks this warning up.
-
-Both warnings quote the actual numbers (e.g. "Core 1180 lines").
-
-If **Uncategorized** is non-trivial, list what landed there and
-sanity-check it — it may be mis-bucketed real logic (living outside
-`src/`/`python/`/`simpler_setup/`) or out-of-scope files the reviewer
-should question before approval.
-
-### Appendix B: pto-isa Pin Check
-
-From Step 6.5. **Always rendered when the pin is active** (`PIN_ACTIVE=1`), at one of two severity levels chosen by whether a pto-isa header reference changed — the level is the whole point of this section, so state it explicitly in the heading:
-
-- **No header-reference change** (`PTO_REFS` and `NEW_PTO_INC` empty) → **advisory**. A light, always-on nudge that the pin exists; does not by itself block the merge. Render as a single info line, e.g.:
-
-  > ℹ️ **pto-isa pin:** `pto_isa.pin` is pinned to `<sha>`. No pto-isa header references changed in this PR — confirm the pinned commit is still adequate; bump + rebuild onboard `a2a3` `host_runtime.so` (`SIMPLER_PTO_ISA_BUILD_COMMIT`) only if needed.
-
-- **Header-reference changed** (`PTO_REFS` or `NEW_PTO_INC` non-empty) → escalate to **recommendation**. Surface a visible reminder and mirror it as a **Should-fix / check** row in the §4 issue list so it cannot be missed when writing the §5 Merge Recommendation:
-
-  > ⚠️ **pto-isa pin check:** this PR changes how it references pto-isa while `pto_isa.pin` is pinned to `<sha>`. Verify the pinned commit still provides every pto-isa header the PR references — a **changed pto-isa include path** (e.g. `pto/npu/...` → `pto/...`) is the strongest hint a bump is needed; a newly added pto-isa include is a weaker hint. If the pin is bumped, rebuild onboard `a2a3` `host_runtime.so` against the new commit (`SIMPLER_PTO_ISA_BUILD_COMMIT`).
-
-  List the triggering signals verbatim (changed pto-isa include paths / newly added pto-isa includes). `PIN_TOUCHED` (the PR edited `pto_isa.pin`) is reported alongside, at whichever level applies, with a note to verify the new SHA and the `host_runtime.so` rebuild.
-
-When the pin is not active, emit the one-line skip note and move on.
-
-### Appendix C: Independent Reviewer Notes
-
-A short subsection per external reviewer (codex, gemini) listing:
-
-- which of their findings you verified and surfaced above
-- which you dropped, with a one-line reason each (using the
-  "Verification before surfacing" checks from Step 7)
-
-The dropped-list is part of the review's audit trail — do not omit it
-when there were dropped findings. A reader needs to see what filtering
-you did.
-
-## Common Pitfalls
-
-1. **Stale local main** — Always `git fetch upstream` before computing
-   merge-base. Never use local `main` directly.
-2. **Squash-merged upstream commits** — If upstream squash-merges, the
-   merge-base may include commits that look like they are on the PR
-   branch. Verify with `git log --oneline MERGE_BASE..HEAD`.
-3. **Cross-fork PRs** — The PR head may be on a different remote. Use
-   `/checkout-pr` first if not already on the PR branch.
-4. **Large PRs** — Read diffs in chunks by directory. Do not try to
-   read the entire diff in one tool call if it exceeds ~2000 lines.
-   For `codex` and `gemini` in Step 7, pass only the merge-base SHA
-   and let each CLI run `git diff` itself in the worktree — never
-   inline `$(git diff …)` into the prompt argv (hits `ARG_MAX`, ~128
-   KiB on Linux).
-5. **Silent goal rewriting** — Never paper over a stated-vs-real goal
-   mismatch by rephrasing the stated goal. The mismatch is the finding.
-   Equally: never silently *accept* the PR body's framing of the goal
-   when other sources (user description, linked issue, design doc) give
-   a broader or different target. Step 4 ranks user description above
-   PR body for exactly this reason — authors routinely downgrade their
-   own goal description, and a review that adopts the downgraded version
-   approves a PR that doesn't do what was intended. When in doubt, ask
-   the user "is X the goal, or is Y?" before judging.
-6. **Trusting external reviewers** — `codex` and `gemini` hallucinate.
-   Verify every claim against the diff before surfacing it.
-7. **Misconfigured CLI ≠ unavailable** — a CLI binary can be on PATH
-   but fail every call (no model route, expired token, upstream 5xx
-   retry loop). The `command -v` gate alone won't catch this. Monitor
-   `wc -c "$CODEX_OUT"` / `wc -c "$GEMINI_OUT"` while the call runs;
-   if a process produces nothing for several minutes, `kill` it and
-   treat the empty file as "skip with note" — same as a missing
-   binary. Avoid hardcoded timeouts: codex review legitimately takes
-   3–5 minutes on real PRs and a tight timeout kills good runs.
-8. **Piping CLI output through `tail`** — line buffering means `tail`
-   only flushes at EOF. A stuck process with active stderr looks like
-   silence and breaks the empty-output heuristic. Always capture to
-   a file with `>"$CAPTURE" 2>&1` and read post-hoc.
+- **Review limits:** State the scope and pinned revisions, material coverage
+  or validation limits, and any opted-in reviewer or verification that could
+  not run. Distinguish a partial review from a completed review with known
+  evidence limits.
+- **A. Change breakdown:** Show the categories, totals, and applicable
+  size warnings from the [change breakdown instructions](references/repository-checks.md#change-breakdown).
+- **B. PTO-ISA pin:** Record the result specified by the
+  [pin check](references/repository-checks.md#pto-isa-pin).
+- **C. Independent reviewers:** When requested, record what ran or was skipped
+  and which findings were confirmed or dropped. Follow the
+  [synthesis instructions](references/independent-review.md#synthesize-the-results).

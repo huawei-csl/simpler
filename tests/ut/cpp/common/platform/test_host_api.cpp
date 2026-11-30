@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
@@ -35,6 +36,16 @@ struct FakeRunner {
         arena_banks.push_back(bank);
     }
 
+    void record_bank_set(RegionBanks banks) {
+        std::lock_guard<std::mutex> lock(mutex);
+        bank_sets.push_back(banks);
+    }
+
+    void record_pooled_bank(uint32_t bank) {
+        std::lock_guard<std::mutex> lock(mutex);
+        pooled_banks.push_back(bank);
+    }
+
     void record_run_epoch(uint64_t epoch) {
         std::lock_guard<std::mutex> lock(mutex);
         run_epochs.push_back(epoch);
@@ -44,15 +55,44 @@ struct FakeRunner {
     std::vector<uint32_t> pipeline_slots;
     std::vector<uint32_t> arena_banks;
     std::vector<uint64_t> run_epochs;
+    std::vector<RegionBanks> bank_sets;
+    std::vector<uint32_t> pooled_banks;
 };
 
 void set_retained_temp_buffer(void *runner_ctx, uint32_t pipeline_slot, void *, size_t) {
     static_cast<FakeRunner *>(runner_ctx)->record_pipeline_slot(pipeline_slot);
 }
 
-int setup_static_arena(void *runner_ctx, uint32_t arena_bank, size_t, size_t, size_t) {
-    static_cast<FakeRunner *>(runner_ctx)->record_arena_bank(arena_bank);
+int setup_static_arena(void *runner_ctx, uint32_t /*pipeline_slot*/, RegionBanks banks, size_t, size_t, size_t) {
+    static_cast<FakeRunner *>(runner_ctx)->record_arena_bank(banks.heap);
     return 0;
+}
+
+int setup_static_arena_banks(void *runner_ctx, uint32_t /*pipeline_slot*/, RegionBanks banks, size_t, size_t, size_t) {
+    static_cast<FakeRunner *>(runner_ctx)->record_bank_set(banks);
+    return 0;
+}
+
+void *acquire_pooled_bank(void *runner_ctx, uint32_t /*pipeline_slot*/, uint32_t bank) {
+    static_cast<FakeRunner *>(runner_ctx)->record_pooled_bank(bank);
+    return nullptr;
+}
+
+void *acquire_pooled_sm_or_image(void *runner_ctx, uint32_t bank) {
+    static_cast<FakeRunner *>(runner_ctx)->record_pooled_bank(bank);
+    return nullptr;
+}
+
+const HostApiOps &bank_routing_ops() {
+    static const HostApiOps ops = []() {
+        HostApiOps result{};
+        result.setup_static_arena = setup_static_arena_banks;
+        result.acquire_pooled_gm_heap = acquire_pooled_bank;
+        result.acquire_pooled_gm_sm = acquire_pooled_sm_or_image;
+        result.acquire_pooled_runtime_arena = acquire_pooled_sm_or_image;
+        return result;
+    }();
+    return ops;
 }
 
 const void *get_run_result(void *runner_ctx, uint32_t, uint64_t run_epoch, size_t *bytes_out) {
@@ -99,8 +139,16 @@ bool all_equal(const std::vector<T> &values, T expected) {
     });
 }
 
-bool throwing_extension_callback(void *, ChipSwimlaneExtensionSection, const char *, size_t) {
+bool throwing_extension_callback(void *, uint64_t, ChipSwimlaneExtensionSection, const char *, size_t) {
     throw std::runtime_error("publication failed");
+}
+
+/** Records the run epoch a publication was addressed with. */
+uint64_t g_published_epoch = 0;
+
+bool recording_extension_callback(void *, uint64_t run_epoch, ChipSwimlaneExtensionSection, const char *, size_t) {
+    g_published_epoch = run_epoch;
+    return true;
 }
 
 }  // namespace
@@ -156,6 +204,21 @@ TEST(HostApiTest, BoundRunnerSlotBankAndEpochSurviveConcurrentCrossThreadCalls) 
     EXPECT_TRUE(all_equal(runner_b.run_epochs, kRunnerBEpoch));
 }
 
+TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
+    FakeRunner runner;
+    const HostApi api(&runner, 2, RegionBanks{3, 4, 5}, 9, &bank_routing_ops());
+    EXPECT_EQ(api.setup_static_arena(1, 2, 3), 0);
+    (void)api.acquire_pooled_gm_heap();
+    (void)api.acquire_pooled_gm_sm();
+    (void)api.acquire_pooled_runtime_arena();
+
+    ASSERT_EQ(runner.bank_sets.size(), 1u);
+    EXPECT_EQ(runner.bank_sets[0].heap, 3u);
+    EXPECT_EQ(runner.bank_sets[0].sm, 4u);
+    EXPECT_EQ(runner.bank_sets[0].image, 5u);
+    EXPECT_EQ(runner.pooled_banks, (std::vector<uint32_t>{3, 4, 5}));
+}
+
 TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     const HostApiOps ops{};
     const HostApi api(nullptr, 0, 0, 1, &ops);
@@ -171,6 +234,20 @@ TEST(HostApiTest, PublicationExceptionsBecomeFailureResults) {
     const HostApi api(nullptr, 0, 0, 0, &ops);
 
     EXPECT_FALSE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::SchedulerRecords, "{}", 2));
+}
+
+// A publication is addressed by the caller's own run, not by the runner's
+// state: a retaining collector keeps one bucket per open run, and a predecessor
+// publishes after its successor has been admitted.
+TEST(HostApiTest, PublicationCarriesTheCallersOwnRunEpoch) {
+    constexpr uint64_t kEpoch = 4242;
+    HostApiOps ops{};
+    ops.publish_chip_swimlane_extension = recording_extension_callback;
+    const HostApi api(nullptr, /*pipeline_slot=*/0, /*arena_bank=*/0, kEpoch, &ops);
+
+    g_published_epoch = 0;
+    EXPECT_TRUE(api.publish_chip_swimlane_extension(ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2));
+    EXPECT_EQ(g_published_epoch, kEpoch);
 }
 
 TEST(ChipSwimlaneExtensionTest, ExposesOnlyFixedSectionNamesAndShapes) {
@@ -193,4 +270,56 @@ TEST(ChipSwimlaneExtensionTest, ExposesOnlyFixedSectionNamesAndShapes) {
     EXPECT_TRUE(chip_swimlane_extension_has_expected_root(ChipSwimlaneExtensionSection::AicoreTasks, " [] "));
     EXPECT_FALSE(chip_swimlane_extension_has_expected_root(ChipSwimlaneExtensionSection::SchedulerRecords, "[]"));
     EXPECT_FALSE(chip_swimlane_extension_has_expected_root(ChipSwimlaneExtensionSection::AicoreTasks, "{}"));
+}
+
+TEST(HostApi, OrchestrationScratchIsIsolatedByRunnerAndPipelineSlot) {
+    using ScratchSlots = std::array<std::shared_ptr<void>, 2>;
+    ScratchSlots first{}, second{};
+    HostApiOps ops{};
+    ops.get_orchestration_scratch = [](void *ctx, uint32_t slot) {
+        return (*static_cast<ScratchSlots *>(ctx))[slot];
+    };
+    ops.set_orchestration_scratch = [](void *ctx, uint32_t slot, std::shared_ptr<void> scratch) {
+        (*static_cast<ScratchSlots *>(ctx))[slot] = std::move(scratch);
+    };
+    const HostApi a(&first, 0, 0, 1, &ops);
+    const HostApi b(&first, 1, 0, 2, &ops);
+    const HostApi other(&second, 0, 0, 1, &ops);
+    auto value = std::make_shared<int>(7);
+    std::weak_ptr<int> lifetime = value;
+    a.set_orchestration_scratch(value);
+    value.reset();
+    EXPECT_FALSE(lifetime.expired());
+    EXPECT_EQ(*std::static_pointer_cast<int>(a.get_orchestration_scratch()), 7);
+    EXPECT_EQ(b.get_orchestration_scratch(), nullptr);
+    EXPECT_EQ(other.get_orchestration_scratch(), nullptr);
+    a.set_orchestration_scratch({});
+    EXPECT_TRUE(lifetime.expired());
+    HostApiOps unsupported{};
+    const HostApi fallback(nullptr, 0, 0, 0, &unsupported);
+    EXPECT_EQ(fallback.get_orchestration_scratch(), nullptr);
+    fallback.set_orchestration_scratch({});
+}
+
+TEST(HostApiTest, LegacyDiagnosticQueriesKeepRunnerFallbackAndAbsentDefaults) {
+    HostApiOps ops{};
+    HostApi absent(nullptr, 0, 0, 0, &ops);
+    EXPECT_TRUE(absent.pmu_enabled());
+    EXPECT_EQ(absent.chip_swimlane_level(), 0u);
+    struct Selection {
+        int pmu;
+        uint32_t level;
+    } selection{0, 0};
+    ops.get_pmu_enabled = [](void *ctx) {
+        return static_cast<Selection *>(ctx)->pmu;
+    };
+    ops.get_chip_swimlane_level = [](void *ctx) {
+        return static_cast<Selection *>(ctx)->level;
+    };
+    HostApi legacy(&selection, 0, 0, 0, &ops);
+    EXPECT_FALSE(legacy.pmu_enabled());
+    EXPECT_EQ(legacy.chip_swimlane_level(), 0u);
+    selection = {1, 3};
+    EXPECT_TRUE(legacy.pmu_enabled());
+    EXPECT_EQ(legacy.chip_swimlane_level(), 3u);
 }

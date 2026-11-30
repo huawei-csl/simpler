@@ -140,11 +140,11 @@ class TestDataType:
         assert DataType.UINT64 is not None
         assert DataType.UINT16 is not None
         assert DataType.UINT32 is not None
-        # A5-only MX block-scale dtypes (no FP8E5M2 — MX uses E4M3FN).
+        # A5-only MX block-scale dtypes.
         assert DataType.FP8E4M3FN is not None  # A5 only
         assert DataType.FP8E8M0 is not None  # A5 only
         assert DataType.FP4E2M1 is not None  # A5 only
-        assert not hasattr(DataType, "FP8E5M2")
+        assert DataType.FP8E5M2 is not None  # A5 only
 
     def test_enum_int_values(self):
         assert DataType.FLOAT32.value == 0
@@ -161,6 +161,7 @@ class TestDataType:
         assert DataType.FP8E4M3FN.value == 12  # A5 only (11 is BOOL)
         assert DataType.FP8E8M0.value == 13  # A5 only
         assert DataType.FP4E2M1.value == 14  # A5 only
+        assert DataType.FP8E5M2.value == 15  # A5 only
 
 
 class TestTaskState:
@@ -188,6 +189,7 @@ class TestGetElementSize:
             (DataType.FP8E4M3FN, 1),  # A5 only
             (DataType.FP8E8M0, 1),  # A5 only
             (DataType.FP4E2M1, 1),  # A5 only
+            (DataType.FP8E5M2, 1),  # A5 only
         ],
     )
     def test_element_sizes(self, dtype, expected):
@@ -212,10 +214,46 @@ class TestGetDtypeName:
             (DataType.FP8E4M3FN, "FP8E4M3FN"),  # A5 only
             (DataType.FP8E8M0, "FP8E8M0"),  # A5 only
             (DataType.FP4E2M1, "FP4E2M1"),  # A5 only
+            (DataType.FP8E5M2, "FP8E5M2"),  # A5 only
         ],
     )
     def test_dtype_names(self, dtype, expected):
         assert get_dtype_name(dtype) == expected
+
+
+class TestCcuCallableModules:
+    def test_exact_module_bytes_round_trip_through_callable_image(self):
+        modules = [b"\x7fELF\x00native-a", b"\x00\xffnative-b"]
+        callable_obj = ChipCallable.build(
+            signature=[], func_name="orch", binary=b"orchestration", children=[], ccu_modules=modules
+        )
+
+        assert callable_obj.ccu_module_count == 2
+        assert callable_obj.ccu_modules == modules
+
+        raw = ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size())
+        restored = ChipCallable.from_bytes(raw)
+        assert restored.ccu_modules == modules
+        assert ctypes.string_at(restored.buffer_ptr(), restored.buffer_size()) == raw
+
+    def test_from_bytes_rejects_unknown_wire_version(self):
+        callable_obj = ChipCallable.build(signature=[], func_name="orch", binary=b"x", children=[])
+        raw = bytearray(ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size()))
+        struct.pack_into("<I", raw, 17556, 0)
+
+        with pytest.raises(ValueError, match="wire version"):
+            ChipCallable.from_bytes(bytes(raw))
+
+    def test_from_bytes_rejects_corrupt_module_range(self):
+        callable_obj = ChipCallable.build(
+            signature=[], func_name="orch", binary=b"x", children=[], ccu_modules=[b"module"]
+        )
+        raw = bytearray(ctypes.string_at(callable_obj.buffer_ptr(), callable_obj.buffer_size()))
+        module_offset = struct.unpack_from("<I", raw, 17560)[0]
+        struct.pack_into("<I", raw, 17560, module_offset + 1)
+
+        with pytest.raises(ValueError, match="CCU module range"):
+            ChipCallable.from_bytes(bytes(raw))
 
 
 # ============================================================================
@@ -267,12 +305,13 @@ class TestTorchInterop:
 
         from simpler_setup.torch_interop import make_chip_tensor_arg, torch_dtype_to_datatype
 
-        # A5-only MX dtypes (no float8_e5m2). float8_e4m3fn needs torch >= 2.1;
+        # A5-only MX dtypes. float8_e4m3fn and float8_e5m2 need torch >= 2.1;
         # float8_e8m0fnu >= 2.7; float4_e2m1fn_x2 (MXFP4 packed) needs a recent
         # torch too. Collect available attrs; skip the whole test if none exist
         # so a silent empty pass cannot hide missing coverage.
         cases = [
             ("float8_e4m3fn", DataType.FP8E4M3FN),  # A5 only
+            ("float8_e5m2", DataType.FP8E5M2),  # A5 only
             ("float8_e8m0fnu", DataType.FP8E8M0),  # A5 only
             ("float4_e2m1fn_x2", DataType.FP4E2M1),  # A5 only
         ]
@@ -281,7 +320,7 @@ class TestTorchInterop:
         ]
         if not available:
             pytest.skip(
-                "torch lacks float8_e4m3fn / float8_e8m0fnu / float4_e2m1fn_x2 "
+                "torch lacks float8_e4m3fn / float8_e5m2 / float8_e8m0fnu / float4_e2m1fn_x2 "
                 "(need a recent torch, ideally >= 2.7 for E8M0/FP4)"
             )
         for attr, expected, torch_dt in available:
@@ -1503,7 +1542,10 @@ class TestCoreCallable:
     def test_build_and_access(self):
         sig = [ArgDirection.IN, ArgDirection.OUT, ArgDirection.SCALAR]
         binary = b"\x01\x02\x03\x04"
-        cc = CoreCallable.build(signature=sig, binary=binary)
+        cc = CoreCallable.build(
+            signature=sig,
+            binary=binary,
+        )
         assert cc.sig_count == 3
         assert cc.sig(0) == ArgDirection.IN
         assert cc.sig(1) == ArgDirection.OUT
@@ -1511,34 +1553,52 @@ class TestCoreCallable:
         assert cc.binary_size == 4
 
     def test_empty_signature(self):
-        cc = CoreCallable.build(signature=[], binary=b"\xab")
+        cc = CoreCallable.build(
+            signature=[],
+            binary=b"\xab",
+        )
         assert cc.sig_count == 0
         assert cc.binary_size == 1
 
     def test_large_binary(self):
         binary = bytes(range(256)) * 40  # 10240 bytes
-        cc = CoreCallable.build(signature=[ArgDirection.IN], binary=binary)
+        cc = CoreCallable.build(
+            signature=[ArgDirection.IN],
+            binary=binary,
+        )
         assert cc.binary_size == 10240
 
     def test_empty_binary(self):
-        cc = CoreCallable.build(signature=[ArgDirection.IN, ArgDirection.OUT], binary=b"")
+        cc = CoreCallable.build(
+            signature=[ArgDirection.IN, ArgDirection.OUT],
+            binary=b"",
+        )
         assert cc.sig_count == 2
         assert cc.binary_size == 0
 
     def test_buffer_ptr_and_size(self):
-        cc = CoreCallable.build(signature=[ArgDirection.IN], binary=b"\x00" * 100)
+        cc = CoreCallable.build(
+            signature=[ArgDirection.IN],
+            binary=b"\x00" * 100,
+        )
         assert cc.buffer_ptr() != 0
         assert cc.buffer_size() > 100
 
     def test_sig_out_of_range(self):
-        cc = CoreCallable.build(signature=[ArgDirection.IN], binary=b"\x00")
+        cc = CoreCallable.build(
+            signature=[ArgDirection.IN],
+            binary=b"\x00",
+        )
         with pytest.raises((IndexError, RuntimeError)):
             cc.sig(1)
         with pytest.raises((IndexError, RuntimeError)):
             cc.sig(-1)
 
     def test_repr(self):
-        cc = CoreCallable.build(signature=[ArgDirection.IN, ArgDirection.OUT], binary=b"\x00" * 8)
+        cc = CoreCallable.build(
+            signature=[ArgDirection.IN, ArgDirection.OUT],
+            binary=b"\x00" * 8,
+        )
         r = repr(cc)
         assert "CoreCallable" in r
         assert "sig_count=2" in r
@@ -1552,7 +1612,32 @@ class TestCoreCallable:
 
 class TestChipCallable:
     def _make_child(self, sig, binary):
-        return CoreCallable.build(signature=sig, binary=binary)
+        return CoreCallable.build(
+            signature=sig,
+            binary=binary,
+        )
+
+    @pytest.mark.parametrize("child_count", [1025, 1427, ChipCallable.MAX_CHILDREN - 1, ChipCallable.MAX_CHILDREN])
+    def test_large_child_count(self, child_count):
+        child = self._make_child([], b"\x01")
+        chip = ChipCallable.build(
+            signature=[],
+            func_name="large",
+            binary=b"",
+            children=[(index, child) for index in range(child_count)],
+        )
+        assert chip.child_count == child_count
+        assert chip.child_func_id(child_count - 1) == child_count - 1
+
+    def test_child_count_overflow(self):
+        child = self._make_child([], b"\x01")
+        with pytest.raises(ValueError, match="child_count exceeds MaxChildren"):
+            ChipCallable.build(
+                signature=[],
+                func_name="overflow",
+                binary=b"",
+                children=[(index, child) for index in range(ChipCallable.MAX_CHILDREN + 1)],
+            )
 
     def test_signature_capacity(self):
         chip = ChipCallable.build(
@@ -1695,7 +1780,7 @@ class TestChipCallable:
         assert clone.scalar_count == 7
 
     @pytest.mark.parametrize("signature_count", [-1, 257])
-    def test_scalar_count_rejects_corrupt_cached_signature_count(self, signature_count):
+    def test_from_bytes_rejects_corrupt_cached_signature_count(self, signature_count):
         chip = ChipCallable.build(
             signature=[ArgDirection.IN, ArgDirection.SCALAR],
             func_name="test_func",
@@ -1705,9 +1790,8 @@ class TestChipCallable:
         raw = bytearray(ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size())))
         # The wire signature contains 256 int32 ArgDirection entries before sig_count.
         struct.pack_into("<i", raw, 256 * struct.calcsize("<i"), signature_count)
-        clone = ChipCallable.from_bytes(bytes(raw))
         with pytest.raises(ValueError, match=rf"signature count {signature_count}.*256"):
-            _ = clone.scalar_count
+            ChipCallable.from_bytes(bytes(raw))
 
 
 # ============================================================================

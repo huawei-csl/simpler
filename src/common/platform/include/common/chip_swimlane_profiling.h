@@ -68,6 +68,9 @@
 // both headers from one scope is a compile error rather than a silent pick.
 #include "task_id.h"
 
+// Launch metadata for a caller-owned replay window, independent of terminal-bank availability.
+inline constexpr uint32_t SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW = 1u << 5;
+
 // =============================================================================
 // chip swimlane_level — granularity ladder for the chip swimlane profiler.
 //
@@ -77,8 +80,8 @@
 // naturally — e.g. `if (level >= SCHED_PHASES)` means "this section runs when
 // scheduler phase records are being collected (or any higher tier)".
 //
-// Transported via `ChipSwimlaneDataHeader::chip_swimlane_level` (host → AICPU,
-// shared memory) and `CallConfig::enable_chip_swimlane` (Python → C). The wire
+// Transported via the per-invocation Runtime descriptor (host → AICPU)
+// and `CallConfig::enable_chip_swimlane` (Python → C). The wire
 // representation stays integer (uint32_t / int32_t) for ABI stability; this
 // enum is the canonical in-code type used for comparisons.
 // =============================================================================
@@ -170,22 +173,25 @@ static_assert(sizeof(ChipSwimlaneAicpuTaskRecord) == 32, "ChipSwimlaneAicpuTaskR
  * 32B (half a cache line). Two records pack into one cache line so AICore's
  * per-task store is at most a single line commit + dcci.
  *
- * receive_to_start_cycles isolates the AICore-side dcci+ack cost from the
- * AICPU→AICore NoC propagation. AICore captures receive_time right after
- * `read_reg(DATA_MAIN_BASE)` returns the new task_id (before dcci+ack), and
- * start_time after them. Host derives:
+ * receive_to_start_cycles measures local execution setup. Dispatch-driven
+ * cores capture receive_time after reading the task register; self-scheduling
+ * cores capture it on entry to prepared-payload execution. The interval can
+ * include cache acquisition, acknowledgment and profiling-buffer waits.
+ * Host derives:
  *   - receive_time  = start_time - receive_to_start_cycles
  *   - propagation   = receive_time - dispatch_ts (AICPU view)
- *   - local_setup   = receive_to_start_cycles    (dcci + ack)
- * Delta fits in 32 bits on all supported platforms (minimum wrap window
- * is approximately 4.3 s at the fastest 1 GHz counter).
+ *   - local_setup   = receive_to_start_cycles
+ * The 32-bit delta represents intervals below 2^32 ticks (about 4.3 s at 1 GHz).
  */
 struct ChipSwimlaneAicoreTaskRecord {
-    uint64_t start_time;               // Post-dcci+ack timestamp (kernel begins next)
-    uint64_t end_time;                 // Post-kernel timestamp
-    TaskId task_token;                 // identity, in the minting runtime's layout (NOT join key)
-    uint32_t reg_task_id;              // Per-core dispatch token — host join key vs AICPU stream
-    uint32_t receive_to_start_cycles;  // start_time - receive_time (AICore-local dcci + ack cost)
+    uint64_t start_time;   // Post-dcci+ack timestamp (kernel begins next)
+    uint64_t end_time;     // Post-kernel timestamp
+    TaskId task_token;     // identity, in the minting runtime's layout (NOT join key)
+    uint32_t reg_task_id;  // Per-core dispatch token — host join key vs AICPU stream
+    union {
+        uint32_t receive_to_start_cycles;  // Local setup interval: start_time - receive_time
+        uint32_t percounter_block_shape;   // [block count:16, block index:16] for calendar task records
+    };
 } __attribute__((aligned(32)));
 
 static_assert(sizeof(ChipSwimlaneAicoreTaskRecord) == 32, "ChipSwimlaneAicoreTaskRecord must be 32B");
@@ -202,8 +208,8 @@ static_assert(sizeof(ChipSwimlaneAicoreTaskRecord) == 32, "ChipSwimlaneAicoreTas
  *
  * Concrete instantiations live below as `using` aliases.
  *   - ChipSwimlaneAicpuTaskBuffer        — AICPU-written, rotated, ready-queue tagged kind=AicpuTask
- *   - ChipSwimlaneAicoreTaskBuffer  — AICore-written, NOT rotated (sized for the whole
- *                           run), read by host at flush time
+ *   - ChipSwimlaneAicoreTaskBuffer — AICore-written, rotated by AICPU and
+ *                           handed to the Host through the shared ready queue
  */
 template <typename Record, size_t N>
 struct TypedBuffer {
@@ -306,10 +312,10 @@ static_assert(sizeof(ChipSwimlaneFreeQueue) == 128, "ChipSwimlaneFreeQueue must 
  *   - dropped_record_count : producer-maintained tally; counts records lost
  *                            (free_queue empty / overwrite / no buffer).
  *
- * Single-writer (AICPU) for every pool; readers are either AICore (via dcci
- * SINGLE_CACHE_LINE, AicoreTask pool only) or the host at drain time. Because
- * AICore only reads current_buf_ptr/current_buf_seq and invalidates the whole
- * line, the cohabiting counter fields are harmless — AICore never reads them.
+ * AICPU is the only writer of every head. Self-scheduling cores publish the
+ * active buffer's committed count, which the AICPU collector observes before
+ * updating this head and rotating through the same queues. AICore only reads
+ * current_buf_ptr/current_buf_seq; the Host reads settled counts at drain time.
  *
  * Race avoidance for AicoreTask pools: AICPU rotates strictly before
  * `write_reg(DATA_MAIN_BASE)` for the first task of a new BUFFER_SIZE batch.
@@ -331,9 +337,7 @@ struct ChipSwimlaneActiveHead {
 } __attribute__((aligned(64)));
 
 static_assert(sizeof(ChipSwimlaneActiveHead) == 64, "ChipSwimlaneActiveHead must be one cache line");
-// `publish_run_config` resets the cumulative counters with one narrow write
-// over this contiguous span, so a gap here would leave a counter carrying the
-// previous run's value into the next one.
+// Cumulative record accounting occupies bytes [12, 32) of the producer head.
 static_assert(offsetof(ChipSwimlaneActiveHead, total_record_count) == 12, "cumulative counter span drift");
 static_assert(offsetof(ChipSwimlaneActiveHead, published_buffer_count) == 28, "cumulative counter span drift");
 
@@ -359,9 +363,9 @@ inline void chip_swimlane_add_saturating(volatile uint32_t &counter, uint32_t n)
 /**
  * One producer's final record accounting for one run, retained past that run.
  *
- * `publish_run_config` zeroes every pool head at each `begin_run`, so a run's
- * totals do not survive its successor. A producer copies its settled counters
- * here at its last flush; the entry stays readable until its bank is reused.
+ * `chip_swimlane_aicpu_init` zeroes pool-head counters before producers start
+ * each invocation. A producer copies its settled counters here at its last
+ * flush; the entry stays readable until its bank is reused.
  *
  * `run_epoch` is the run identity the producer was executing under. Zero means
  * "no snapshot": it is the initialized state, and it is not a value a live run
@@ -430,10 +434,13 @@ constexpr int PLATFORM_RUN_TERMINAL_SCHED_PHASE_BASE = 2 * PLATFORM_MAX_CORES;
 constexpr int PLATFORM_RUN_TERMINAL_ORCH_PHASE_BASE = 2 * PLATFORM_MAX_CORES + PLATFORM_MAX_AICPU_THREADS;
 constexpr int PLATFORM_RUN_TERMINAL_PRODUCERS = 2 * PLATFORM_MAX_CORES + 2 * PLATFORM_MAX_AICPU_THREADS;
 
-// One bank per retained run. This file is compiled by ccec for AICore, which
-// must not pull in the host worker API, so the pipeline depth is mirrored here
-// and cross-checked against PTO_PIPELINE_MAX_DEPTH in the host collector, where
-// both headers are visible.
+// How many runs may hold a terminal snapshot at once. A bank is held by the
+// epoch that acquired it and comes back when that run's snapshot is reported,
+// so this bounds concurrent *diagnostics*, not concurrent runs: a run that
+// finds no free bank keeps its diagnostic and is ordered behind the ones ahead
+// of it for that round. Device-side storage compiled by ccec for AICore, which
+// must not pull in the host worker API, so the count lives here and the host
+// collector maps epochs onto it.
 constexpr int PLATFORM_RUN_TERMINAL_BANKS = 3;
 
 inline size_t calc_run_terminal_bank_size() {
@@ -558,14 +565,48 @@ enum class ChipSwimlaneBufferKind : uint32_t {
  * When a buffer on a core/thread is full, the producer (AICPU for AICPU
  * task / sched-phase / orch-phase, AICPU on behalf of AICore for AicoreTask)
  * pushes this entry. Host memory manager retrieves entries from the queue.
+ *
+ * The entry carries the hand-off's own identity, not only where the bytes are:
+ * `run_epoch` says which run produced them and `record_count` how many records
+ * the producer committed. Both are captured while the producer still owns the
+ * buffer and are written before the tail advance publishes the entry, so a
+ * payload the host later cannot read is still attributable. Reading them back
+ * out of the buffer is not an alternative — that is exactly the read which
+ * fails in the cases this exists for.
+ *
+ * `run_epoch == 0` means "this producer published no identity", the same
+ * no-identity sentinel the terminal bank uses.
+ *
+ * It is NOT a compatibility mechanism. A producer whose build predates these
+ * fields leaves these bytes as whatever the storage last held, which may be
+ * any value including one that matches an open run. What separates the two is
+ * `ChipSwimlaneDataHeader::handoff_schema`: the host reads these fields only
+ * from a producer that declared this schema, and treats every other hand-off
+ * as carrying no identity. A `static_assert` cannot stand in for that -- two
+ * builds with different field meanings have the same 32-byte entry.
  */
 struct ReadyQueueEntry {
     uint32_t core_index;          // Core index (0 ~ num_cores-1), or thread_idx for phase entries
     ChipSwimlaneBufferKind kind;  // Buffer kind discriminator (uint32_t underlying)
     uint64_t buffer_ptr;          // Device pointer to the full buffer
     uint32_t buffer_seq;          // Sequence number for ordering
-    uint32_t pad;                 // Alignment padding
+    uint32_t record_count;        // Records the producer committed in this buffer
+    uint64_t run_epoch;           // Run that produced them; 0 = no identity published
 } __attribute__((aligned(32)));
+
+// ABI lock. The entry is written by the AICPU .so and read by the host .so, so
+// layout drift between them is undetectable at runtime. `record_count` takes
+// the slot the explicit padding held and `run_epoch` the tail padding the
+// 32-byte alignment already reserved, so the queue arrays keep their size:
+// the device region does not grow for either field.
+static_assert(sizeof(ReadyQueueEntry) == 32, "ReadyQueueEntry must stay 32 bytes");
+static_assert(alignof(ReadyQueueEntry) == 32, "ReadyQueueEntry must stay 32-byte aligned");
+static_assert(offsetof(ReadyQueueEntry, buffer_ptr) == 8, "ReadyQueueEntry::buffer_ptr offset drift");
+static_assert(offsetof(ReadyQueueEntry, buffer_seq) == 16, "ReadyQueueEntry::buffer_seq offset drift");
+static_assert(offsetof(ReadyQueueEntry, record_count) == 20, "ReadyQueueEntry::record_count offset drift");
+static_assert(offsetof(ReadyQueueEntry, run_epoch) == 24, "ReadyQueueEntry::run_epoch offset drift");
+static_assert(__is_trivially_copyable(ReadyQueueEntry), "ReadyQueueEntry must be memcpy-able");
+static_assert(__is_standard_layout(ReadyQueueEntry), "ReadyQueueEntry must be standard-layout");
 
 // =============================================================================
 // ChipSwimlaneDataHeader - Fixed Header
@@ -596,9 +637,7 @@ struct ChipSwimlaneDataHeader {
 
     // Metadata (Host initializes, Device read-only)
     uint32_t num_cores;            // Actual number of cores launched
-    uint32_t chip_swimlane_level;  // 0=off, 1=AICore timing, 2=+Scheduler task timing,
-                                   // 3=+sched phases, 4=+orch phases. Host writes
-                                   // at init; AICPU reads in chip_swimlane_aicpu_init.
+    uint32_t chip_swimlane_level;  // Initial pool level; per-run level is in the Runtime descriptor.
 
     // Phase profiling metadata (AICPU writes in chip_swimlane_aicpu_init_phase;
     // Host reads at drain time). Both counts == 0 means phase profiling was not
@@ -612,7 +651,35 @@ struct ChipSwimlaneDataHeader {
     uint32_t num_orch_phase_threads;            // Number of orch-phase pools the AICPU initialized
     uint32_t num_phase_cores;                   // Number of valid entries in core_to_thread (0 = unset)
     int8_t core_to_thread[PLATFORM_MAX_CORES];  // core_id → scheduler thread index (-1 = unassigned)
+
+    /**
+     * Which hand-off schema the producer in this region writes.
+     *
+     * Host zeroes the region at allocation and the AICPU stamps this at init,
+     * so the host can tell a producer that publishes `ReadyQueueEntry`'s
+     * identity fields from one whose build predates them and leaves those bytes
+     * as whatever the storage last held. Without it the host would have to read
+     * an unknown value as a run id; a `static_assert` cannot help, because two
+     * builds of different schemas have the same 32-byte entry.
+     *
+     * The host refuses to trust `run_epoch` / `record_count` unless this equals
+     * `kChipSwimlaneHandoffSchema`, so a mixed pair degrades to "no identity
+     * published" and says so, instead of attributing records by accident.
+     *
+     * Stamped, with a write barrier, before the producer publishes its first
+     * ready entry. That order is load-bearing on the host: it reads this field
+     * only after it has observed an entry, so an answer of "not this schema"
+     * can only mean a producer that does not declare it, never one that had not
+     * yet initialized.
+     */
+    uint32_t handoff_schema;
 } __attribute__((aligned(64)));
+
+/**
+ * Bumped whenever the meaning of a ready-entry field changes, not its size.
+ * 1 — `record_count` and `run_epoch` are published by the producer.
+ */
+constexpr uint32_t kChipSwimlaneHandoffSchema = 1;
 
 // ABI lock for the merged header. The phase metadata fields and the
 // core_to_thread[] array are read by both host and AICPU .so's; silent
@@ -720,9 +787,7 @@ inline bool host_phase_kind_submits_task(HostPhaseKind kind) {
  * beside the device lanes they show the handover, where the rest of the bind
  * stage is host-only setup with no device counterpart.
  */
-inline bool host_phase_kind_is_device_upload(HostPhaseKind kind) {
-    return kind == HostPhaseKind::BindGraphUpload || kind == HostPhaseKind::BindArenaH2d;
-}
+inline bool host_phase_kind_is_device_upload(HostPhaseKind kind) { return kind == HostPhaseKind::BindArenaH2d; }
 
 /**
  * Whether a kind's `detail` is a quantity, i.e. whether summing it across a bind
@@ -753,12 +818,14 @@ inline const char *host_phase_kind_name(HostPhaseKind kind) {
         return "runtime_init";
     case HostPhaseKind::BindHostOrch:
         return "host_orch";
-    case HostPhaseKind::BindGraphUpload:
-        return "graph_upload";
+    case HostPhaseKind::BindGraphPack:
+        return "graph_pack";
     case HostPhaseKind::BindArenaH2d:
         return "arena_h2d";
     case HostPhaseKind::BindHostViewClose:
         return "host_view_close";
+    case HostPhaseKind::BindImageStage:
+        return "image_stage";
     case HostPhaseKind::OrchSubmitTask:
         return "submit_task";
     case HostPhaseKind::OrchAllocTensors:

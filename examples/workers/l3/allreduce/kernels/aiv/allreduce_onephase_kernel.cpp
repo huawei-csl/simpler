@@ -59,8 +59,8 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *localPt
 }
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
-    constexpr uint32_t kEventPhase2 = 7;
-    constexpr uint32_t kEventBarrier = 17;
+    constexpr uint32_t kEventCommNotify = 19;
+    constexpr uint32_t kEventCommWait = 20;
     constexpr uint32_t kChanPlaceholder = 0;
     // This barrier runs once per kernel invocation and sends exactly one notify
     // per peer, so a constant sequence keeps every (src,dst) id unique. A
@@ -88,10 +88,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // so a hardware-index test mutes any chip whose core is not 0.
     // get_block_num(args) is 1 today (block_dim>1 is not implemented), so every
     // chip takes the recording path.
-    const int tracr_cap =
-        (get_block_idx(args) == 0)
-            ? tracr_aicore_capacity(static_cast<int>(timing_tensor->buffer.size / sizeof(int64_t)))
-            : kTracrDisabled;
+    const int tracr_cap = (get_block_idx(args) == 0) ?
+                              tracr_aicore_capacity(static_cast<int>(timing_tensor->buffer.size / sizeof(int64_t))) :
+                              kTracrDisabled;
     tracr_aicore_reset(tracr_buf, tracr_cap);
 
     // Signal area sits at the tail of the scratch buffer: nranks int32 slots.
@@ -141,7 +140,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // stage-in is visible, then waits until every peer has notified us.
     // After this point the scratch data on all ranks is readable.
     // ------------------------------------------------------------------
-    tracr_aicore_mark_set(tracr_buf, tracr_cap, kChanPlaceholder, kEventPhase2, static_cast<uint32_t>(my_rank));
+    tracr_aicore_mark_set(tracr_buf, tracr_cap, kChanPlaceholder, kEventCommNotify, static_cast<uint32_t>(my_rank));
     for (int peer = 0; peer < nranks; ++peer) {
         if (peer == my_rank) continue;
         __gm__ int32_t *remote_signal = CommRemotePtr(commCtx, signal_base + my_rank, peer);
@@ -159,7 +158,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     // SET is closed before the next opens.
     for (int peer = 0; peer < nranks; ++peer) {
         if (peer == my_rank) continue;
-        tracr_aicore_mark_set(tracr_buf, tracr_cap, kChanPlaceholder, kEventBarrier, static_cast<uint32_t>(peer));
+        tracr_aicore_mark_set(tracr_buf, tracr_cap, kChanPlaceholder, kEventCommWait, static_cast<uint32_t>(peer));
         pto::comm::Signal sig(signal_base + peer);
         pto::comm::TWAIT(sig, (int32_t)1, pto::comm::WaitCmp::GE);
         // Arrow head: `peer`'s notify is what released this wait. Mirrors the

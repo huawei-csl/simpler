@@ -34,12 +34,16 @@
 
 #pragma once
 
+#include "common/runtime_shared_state.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
 #include "common/dma_workspace.h"
 #include "common/launch_entry_args.h"
+
+inline constexpr bool PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE = false;
 
 // Forward declarations
 class Runtime;
@@ -82,8 +86,13 @@ extern "C" {
 struct KernelArgs {
     // Offset-locked front: the front-less launch protocol and the device
     // entries require runtime_args @ 0 and regs @ 8 (see static_asserts below).
-    __may_used_by_aicore__ Runtime *runtime_args{nullptr};  // Task runtime in device memory
-    uint64_t regs{0};                                       // Per-core register base address array (platform-specific)
+    union {
+        // External descriptor when runtime_descriptor_bytes is zero.
+        __may_used_by_aicore__ Runtime *runtime_args{nullptr};
+        // Inline packet's optional HBG image. Both fields are zero for TMR.
+        LaunchImageSection image_section;
+    };
+    uint64_t regs{0};  // Per-core register base address array (platform-specific)
     // Remaining 64-bit fields grouped before the 32-bit tail so the struct needs
     // no interior alignment padding. Order among these is free (device reads by
     // field name, not offset); only runtime_args/regs are offset-locked.
@@ -102,11 +111,6 @@ struct KernelArgs {
     // indexes by block_idx and forwards into per-core platform state.
     // ChipSwimlaneActiveHead* per core (rotation channel); 0 when chip swimlane is off
     uint64_t chip_swimlane_aicore_rotation_table{0};
-    // Base of the AICore TraCR record region: PLATFORM_MAX_CORES slices of
-    // kTracrAicoreWordsPerCore int64 words. 0 when TraCR did not allocate one.
-    // Unconditional field: host, AICPU and AICore compile separately, so an
-    // #ifdef'd member would shift the layout whenever two disagree on the flag.
-    uint64_t tracr_aicore_data_base{0};
     uint64_t aicore_pmu_ring_addrs{0};  // PmuAicoreRing* per core; 0 when PMU is off
     uint64_t scope_stats_data_base{0};  // ScopeStatsBuffer device pointer; 0 when scope_stats is off.
                                         // a5 has no halHostRegister — host keeps a separate shadow and
@@ -117,18 +121,26 @@ struct KernelArgs {
     // AICPU args copy makes inline fields write-only).
     uint64_t device_wall_data_base{0};
 
-    // Device pointer to this run's result region (DeviceRunResultRegion), and
-    // the run epoch its device side publishes into that region. Same reason the
-    // wall base travels here rather than inline: AICPU gets KernelArgs as a
-    // CANN-private copy, so an inline field would be write-only from AICPU.
-    //
-    // Unlike the wall buffer this is NOT gated on diagnostics — a run's error
-    // result has to survive whether or not timing capture is on. The host does
-    // not clear the region per run; the epoch is what makes a previous run's
-    // payload recognisable as stale, so arming costs no H2D.
-    // Both zero when no region was allocated.
+    // Optional private result address and the actual invocation/report epoch.
+    // Kernel diagnostics-off calls keep the nonzero epoch for packet and Core
+    // identity while publishing no private record (base 0). Program retains its
+    // structured error record. A nonzero base names fully initialized storage
+    // and requires a nonzero epoch; raw legacy no-record calls may use 0/0.
     uint64_t run_result_data_base{0};
     uint64_t run_result_epoch{0};
+
+    // This run's per-run terminal banks for the four queue-pair diagnostic
+    // owners, each the address of that bank's first producer entry, resolved by
+    // the host from the identity that reserved it. 0 whenever the host resolved
+    // no bank — the owner is off, its retention is off, or every bank was in
+    // use — and the device treats 0 as "publish no accounting" and never
+    // derives an address of its own. One address rather than a base and an
+    // index, for the same reason the swimlane's is: the host owns the bank
+    // indexing, so a producer can only add its own producer index.
+    uint64_t args_dump_run_terminal_bank{0};
+    uint64_t pmu_run_terminal_bank{0};
+    uint64_t dep_gen_run_terminal_bank{0};
+    uint64_t scope_stats_run_terminal_bank{0};
     // 32-bit tail: no interior padding, and no field here is offset-locked.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
     // How this run's entry arguments reached the AICPU, restated from the
@@ -142,32 +154,59 @@ struct KernelArgs {
     uint32_t entry_tensor_count{0};
     uint32_t entry_scalar_count{0};
     uint32_t entry_args_source{static_cast<uint32_t>(EntryArgsSource::Descriptor)};
+    // Where this run's Graph Definition section sits inside this launch
+    // package, how long it is, and which carrier delivered it. The section is
+    // the whole of the run's packed Definition bytes; a Graph task names its
+    // own object by an offset inside it. `argsSize` is what tells RTS how far to
+    // copy, so the section is part of the package rather than a pointer into
+    // storage the runtime would have to own. Zero and `GraphSectionSource::None`
+    // for every run that submits no Graph task, and for every runtime other
+    // than host_build_graph.
+    uint32_t graph_section_offset{0};
+    uint32_t graph_section_bytes{0};
+    uint32_t graph_section_source{static_cast<uint32_t>(GraphSectionSource::None)};
+
+    uint32_t entry_cache_maintenance{static_cast<uint32_t>(EntryCacheMaintenance::Full)};
 
     // Opaque always-false guard read by the AICore SIMT meta anchor (AIV
     // KERNEL_ENTRY). The host never sets it non-zero; its only purpose is to be
     // a runtime-valued condition the compiler cannot constant-fold, so the
     // never-executed SIMT launch in simt_anchor.h survives DCE and bisheng
-    // still classifies the entry as SIMT. It is the trailing field.
+    // still classifies the entry as SIMT.
     uint32_t force_simt_anchor{0};
+    uint32_t runtime_descriptor_bytes{0};
+    RuntimeDescriptorSection runtime_section{};
+    // Base of the AICore TraCR record region: PLATFORM_MAX_CORES slices of
+    // kTracrAicoreWordsPerCore int64 words. 0 when TraCR did not allocate one.
+    // Unconditional field: host, AICPU and AICore compile separately, so an
+    // #ifdef'd member would shift the layout whenever two disagree on the flag.
+    uint64_t tracr_aicore_data_base{0};
 };
 
 static_assert(offsetof(KernelArgs, runtime_args) == 0, "KernelArgs::runtime_args offset drift");
 static_assert(offsetof(KernelArgs, regs) == 8, "KernelArgs::regs offset drift");
 
-// The swimlane bases are not offset-locked by any device contract — AICPU reads
-// them by field name from a CANN-private copy of the whole struct. These pin the
-// measured a5 layout so that appending, reordering, or widening a field is a
-// build failure rather than a silently different launch payload: `sizeof` is
-// what `launch_aicpu_payload` hands to `rtsLaunchCpuKernel` as `argsSize`, and
-// what `PersistentKernelArgs::prepare_once` allocates and copies H2D. The values
-// differ from a2a3's: this struct has no `ffts_base_addr` and carries two
-// trailing uint32_t rather than one.
+// These assertions pin the launch header ABI. Optional sections and the Kernel
+// runtime descriptor follow this header within the RTS-owned argument package.
 static_assert(offsetof(KernelArgs, chip_swimlane_data_base) == 24, "KernelArgs::chip_swimlane_data_base offset drift");
 static_assert(
     offsetof(KernelArgs, chip_swimlane_run_terminal_bank) == 32,
     "KernelArgs::chip_swimlane_run_terminal_bank offset drift"
 );
-static_assert(sizeof(KernelArgs) == 136, "KernelArgs launch-payload size drift");
+// The first of the four queue-pair terminal banks, pinned for the same reason:
+// the four are read by name, so only their offsets say whether the group was
+// reordered or one of them was dropped.
+static_assert(
+    offsetof(KernelArgs, args_dump_run_terminal_bank) == 104, "KernelArgs::args_dump_run_terminal_bank offset drift"
+);
+// `sizeof` cannot detect reordering within the 32-bit tail. These offsets
+// independently lock the Graph triple, cache policy and trailing SIMT anchor.
+static_assert(offsetof(KernelArgs, graph_section_offset) == 156, "KernelArgs::graph_section_offset offset drift");
+static_assert(offsetof(KernelArgs, entry_cache_maintenance) == 168, "entry cache policy offset drift");
+static_assert(offsetof(KernelArgs, force_simt_anchor) == 172, "SIMT anchor offset drift");
+static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
+static_assert(offsetof(KernelArgs, tracr_aicore_data_base) == 192, "KernelArgs::tracr_aicore_data_base offset drift");
+static_assert(sizeof(KernelArgs) == 200, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
 // No conditional members: the struct body carries no preprocessor branch, so
 // these values are the same in every translation unit that sees this header.
@@ -230,7 +269,7 @@ static_assert(sizeof(AicoreLaunchArgs) == 56, "AicoreLaunchArgs size drift");
  * which selects the protocol that predates the stamp.
  */
 inline void fill_shared_launch_args(AicoreLaunchArgs &args, const KernelArgs &k_args) {
-    args.runtime_args = reinterpret_cast<uint64_t>(k_args.runtime_args);
+    args.runtime_args = k_args.runtime_descriptor_bytes == 0 ? reinterpret_cast<uint64_t>(k_args.runtime_args) : 0;
     args.enable_profiling_flag = k_args.enable_profiling_flag;
     args.report_epoch = k_args.run_result_epoch;
     args.tracr_aicore_data_base = k_args.tracr_aicore_data_base;
@@ -311,6 +350,9 @@ struct RegisterCallableArgs {
     uint64_t dev_orch_so_size{0};                                    // orch SO image size in bytes
     char device_orch_func_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};    // entry symbol
     char device_orch_config_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};  // config symbol
+    uint64_t residency_generation{0};
+    uint32_t tensor_count{0};
+    uint32_t scalar_count{0};
 };
 
 #ifdef __cplusplus

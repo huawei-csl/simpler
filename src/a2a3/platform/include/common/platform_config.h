@@ -108,6 +108,9 @@ constexpr int32_t PLATFORM_SIM_TENSOR_DATA_WAIT_TIMEOUT_MS = 30000;
  */
 constexpr int PLATFORM_STREAM_SYNC_TIMEOUT_MS = 50000;  // 50s (> op-exec 45s)
 
+// Clear spare workers directly during context initialization to avoid a control-stream wait.
+constexpr bool PLATFORM_BATCH_SPARE_WORKER_CLEARS = false;
+
 // =============================================================================
 // Derived Platform Limits
 // =============================================================================
@@ -680,6 +683,10 @@ enum : uint32_t {
 #define AICORE_IDLE_VALUE MAKE_FIN_VALUE(AICORE_IDLE_TASK_ID)
 
 #define AICORE_EXITED_VALUE MAKE_FIN_VALUE(AICORE_EXIT_TASK_ID)
+
+// Reserved FIN encodings, excluded by the scheduler's task-ID allocator.
+constexpr uint32_t AICORE_EXIT_NONCE_0 = 0xfffffff1U;
+constexpr uint32_t AICORE_EXIT_NONCE_1 = 0xfffffff2U;
 
 // =============================================================================
 // Task State Constants

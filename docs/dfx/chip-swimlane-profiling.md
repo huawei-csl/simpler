@@ -50,8 +50,8 @@ that loads directly in Perfetto. For the scheduler-overhead deep-dive, capture
   share a label, not one shared phase. See
   `src/common/{host_build_graph,tensormap_and_ringbuffer}/sched_phase_kind.h`.
   Within a runtime the vocabulary splits again by producer, because a stream is
-  written by one: `host_build_graph`'s `bootstrap` / `state_probe` / `worksteal` /
-  `refill` / `idle` and its plain `resolve` come only from its AICore scheduler,
+  written by one: `host_build_graph`'s `bootstrap` / `state_probe` /
+  `idle` come only from its AICore scheduler,
   `graph_prepare` / `resolve_standalone` / `dummy` / `early_dispatch` / `drain` /
   `async_poll` only from its AICPU one, and `complete` / `dispatch` from either.
   `tensormap_and_ringbuffer` has one producer, so every phase of its own is its
@@ -94,14 +94,14 @@ that loads directly in Perfetto. For the scheduler-overhead deep-dive, capture
   Fanout was renamed Resolve and now also filters out <1 µs walks;
   Prestage was renamed EarlyDispatch).
   A5 `host_build_graph` uses the AICore Scheduler as the producer and emits one
-  flat lane per Scheduler. Every executed task has exactly one publication
-  phase: `dispatch`, `worksteal`, or `refill`. Tasks acquired from a Ready Inbox
-  first emit `state_probe`; a compatible single-fanin successor selected by
-  `DIRECT_RESOLVE` moves from `resolve` directly to `refill` and emits no
-  `state_probe`. The converter displays these phases as Completion, Resolve,
-  StateProbe, Dispatch, Worksteal, and Refill. Bootstrap ends before the initial
-  task dispatch, and its dependency initialization is not emitted again as a
-  nested `fanin` phase.
+  flat lane per Scheduler. Each executed unit has one `dispatch` publication
+  record. Ordinary execution tokens emit `state_probe` for discovery and
+  acquisition before dispatch; fanin checks happen after acquisition and are
+  recorded as `scalar_execution_token_fanin`. The token path emits neither an
+  outer `resolve` nor an outer `refill`; `scalar_execution_token_refill` measures
+  token discovery, not replacement publication. Batched StateProbe envelopes
+  may overlap, so use the Scalar profile for exclusive scheduler costs.
+  Bootstrap ends before the initial task dispatch, with no nested `fanin` phase.
 - **Orchestrator submit envelope** — one record per `submit_task()`
   / `alloc_tensors()` call covering the whole submit's
   `[start, end]` window (`orch_submit` phase). Per-sub-step
@@ -135,6 +135,68 @@ backward-compatible with the old boolean behavior).
 | 2 | + Scheduler per-task dispatch_time_us, finish_time_us | Producer is identified as `aicpu` or `aicore` |
 | 3 | + scheduler phases (`scheduler_records`) | Does not enable orchestrator collection; an independently enabled HBG Host pool can still export Host records |
 | 4 | + orchestrator phases (Host for HBG, AICPU for TMR) | Full collection |
+
+L1 groups worker lanes by core type, with AIC first and AIV second.
+Each type is numbered from zero using the complete captured core list, so idle
+cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
+`AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
+
+To export a native Perfetto file from the converted L2 JSON, install
+`perfetto==0.59.1` in the project environment and run
+`python -m simpler_setup.tools.l2_pftrace trace.json trace.pftrace`.
+The native format preserves physical track order, task colors and dependency
+arrows across ranks. Counter series emitted by `--overhead` appear as native
+Perfetto counter tracks.
+
+### A5 HBG calendar
+
+| Level | AICore | AICPU |
+| ----- | ------ | ----- |
+| L0 | AICore wall from the first kernel start to the last kernel's output fence | Coarse run wall in strace when enabled |
+| L1 | Actual kernel entry to return for every task, block and participating role | Assists streaming the AICore records |
+| L2 | Calendar range entry, Graph watermark observed, row begin, inputs satisfied, READY, kernel return, output fence, DONE issue, and row retirement. Defer records link registration with the polling core, signal observation and DONE issue | Core READY publication, Graph materialization and each published watermark, sink and deferred completion observation, and assistant shutdown wait |
+| L3 | Adds scalar intervals for row decoding, range entry and exit, dependency checks, local MIX rendezvous, argument binding, output fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
+| L4 | Adds instrumented GM, SSBUF and SoC SRAM operations and retains sub-µs scalar intervals. SoC SRAM reads show the address and observed word. Atomic ADD and OR show the command address and operand at issue | L2 records and existing Host preparation capture |
+
+**Worker View** uses the physical lanes `Cluster NN · C`, `V0` and `V1`.
+A slice identifies its run, Graph invocation and inner task where applicable,
+block and role. **Scheduler View** uses the same core names and records the
+calendar transitions before and after the kernel interval. MIX followers mark
+when they observe the local release. The participating lane responsible for
+dependencies records when its inputs are satisfied and when it can enter.
+**AICPU Lifecycle** uses the executing AICPU thread for each operation. Match
+Graph materialization to an AICore wait by the shell task and the watermark.
+Publication is timestamped after the AICPU cache flush, and observation is
+timestamped after the first successful AICore test of the required value.
+
+DONE issue timestamps mark when the producer issues its counter write.
+A successor's inputs-satisfied marker records when its dependencies have
+passed the runtime check. At L4 the individual read intervals expose timing
+and observed values. A deferred row retires locally after registration while
+its logical completion remains pending. The trace names the producer on
+the polling core's first poll, signal observation, and deferred DONE
+issue. At L2, DAG arrows from `deps.json` reach every visible consumer
+execution. The **Read row and wait for inputs** slice shows the recorded
+dependency sources from the same logical graph.
+
+Chip Swimlane covers actual execution, including Graph instances that do not
+contribute any online PGO samples. Online PGO uses its separate start, end,
+defer register and defer completion timing slots. The AICore Scheduler track
+at L3/L4 explains scalar scheduling work. The Worker View carries kernel
+execution. Check capture status for bounded-buffer drops before attributing
+missing events to the scheduler. Measure L2 inflation with mean AICore wall
+at L2 and L0 for the same workload and device.
+
+Raw A5 HBG captures declare `metadata.scheduler_model = "calendar"` and
+`metadata.runtime = "host_build_graph"`. L1 rows include block index and block
+count after the run epoch. L2 adds `calendar_task_events` and the AICPU
+lifecycle timestamps. L3 and L4 use the same run identity for scheduler phase
+streams. For integer-cycle accounting, run:
+
+```bash
+python -m simpler_setup.tools.hbg.scalar_profile chip_swimlane_records.json \
+  --output scalar-summary.json
+```
 
 Dependency arrows are not produced by any swimlane level — see
 [§3.5](#35-dependency-arrows-from-dep_gen) for the dep_gen join.
@@ -216,6 +278,32 @@ and pipeline diagnostics. All members submitted through one
 `group_index` values. Individually submitted tasks do not share that identity;
 the current postprocessor therefore retains local-capture-index pairing for
 them and requires symmetric `dN` sets.
+
+#### Retained runs (`collect_across_runs=True`)
+
+A retained collector keeps several runs open at once, so one fixed file name
+cannot hold them. Each admitted run reserves its own directory under the prefix
+*that run* named and publishes one file in it:
+
+```text
+<output_prefix>/rank0/d0/
+├── dispatch_identity.json          # the submission that produced the run
+└── swimlane-0/
+    └── records_e<run_epoch>.json   # that run's records, and nothing else
+```
+
+`swimlane-<k>` is a reservation index taken by exclusive `mkdir`, not an
+identity: two processes sharing a prefix take different indexes, and nothing is
+derived from a pid. The run's own identity is published inside the artifact, as
+`metadata.collection.dispatch`, and that is what pairs it with the sidecar
+beside it — `owner_instance_id`, `chip_rank`, `run_id` and
+`endpoint_dispatch_id`, all four, never a filename or a directory order. A run
+whose caller stated no identity publishes `"status": "unidentified"` with null
+fields and is converted by naming its file explicitly.
+
+The two file forms are read by different rules and are never merged. A
+directory holding both offers two conversion units; name one of them with
+`--dispatch d0:fixed` or `--dispatch d0:retained`.
 
 When an L3 Worker is attached below L4, all of its outputs first enter the
 parent-assigned node namespace:
@@ -343,25 +431,10 @@ layers to be aware of:**
     "records": [[...], ...]
   },
 
-  // A5 HBG AICPU control-plane records (level >= 2 only), one per
-  // participating AICPU thread. Every phase is an explicit start/end pair.
-  "aicpu_lifecycle_records": [{
-    "aicpu_thread_id": <int>,
-    "handshake_start_cycles": <int>,
-    "handshake_complete_cycles": <int>,
-    "config_start_cycles": <int>,
-    "topology_complete_cycles": <int>,
-    "context_publish_start_cycles": <int>,
-    "context_publish_complete_cycles": <int>,
-    "bootstrap_wait_start_cycles": <int>,
-    "bootstrap_complete_cycles": <int>,
-    "register_release_start_cycles": <int>,
-    "register_release_end_cycles": <int>,
-    "exit_signal_start_cycles": <int>,
-    "exit_signal_end_cycles": <int>,
-    "exit_wait_start_cycles": <int>,
-    "exit_wait_end_cycles": <int>
-  }],
+  // A5 HBG adds per-row calendar transitions and per-thread startup,
+  // Graph materialization, observation and shutdown timestamps at level >= 2.
+  "calendar_task_events": {"records": [{...}, ...], "dropped": <int>},
+  "aicpu_lifecycle_records": [{...}, ...],
 
   // Producer-neutral per-Scheduler streams (level >= 3 only).
   "scheduler_records": {
@@ -397,7 +470,25 @@ its task ids. AICore is the
 canonical producer of `task_token`; the Scheduler producer stamps the
 dispatch / finish timestamps and the per-core join token.
 
-These artifacts carry no schema version. They are written by platform C++ in
+**A host-side section belongs to the run that published it.** `aicore_tasks`
+and `scheduler_tasks` are published by the runtime through
+`HostApi::publish_chip_swimlane_extension`, which carries the publishing run's
+own epoch, and a retaining collector stores the section in that run's bucket.
+That addressing is load-bearing under a joined launch: the successor is admitted
+while the predecessor is still executing, so the predecessor publishes *after*
+the admission that would have cleared any shared slot — one resident slot then
+belongs to neither run, and the collector would hand the predecessor's rows to
+the successor's artifact (where their `run_epoch` column, correctly, matches
+nothing the successor executed) while refusing the successor's own publication
+as a double write. A section naming a run the collector does not hold open is
+refused rather than stored anywhere, and the per-run host budget is charged at
+the publication, against that run's bucket, measured from the caller's bytes so
+a payload the budget refuses is never copied. A section is accepted only while
+that run's bucket is still `Admitting` — the window between its `run_begin` and
+its `run_close` — because after the close the bucket's storage belongs to the
+writer that may publish and release it at any moment.
+
+The platform task and phase rows carry no schema version. They are written by platform C++ in
 this repo and read by `swimlane_converter.py` from the same checkout and the
 same build, so a declared number could never disagree with the rows it
 describes — and a producer wrong about its own rows would stamp a wrong number
@@ -487,19 +578,17 @@ field but render differently in Perfetto:
 
 | Phase | Role | Lane | `tasks_processed` semantic |
 | ----- | ---- | ---- | -------------------------- |
-| `bootstrap` | A5 HBG AICore outer | AICore Scheduler lane | initial executable tasks classified and published before normal scheduling |
-| `complete` | outer | sched (pid=2) | FIN'd subtasks + sub-block retires this iter; A5 HBG ends this phase before dependency resolution |
+| `bootstrap` | A5 HBG AICore outer | AICore Scheduler lane | run topology, ordered catalog and per-cluster coordination initialized before normal scheduling |
+| `complete` | outer | sched (pid=2) | FIN'd subtasks + sub-block retires this iter |
 | `async_poll` | outer | sched | async-wait completions resolved; zero means polling consumed CPU without completing work |
 | `dispatch` | outer | sched | subtasks published this iter |
-| `state_probe` | A5 HBG AICore outer | AICore Scheduler lane | Scheduler-local Dispatch Slot / Ready state checked, a task acquired from a Ready Inbox, and immediate or deferred placement decided |
-| `worksteal` | A5 HBG AICore outer | AICore Scheduler lane | a task acquired from another non-empty Inbox is published |
-| `refill` | A5 HBG AICore outer | AICore Scheduler lane | completed Slot reused for one replacement task; `DIRECT_RESOLVE` omits a preceding `state_probe` |
+| `state_probe` | A5 HBG acquisition envelope | AICore Scheduler lane | discovery through acquisition of one concrete execution token; batched envelopes may overlap |
 | `release` | outer | sched | deferred-release slots drained this iter |
 | `dummy` | outer | sched | `dummy_ready_queue` entries handled this iter (explicit dummies and false-predicate tasks) |
 | `early_dispatch` | outer | sched | blocks staged by speculative early-dispatch this pass |
 | `drain` | outer | sched | blocks staged by this thread's global sync-start drain pass |
 | `graph_prepare` | outer | sched | Graph Definition nodes expanded this pass |
-| `resolve` | inner (TMR); A5 HBG AICore outer | TMR sched sub-lane or AICore Scheduler lane | consumers visited after completion |
+| `resolve` | inner (TMR) | TMR sched sub-lane | consumers visited after completion |
 | `resolve_standalone` | P-thread outer (HBG); rendered as `resolve` | HBG P sched lane | completed SPSC slots |
 | `drain_prepare` | inner | sched, nested in `drain` | subtasks prepared for global sync-start publication |
 | `drain_publish` | inner | sched, nested in `drain` | subtasks published during global sync-start staging |
@@ -511,7 +600,8 @@ orchestrator submit path, so it has no swimlane lane. Read its cost
 from `g_orch_fanin_cycle` in the device-log orch breakdown (the
 `fanin` line) instead.
 
-Outer phases are mutually time-exclusive within an iter. In
+Outer work phases are mutually time-exclusive within an iter; the A5 HBG
+StateProbe acquisition envelope is not an exclusive work phase. In
 `tensormap_and_ringbuffer`, the converter renders `resolve` on a sibling
 `Sched_N` tid because it is time-contained by the outer `complete`/`dummy`
 lane. In `host_build_graph`, standalone `resolve` stays beside `async_poll` and
@@ -524,17 +614,41 @@ bars even when their timestamps fall inside an outer span.
 For the A5 HBG AICore producer, all phases render on the single
 `Scheduler_<worker_id>` lane, matching the worker ID used in Worker View.
 If `worker_id` is missing or null, the suffix falls back to `scheduler_id`.
-Completion, Resolve, StateProbe when present, and the selected publication phase
-are mutually time-exclusive.
-StateProbe includes Ready claim or steal and ends when immediate or deferred
-placement has been decided. Deferred waiting is intentionally left as an empty
-interval before the eventual Dispatch, Worksteal, or Refill. Worksteal
-identifies a task whose Ready source was another Inbox when its publication
-mode is not Refill; a completed Slot reused for a replacement task remains
-Refill regardless of its Ready source. A Ready-Inbox replacement retains its
-StateProbe, while a `DIRECT_RESOLVE` replacement proceeds directly from
-Resolve to Refill without one. The steal operation itself is included in
-StateProbe. The `ready_claim`, `ready_steal` and `direct_refill` names were
+Bootstrap, Dispatch, Completion and Idle are mutually time-exclusive. For an
+ordinary token, StateProbe starts at its directory-search slice and ends when
+the worker acquires the prepared execution. Several acquisitions in one slice
+share that start, so their envelopes can overlap. Each envelope ends before its
+Dispatch. Subsequent fanin and resource waits remain on the original owner.
+Use `scalar_execution_token_refill`, `scalar_execution_token_receive`,
+`scalar_execution_token_fanin`, and `scalar_execution_token_select` with the
+Scalar profile's exclusive-cycle accounting to measure the underlying work.
+
+A successful task-local claim fixes the execution owner. The worker retains its
+prepared Call while waiting for fanin and executes it from the same record. MIX members execute from their SSBUF group. For `sync_start`, each physical member accepts at most one block from the same task instance. See the
+[execution ownership contract](../zh-cn/design/a5-hbg-graph-task/build-execute-separation.md).
+The shared trace vocabulary still recognizes `resolve` and `refill`, but the
+current A5 token path does not emit these outer phases.
+The A5 wire trace contains only current timing and execution identity fields: a
+256-byte per-execution trace and a 24-byte local staging record. The native protocol records
+catalog discovery (0) and cooperative/group preparation (3) as ready sources.
+Graph captures also carry the expanded node map and Graph source.
+
+A5 HBG execution identity version 3 adds `schedule_cycles` at L2. The four
+entries hold acquisition start, binding complete, predecessors observed and local
+release in device cycles. The optional `pending_fanin` pair carries the first
+observed pending predecessor's public task ID and device timestamp. One member
+of each MIX block also carries the proxy's
+preparation start and pre-release timestamp. Other levels write version 2.
+Both versions carry a scheduling rank. The converter also reads
+unversioned identity sections from earlier runs, including ordinary executions
+with a null rank. Full ranked L4 audits still require a rank for each execution.
+
+For MIX, L4 block-owner Claim stamps record AIV0's actual group claim.
+Publication stamps bracket the subsequent SSBUF descriptor release. If the bank
+is occupied, work on the previous group can separate these events.
+Member arrival and FIN records carry the published generation.
+
+The `ready_claim`, `ready_steal` and `direct_refill` names were
 emitted by this scheduler between #2104 and #2178; no current scheduler emits
 them and nothing reads them. `fanin` names a host-side orchestration step, not a
 scheduler phase, and has never appeared in this stream.
@@ -612,7 +726,8 @@ python -m simpler_setup.tools.swimlane_converter \
 ### Optional alignment embedded in a single capture
 
 For `host_build_graph` captures, single-file conversion prefers sibling
-`host_clock_alignment.*.log` files, falling back to persistent `host.*.log` files.
+`host_clock_alignment.*.log` files, falling back to sibling `host.*.log` files
+when present.
 Explicit `--host-log` arguments override this lookup. The converter identifies
 HBG by the document-level `metadata.runtime`. Automatic alignment also requires Host capture
 information (`host_orchestrator_phases`, `host_device_uploads`, or Host capture
@@ -657,8 +772,11 @@ before runtime returns; the exported `chip.run` span ends before the export itse
 
 SceneTest and PyPTO can then invoke the converter, which reads the sibling timing
 logs, performs containment, saves `metadata.clock_alignment` in mixed HBG source
-captures, and generates the merged trace. Timing-log export itself does not
-calculate or save clock alignment. Device-only captures and other diagnostics
+captures, and generates the merged trace. For automatic multi-Rank conversion,
+SceneTest also reads the live session spool and saves selected `[STRACE]` records
+beside the capture; `dispatch_identity.json` links those derived logs for offline
+conversion. Timing-log export itself does not calculate or save clock
+alignment. Device-only captures and other diagnostics
 alone do not trigger this export. Directory merging retains containment for all
 runtimes and levels. While the process is alive, complete Host call trees
 remain in the session spool's `host.<pid>.log` files and can be supplied through
@@ -766,18 +884,14 @@ It describes placement freedom for the selected join. Phase-join freedom is
 reported separately as `join.residual_ns`; the saved HBG anchor bounds include
 both sources of uncertainty.
 
-The Host block comes first and has two parts. Above the Ranks are the
-processes that dispatched to them — the L3 scheduler's `node.*` lanes, and an
-L4's `network1.*` above those. Each process binds its persistent host log to the root of
-the level namespace it owns, so a direct L3 run stores them above the Rank
-captures. Under a parent-assigned namespace only that namespace's own
-levels are beside them — the L4 above a `nodeN` writes one directory up, where
-a merge reading that `nodeN` does not look. They are Host CLOCK_MONOTONIC and
-same-host cross-process comparable, so they are drawn directly and **carry no
-`slack_ns` at all** — containment is a device-clock term. Their logs cover the
-whole run while the merge covers one dispatch, so the invocations drawn are
-those overlapping the Ranks' own span on the axis, and
-`metadata.dispatcher_pids` names the processes they came from.
+The Host block comes first and has two parts. Above the Ranks are the L3
+scheduler's `node.*` lanes. Automatic conversion reads their spans from the live
+session spool and saves the selected records beside the merged capture. A Rank's
+parent dispatch identity identifies the L3 task, but carries no link to an L4
+task; the converter does not attach `network1.*` spans by timestamp alone. The
+selected L3 spans are Host CLOCK_MONOTONIC and same-host cross-process comparable,
+so they are drawn directly and **carry no `slack_ns` at all** — containment is a
+device-clock term. `metadata.dispatcher_pids` names their source process.
 
 Then each Rank contributes three lanes read off its own Host log — its
 `chip.run` call tree (on the Host clock, no placement error), the `clk=dev`
@@ -837,17 +951,12 @@ same lane structure — the directory form repeats it once per Rank under the
   appears on an adjacent `Sched_N` sub-lane; HBG's standalone `resolve` stays
   on the P thread's first lane. `drain_prepare` and `drain_publish` nest within
   `drain`.
-  A5 HBG AICore Scheduler streams instead use one named `Scheduler_N` lane;
-  their Resolve and all dispatch variants remain on that lane. Task-bound bars
-  use labels such as `StateProbe(t23)`; taskless Bootstrap and Idle bars use
-  only the phase name.
-- **AICPU Lifecycle** (pid=6) — one lane per participating AICPU thread,
-  containing its handshake, context publication, bootstrap synchronization,
-  register release, and shutdown intervals. Topology configuration appears
-  only on the leader thread.
-- **Scheduler View** (pid=3) — task-execution overlay using Scheduler
-  dispatch/finish timestamps (level >= 2), with the same labels
-  as Worker View.
+  A5 HBG adds its AICore calendar phase lanes at L3/L4.
+- **AICPU Lifecycle** (pid=6) shows startup, Graph prefix publication,
+  completion observation and shutdown activity on each AICPU thread.
+- **Scheduler View** (pid=3) shows task scheduling timestamps at L2 and above.
+  A5 HBG renders its calendar transitions and deferred completion milestones
+  by physical worker. Each interval retains its task and block identity.
 - **Worker View** (pid=4) — one swim-lane per physical worker:
   - `AIC_N` — matrix cores (receive → kernel end from level >= 1)
   - `AIV_N` — vector cores (receive → kernel end from level >= 1)
@@ -900,6 +1009,47 @@ The scheduler-budget parser counts every mutually exclusive outer phase and
 standalone HBG P-thread `resolve` bars. It excludes only `resolve` records whose
 timestamps are contained by a TMR `complete` or `dummy` parent, preventing the
 nested TMR work from being counted twice.
+
+#### Recorded Kernel model windows
+
+On A3 and A5, a native Kernel model can retain Swimlane records across cold capture and
+replay. Capture prepares the model without executing its kernels. Destroying the
+model and finalizing its original run closes its collection window; flushing
+diagnostics finishes writing `swimlane-*/records_e<epoch>.json`. Program has no
+eager/capture mode selection.
+
+Convert that file with the same command:
+
+```bash
+python -m simpler_setup.tools.swimlane_converter path/to/records_e1.json -o observations.json
+```
+
+`metadata.collection.recorded_window` selects the recorded-window reader. Every
+received interval is preserved, including repeated task IDs and identical
+timestamps. Trace event arguments retain the population, original stream and
+record indices, fixed window epoch, and raw timestamps. The epoch identifies the
+recorded node; it is not a replay number. Scheduler and AICore observations are
+separate tracks, without inferred task joins, dependency arrows or invocation
+overhead statistics.
+
+The device trace uses relative device SysCnt time. When Host preparation records
+exist, the trace's `host_preparation_file` names a unique companion containing
+that **one-time preparation** on its separate Host monotonic clock. Replacing a
+device trace publishes its companion first; a failed replacement preserves the
+previous trace and its companion. It is not repeated Host activity for each
+replay. There are no replay-local Host anchors, so saved/sibling Host logs cannot
+align these windows; explicit Host placement, dependency/overhead analysis and
+multi-rank merging are refused. Conversion preserves the original records file;
+output paths that alias it are refused.
+
+`counts_unknown: true` and null cumulative device totals/drop/fatal fields mean
+the collector cannot infer those totals across replays. Numeric Host receipts and
+known transport, budget or writer loss remain evidence of actual observations and
+quality. An empty recorded artifact is valid for a model destroyed without replay;
+it does not establish a replay count or zero cumulative loss. A5 HBG publishes
+L2 and higher task observations after each successful replay reaches core
+retirement. Ordinary runs export the Calendar task and scalar detail described
+above.
 
 ### 3.4 Adding human-readable names
 
@@ -1041,24 +1191,21 @@ dependency / `hb_violation` flows connect via **anchor pairing** on
 the Worker View and Scheduler View task lanes — there is no dedicated
 `SPMD (block-level)` track.
 
-Each view independently selects one SPMD anchor for every
-`(func_id, task_id)` group. The Worker View chooses the earliest visible
-kernel slice: `receive_time_us` when present, including the valid value `0`,
-or `start_time_us` for archived records without a receive timestamp. The
-Scheduler View independently chooses the earliest visible AICPU slice by
+Worker View dependencies connect each producer anchor to every visible
+consumer bar, including every SPMD block and its participating MIX lanes.
+Each consumer bar also lists the logical predecessor IDs in `fanin-hint`.
+Worker View selects the earliest visible producer slice for each
+`(func_id, task_id)` by `receive_time_us` or `start_time_us` when receive
+time is unavailable. Scheduler View selects an anchor at both ends by
 `dispatch_time_us`. Equal start times are resolved by the smaller `core_id`.
-The two views can therefore select different physical subtask records. Within
-each view, dependency and `complete` arrows use that view's selected anchor.
 Dependency flows connect the visual starts of the selected source and
 destination bars. The source completion timestamp still determines whether
 the flow is named `dependency` or `hb_violation`; it does not become the flow
 start because a completion later than the destination bar start would create
 a reverse-time flow that Perfetto cannot display.
 
-The grouping includes both the function identity and the logical `task_id`
-(ring/local id), so MIX tasks that share a `task_id` across AIC/AIV functions
-keep separate anchors. The converter does not draw one arrow per subtask
-instance.
+The producer grouping uses the original function ID, so MIX tasks can have
+separate AIC and AIV producer anchors.
 
 **`complete` arrows.** Like the dependency mirror, the per-task
 `complete` flow (task → the pid=2 `complete` phase that observed its
@@ -1071,22 +1218,21 @@ changing completion attribution. The Scheduler View arrow is skipped when
 there is no visible AICPU bar.
 
 Non-SPMD tasks (including MIX multi-slot kernels with `block_num == 1`)
-keep every subtask row as an endpoint (N×N pairing unchanged).
-
-For each logical `(pred, succ)` edge from `deps.json`, the converter
-emits flows between the Cartesian product of pred/succ anchor rows
-(`|pred_anchors| × |succ_anchors|`), not a per-subtask crossbar.
+keep every subtask row as an endpoint.
 Kernel tasks anchor on AIC/AIV task rows; dummy and alloc DAG nodes
 anchor on the AICPU worker slices that represent those activities.
+If a predecessor has no visible row, it can still appear in `fanin-hint`.
 
 **SPMD lane labels.** Logical SPMD tasks append `_spmd` before the
 `(rXtY)` suffix unless the function name already contains `spmd`
 (case-insensitive), e.g. `v_proj_spmd(r2t10)` vs `SPMD_WRITE_AIV(r0t0)`.
+Display names ending in `_aic_spmd` or `_aiv_spmd` use the shared suffix
+`_spmd` for Perfetto's name-based coloring. Core lanes and function IDs
+remain available in the trace.
 
 Flow events carry `input_task_count` / `output_task_count` (SPMD
-`block_num`) to annotate fan degree. These arrows visualize **block-level**
-`deps.json` edges on representative subtasks — they do **not** imply
-runtime per-instance dependency resolution.
+`block_num`) to annotate fan degree. Each arrow visualizes a logical
+`deps.json` edge. The endpoint bars are display anchors for that edge.
 
 **What you do NOT need to script:**
 
@@ -1113,9 +1259,8 @@ What the swimlane shows:
   `dep_gen` run is available, `swimlane_converter` emits flow events
   so Perfetto draws arrows between predecessor and successor tasks
   — see [§3.5](#35-dependency-arrows-from-dep_gen). Without
-  `deps.json` the trace is correct but unarrowed. For SPMD tasks,
-  dependency arrows independently use each view's earliest visible slice per
-  `(func_id, task_id)` group as the anchor.
+  `deps.json` the trace has no dependency arrows. Worker View shows the
+  dependencies on every consumer slice.
 - **Scheduler-loop time decomposition.** Per-iteration AICPU
   phase records show how long the scheduler spent in recorded work phases;
   idle is recovered

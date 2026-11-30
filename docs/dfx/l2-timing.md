@@ -134,11 +134,10 @@ instead (see Related docs).
 
 ## 4b. Measuring one task's dispatch→finish without the swimlane
 
-When you only need the dispatch→finish window of a specific task (or the
-interval between two tasks) and not a full timeline, tag the task with
-`CoreTaskArgs::set_task_timing_slot(0..15)`. The Scheduler folds that task's AICPU
-dispatch/finish (same points as the swimlane's `finish_time`) into one of 16
-fixed slots and the host emits `…device_wall.task_slot_<N>` `[STRACE]` spans —
+Tag a task with `CoreTaskArgs::set_task_timing_slot(0..15)` to measure its
+window. AICPU schedulers use dispatch and finish. A5 HBG uses AICore kernel
+entry and return. The runtime folds executions into one of 16 fixed slots
+and the host emits `…device_wall.task_slot_<N>` `[STRACE]` spans
 with the chip swimlane **off**, no collector threads, and in `SIMPLER_DFX=0`
 builds. Reuse one slot across tasks for a merged window, or distinct slots to
 recover `finish(B) − dispatch(A)`. Full semantics in
@@ -169,8 +168,8 @@ before and after a case declares child memory are therefore not comparable on th
 host/bind component; re-measure both arms with identical fixtures, hardware,
 round counts and validation settings.
 
-If the HBG orchestration reads or writes that argument, `bind.host_view_close`
-reports what the access cost. `devcopy=N` means no host mapping was available
-and each of the N accesses was a PCIe round trip — an arm that maps and an arm
-that copies are not comparable either, and the two can differ between hosts on
-the same arch (issue #1531).
+HBG host orchestration accesses separate explicit `HOST/NONE` controls.
+`bind.host_view_close` releases those registrations; it does not map device
+fixtures or issue scalar device-copy fallbacks. Historical `devcopy` attributes
+do not describe this path. See [HBG host data access](../hbg-host-data-access.md)
+and [scene-test device-memory fixtures](../testing/child-memory.md).

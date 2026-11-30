@@ -9,10 +9,16 @@
 # -----------------------------------------------------------------------------------------------------------
 """Graph Execution preserves MIX active slots and multi-block SPMD metadata."""
 
+from collections import defaultdict
+from pathlib import Path
+
+import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 
-from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL
+from simpler_setup.tools.swimlane_converter import read_perf_data
 
 FLOATS_PER_CACHE_LINE = 16
 SLOTS_PER_BLOCK = 3
@@ -20,6 +26,7 @@ MAX_CLUSTERS = 36
 TOTAL_FLOATS = MAX_CLUSTERS * SLOTS_PER_BLOCK * FLOATS_PER_CACHE_LINE
 
 
+@pytest.mark.scheduler_mode("calendar")
 @scene_test(level=2, runtime="host_build_graph")
 class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
     RTOL = 0
@@ -29,7 +36,7 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         "orchestration": {
             "source": "kernels/orchestration/graph_execution_mix_spmd_orch.cpp",
             "function_name": "aicpu_orchestration_entry",
-            "signature": [D.INOUT, D.INOUT, D.INOUT],
+            "signature": [D.INOUT, D.INOUT, D.INOUT, D.SCALAR],
         },
         "incores": [
             {
@@ -59,6 +66,11 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
             "platforms": ["a5sim", "a5"],
             "params": {},
         },
+        {
+            "name": "partial_sync_2",
+            "platforms": ["a5sim", "a5"],
+            "params": {"blocks": 2},
+        },
     ]
 
     def generate_args(self, params):
@@ -66,6 +78,7 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
             TensorArg("blocks_1", torch.zeros(TOTAL_FLOATS, dtype=torch.float32)),
             TensorArg("blocks_2", torch.zeros(TOTAL_FLOATS, dtype=torch.float32)),
             TensorArg("blocks_3", torch.zeros(TOTAL_FLOATS, dtype=torch.float32)),
+            Scalar("blocks", params.get("blocks", 0)),
         )
 
     def compute_golden(self, args, params):
@@ -83,12 +96,39 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         assert nonzero.numel() > 0, "SPMD Graph did not execute any non-zero block"
         cluster_count = int(cache_line_heads.max().item()) + 1
         assert 1 < cluster_count <= MAX_CLUSTERS
+        if params.get("blocks"):
+            assert cluster_count == params["blocks"], "partial cohort did not execute its requested block count"
 
         expected = torch.zeros_like(cache_line_heads)
         for block_idx in range(cluster_count):
             begin = block_idx * SLOTS_PER_BLOCK
             expected[begin : begin + SLOTS_PER_BLOCK] = float(block_idx)
         assert torch.equal(cache_line_heads, expected)
+
+    def _run_and_validate_l2(self, worker, callable_obj, case, **kwargs):
+        """Check Graph instance membership and execution coverage in L4 captures."""
+        super()._run_and_validate_l2(worker, callable_obj, case, **kwargs)
+        if kwargs.get("enable_chip_swimlane", 0) < 4:
+            return
+        captures = list(Path(kwargs["output_prefix"]).rglob("chip_swimlane_records.json"))
+        assert len(captures) == 1, captures
+        data = read_perf_data(captures[0])
+        assert data["scheduler_model"] == CALENDAR_MODEL
+        ranges = data["calendar_task_events"]["range_records"]
+        observed_shells = {event["graph_shell_id"] for event in ranges if event["kind"] == "graph_ready_observed"}
+        assert len(observed_shells) == 3
+        cohorts = defaultdict(list)
+        for row in data["tasks"]:
+            cohorts[row["task_id"]].append(row)
+        assert len(cohorts) == 3, "each Graph instance must execute its own MIX sync cohort"
+        for cohort in cohorts.values():
+            blocks = {row["block_num"] for row in cohort}
+            assert len(blocks) == 1
+            (count,) = blocks
+            assert count == case["params"].get("blocks", count)
+            expected = {(block, lane) for block in range(count) for lane in range(SLOTS_PER_BLOCK)}
+            assert len(cohort) == len(expected)
+            assert {(row["block_idx"], row["cluster_lane"]) for row in cohort} == expected
 
 
 if __name__ == "__main__":

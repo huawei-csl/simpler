@@ -24,63 +24,31 @@ directories. Only the transfer kernel and the orchestration change:
 | ---- | ---- | ---- |
 | Transfer kernel | `kernel_urma_tget_async.cpp` | `kernel_sdma_tget_async.cpp` |
 | Completion header | `backend/urma/urma_completion_kernel.h` | `backend/sdma/sdma_completion_kernel.h` |
-| Build selection | `SIMPLER_ENABLE_PTO_URMA_WORKSPACE=ON` | default |
+| Domain selection | `workspace_engines=("urma",)` | `workspace_engines=("sdma",)` |
+| Peer address | Peer MR base + input offset | Mapped peer window base + input offset |
 
-Read them side by side and the transport is the only variable — which is
-exactly what you want when deciding which one a workload should use.
+Both demos use the same producer-consumer protocol. The URMA demo places its
+input after a 256-byte prefix and leaves the peer window slot zero.
 
-## SDMA is the default; URMA is the opt-in alternative
+## URMA window addressing
 
-This is the part to know before trying to run either.
-
-```cmake
-option(SIMPLER_ENABLE_PTO_URMA_WORKSPACE "..." OFF)
-if(SIMPLER_ENABLE_PTO_URMA_WORKSPACE)
-    set(SIMPLER_ENABLE_PTO_SDMA_WORKSPACE OFF)
-else()
-    set(SIMPLER_ENABLE_PTO_SDMA_WORKSPACE ON)
-endif()
-```
-
-— `src/a5/platform/onboard/host/CMakeLists.txt`. **One host runtime build can
-carry one overlay, not both**, because `CommContext` has a single
-`workSpace` / `workSpaceSize` pair to hand the kernel. So the two demos cannot
-pass in the same build; comparing them means rebuilding.
-
-The kernel checks for this at run time too: `workSpace == 0` means the overlay
-was not built in.
-
-## Consequently it is doubly gated, and never runs in CI
-
-| Gate | Effect |
-| ---- | ------ |
-| `CASES[*]["platforms"] = ["a5"]` | deselected on any other `--platform` |
-| `CASES[*]["config"]["device_count"] = 2` | needs two dies |
-| `@pytest.mark.skipif(not _urma_workspace_enabled())` | skipped unless `SIMPLER_ENABLE_PTO_URMA_WORKSPACE` is one of `1` / `ON` / `TRUE` / `YES` in the environment |
-| `urma_deferred_completion_orch_fn()` raises | re-checks the env var immediately before allocating the communication domain |
-
-Since the URMA CMake option defaults `OFF`, a stock build skips this test even on a5
-hardware. **A green CI run says nothing about URMA.** Treat it as a manual
-bring-up check, not as coverage.
+The example selects `workspace_engines=("urma",)` on its two-rank Device
+domain. Each rank's `windowsIn[rankId]` points to local HBM. The producer
+checks that the peer slot is zero before issuing the transfer. It computes the
+input offset from the local base and adds it to the peer MR base in the URMA
+workspace. The reserved 256-byte prefix exercises this offset on both ranks.
 
 ## Run
 
+Use an A5 host and a project-local venv:
+
 ```bash
-# 1. rebuild the host runtime with the overlay on
-SIMPLER_ENABLE_PTO_URMA_WORKSPACE=ON pip install --no-build-isolation -e .
-
-# 2. run it, with the same variable visible to pytest (the skipif reads the env)
-SIMPLER_ENABLE_PTO_URMA_WORKSPACE=ON \
-  pytest examples/a5/tensormap_and_ringbuffer/urma_deferred_completion_demo \
-  --platform a5 --device 0-1
+source .venv/bin/activate
+pip install --no-build-isolation -e .
+.claude/skills/onboard-arch-precheck/check.sh a5
+task-submit --device auto --device-num 2 --timeout 1800 --max-time 1800 \
+  --run ".venv/bin/python -m pytest examples/a5/tensormap_and_ringbuffer/urma_deferred_completion_demo --platform a5 --device \$TASK_DEVICE"
 ```
-
-The variable is needed twice for different reasons: `runtime_builder.py`
-forwards it to CMake so the overlay is compiled in, and the test reads it from
-the environment to decide whether to skip. Setting only one of the two gives
-you either a skipped test or a `workSpace == 0` failure.
-
-Wrap the hardware run in `task-submit` on a shared box.
 
 ## See also
 
