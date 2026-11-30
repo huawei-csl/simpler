@@ -200,6 +200,35 @@ def _trivial_orch(orch, args, config):
 
 
 class TestNextLevelStartupFailure:
+    @pytest.mark.parametrize("already_reaped", [False, True])
+    @pytest.mark.parametrize("publish_failure", [False, True])
+    def test_init_failure_published_between_state_read_and_reap(self, monkeypatch, already_reaped, publish_failure):
+        """A failed child's final mailbox state is authoritative after exit."""
+        pid = 12345
+        parent = Worker(level=4, num_sub_workers=0)
+        buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
+        state_addr = worker_mod._buffer_field_addr(buf, worker_mod._OFF_STATE)
+
+        def exit_after_state_read(child_pid, options):
+            assert child_pid == pid
+            assert options == os.WNOHANG
+            assert worker_mod._mailbox_load_i32(state_addr) == worker_mod._IDLE
+            if publish_failure:
+                worker_mod._write_error(buf, 1, "injected sibling init failure")
+                worker_mod._mailbox_store_i32(state_addr, worker_mod._INIT_FAILED)
+            if already_reaped:
+                raise ChildProcessError
+            return pid, 256
+
+        monkeypatch.setattr(worker_mod.os, "waitpid", exit_after_state_read)
+        expected = "injected sibling init failure" if publish_failure else "exited during init before signalling ready"
+        try:
+            with pytest.raises(RuntimeError, match=expected):
+                Worker._await_children_ready(parent, [SimpleNamespace(buf=buf)], [pid], "next_level", float("inf"))
+            assert parent._startup_reaped_pids == {pid}
+        finally:
+            buf.release()
+
     def test_sigterm_during_setup_unwinds_before_child_exit(self, monkeypatch):
         """Cooperative cancellation lets setup release its resources before exit."""
         import simpler.worker as worker_mod  # noqa: PLC0415
@@ -589,6 +618,29 @@ class TestEagerInitContract:
         hw.close()
         assert hw._sub_pids == []
         assert hw._worker is None
+
+    @_hard_timeout(_TEST_WALL_BUDGET_S)
+    def test_repeated_start_preserves_ready_children_and_dispatch(self):
+        counter_shm, counter_buf = _make_shared_counter()
+        hw = Worker(level=3, num_sub_workers=1)
+        sub = hw.register(lambda args: _increment_counter(counter_buf))
+        try:
+            hw.init()
+            child_pids = tuple(hw._sub_pids)
+
+            def orch(o, a, c):
+                o.submit_sub(sub)
+
+            for expected_count in (1, 2):
+                hw._start_hierarchical()
+                assert tuple(hw._sub_pids) == child_pids
+                assert hw._hierarchical_started is True
+                hw.run(orch)
+                assert _read_counter(counter_buf) == expected_count
+        finally:
+            hw.close()
+            counter_shm.close()
+            counter_shm.unlink()
 
     @_hard_timeout(_TEST_WALL_BUDGET_S)
     def test_l4_l3_sub_subtree_ready_after_init_no_run(self):
@@ -1227,13 +1279,13 @@ class TestLevel2Lifecycle:
                 super().__init__()
                 object.__setattr__(self, "_armed", True)
 
-            def publish(self, error, incomplete):
+            def publish(self, error, incomplete, *, cleanup_complete=False):
                 if self._armed:
                     object.__setattr__(self, "_armed", False)
                     entered.set()
                     assert release.wait(10.0)
                     raise interrupt
-                return super().publish(error, incomplete)
+                return super().publish(error, incomplete, cleanup_complete=cleanup_complete)
 
             @property
             def done(self):
@@ -1344,7 +1396,9 @@ class TestLevel2Lifecycle:
         clock = _ManualClock()
         monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
         w = Worker(level=3, num_sub_workers=0)
-        w._worker = types.SimpleNamespace(close=lambda: None)  # look "started" for the L3 branch
+        w._worker = types.SimpleNamespace(
+            close=lambda: None, check_control_payloads_retired=lambda: None
+        )  # look "started" for the L3 branch
 
         def consume_pre_child_budget(_self):
             clock.now += 0.6

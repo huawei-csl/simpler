@@ -21,6 +21,7 @@
 
 #include "host/pmu_collector.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -167,6 +168,7 @@ int PmuCollector::init(
             void *host_ptr = nullptr;
             void *dev_ptr = alloc_paired_buffer(buf_size, &host_ptr, &allocation_rc);
             if (dev_ptr == nullptr) return allocation_rc;
+            manager_.note_paired_allocation(0, buf_size);
             std::memset(host_ptr, 0, buf_size);
 
             if (b < PLATFORM_PMU_SLOT_COUNT) {
@@ -210,7 +212,7 @@ void PmuCollector::start(const profiling_common::ThreadFactory &thread_factory) 
     // A retaining collector owns no single-run shard state: its files, counters
     // and header belong to an epoch, and dropping them here would reset what a
     // predecessor is still publishing into.
-    if (!retains_runs()) {
+    if (!retains_runs() && !recorded_windows_open()) {
         reset_collector_shards();
     }
     profiling_common::ProfilerBase<PmuCollector, PmuModule>::start(thread_factory);
@@ -294,10 +296,17 @@ void PmuCollector::rebuild_csv_header() {
     csv_header_ = build_csv_header(pmu_resolve_event_config_a2a3(event_type_));
 }
 
-void PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type) {
+bool PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_type, uint64_t run_epoch) {
+    const auto destination = retained_runs_.available_destination(csv_path);
+    if (!destination) return false;
+    if (!simpler::dfx::pmu::invalidate_collection_metadata(*destination)) {
+        retained_runs_.note_collector_failure("ordinary CSV could not invalidate a previous recorded descriptor");
+        return false;
+    }
     // Before reset_collector_shards(): it rebuilds the shard paths from csv_path_.
-    csv_path_ = csv_path;
+    csv_path_ = *destination;
     event_type_ = event_type;
+    ordinary_run_epoch_ = run_epoch;
 
     reset_collector_shards();
     if (csv_file_.is_open()) {
@@ -306,6 +315,7 @@ void PmuCollector::begin_run(const std::string &csv_path, PmuEventType event_typ
     execution_complete_.store(false, std::memory_order_release);
     rebuild_csv_header();
     set_run_config(event_type);
+    return true;
 }
 
 void *PmuCollector::bank_alloc(void *owner, size_t bytes, void **host_out) {
@@ -617,7 +627,13 @@ void PmuCollector::on_buffer_collected(const PmuReadyBufferInfo &info, int colle
     // A retaining collector routes by the buffer's own run identity, so a
     // predecessor's late buffer lands in that run's file with that run's
     // columns rather than in whatever run is currently admitting.
-    if (retains_runs()) {
+    if (retained_runs_.route_known_buffer(
+            info.host_buffer_ptr, static_cast<int>(info.core_index), static_cast<int>(info.thread_index),
+            collector_shard
+        ))
+        return;
+    if (retains_runs() || (retained_runs_.ready() && buffer_run_epoch(info.host_buffer_ptr) !=
+                                                         ordinary_run_epoch_.load(std::memory_order_acquire))) {
         retained_runs_.route_buffer(
             info.host_buffer_ptr, static_cast<int>(info.core_index), static_cast<int>(info.thread_index),
             collector_shard
@@ -648,7 +664,7 @@ void PmuCollector::reconcile_counters() {
     // teardown rather than per run. Reaching here would read a successor's
     // counters and merge in place under a path an epoch owns.
     if (retains_runs()) return;
-    report_drain_drops();
+    retained_runs_.reconcile_transport();
 
     rmb();
     flush_collector_shards_to_csv();
@@ -911,14 +927,12 @@ uint64_t PmuCollector::write_buffer_rows(
 }
 
 void PmuCollector::install_paired_caps() {
-    // Bound pool *growth* only: a device buffer and its non-SVM host shadow are
-    // allocated together, so the cap is a paired figure and not per side. An
-    // occupancy already above it is not reclaimed — `charge_paired` refuses the
-    // next block, and the device then drops and charges as it does when a pool
-    // runs dry.
+    // Reader startup precedes retained admission and can already grow the pool.
+    // Reserve refill headroom over that occupancy, including host shadows, so
+    // installing the cap cannot strand a dry lane while peers hold its buffers.
     for (int kind = 0; kind < PmuModule::kBufferKinds; kind++) {
-        const size_t seeded = manager_.paired_initial(kind);
-        const size_t baseline = seeded > sizeof(PmuBuffer) ? seeded : sizeof(PmuBuffer);
+        const size_t baseline =
+            std::max({manager_.paired_initial(kind), manager_.paired_charged(kind), sizeof(PmuBuffer)});
         const size_t cap = baseline > SIZE_MAX / 2 ? SIZE_MAX : baseline * 2;
         manager_.set_paired_cap(kind, cap);
     }

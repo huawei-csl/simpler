@@ -1433,7 +1433,9 @@ def _convert_rank_swimlanes(
             # The files this target selected, never a fresh scan of its
             # directories: a scan would offer the other form too, and could
             # resurrect a capture discovery rejected for a duplicate identity.
-            for capture_dir, records_path in zip(target["capture_dirs"], target["records_paths"], strict=True):
+            if len(target["capture_dirs"]) != len(target["records_paths"]):
+                raise ValueError("swimlane capture directories and record paths must have equal lengths")
+            for capture_dir, records_path in zip(target["capture_dirs"], target["records_paths"]):
                 _run_swimlane_converter(
                     input_path=records_path,
                     host_logs=host_logs,
@@ -1781,9 +1783,6 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
     ``l3_compile_cache_key`` so every path shares one cache entry per
     orchestration.
     """
-    if cache_key in _compile_cache:
-        return _compile_cache[cache_key]
-
     from simpler.task_interface import ChipCallable, CoreCallable  # noqa: PLC0415
 
     from .elf_parser import extract_text_section  # noqa: PLC0415
@@ -1792,6 +1791,8 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
 
     orch = spec["orchestration"]
     incores = spec["incores"]
+    if cache_key in _compile_cache:
+        return _compile_cache[cache_key]
 
     pto_isa_root = ensure_pto_isa_root()
     kc = KernelCompiler(platform=platform)
@@ -1848,7 +1849,7 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                     "signature": k.get("signature", []),
                     "artifact_key": incore_artifact_key,
                 }
-                for k, incore_artifact_key in zip(incores, incore_artifact_keys, strict=True)
+                for k, incore_artifact_key in zip(incores, incore_artifact_keys)
             ],
         },
         orchestration_units,
@@ -1883,21 +1884,22 @@ def compile_chip_callable_spec(spec, platform, runtime, cache_key):
                     extra,
                     incore_artifact_key,
                 )
-                for k, extra, incore_artifact_key in zip(
-                    incores, resolved_extra_dirs, incore_artifact_keys, strict=True
-                )
+                for k, extra, incore_artifact_key in zip(incores, resolved_extra_dirs, incore_artifact_keys)
             ]
             orch_binary = orch_future.result()
             incores_binary = [future.result() for future in incore_futures]
 
-        if len(incores_binary) != len(incores):
+        if not (len(incores_binary) == len(incores)):
             raise AssertionError("compiled incore binaries must match the incore specification")
         kernel_binaries = []
         for k, incore in zip(incores, incores_binary):
             kernel_binaries.append(
                 (
                     k["func_id"],
-                    CoreCallable.build(signature=k.get("signature", []), binary=incore),
+                    CoreCallable.build(
+                        signature=k.get("signature", []),
+                        binary=incore,
+                    ),
                 )
             )
 
@@ -2002,6 +2004,12 @@ class SceneTestCase:
 
     Subclasses declare CALLABLE, CASES, generate_args(), compute_golden().
     """
+
+    # The standard runner owns its Worker environment and submits eager runs.
+    # The mode only classifies Kernel scene tests; Program tests are always eager.
+    # Tests using a different execution contract must override these declarations.
+    _st_runtime_product = "program"
+    _st_execution_mode = "eager"
 
     CALLABLE: dict = {}
     CASES: list[dict] = []

@@ -46,6 +46,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     a2a3_tmr_case(test_entry_cache_projection.cpp NO_OBJS
         SOURCES ${_entry_cache_sources}
             ${SIMPLER_SRC}/a2a3/platform/onboard/aicpu/kernel.cpp
+            ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp
             ${SIMPLER_SRC}/a2a3/platform/shared/aicpu/platform_regs.cpp
             ${SIMPLER_SRC}/common/platform/shared/aicpu/args_dump_aicpu.cpp
             ${SIMPLER_SRC}/common/platform/shared/aicpu/chip_swimlane_collector_aicpu.cpp
@@ -78,6 +79,34 @@ a2a3_tmr_case(test_entry_args_preparation.cpp NO_OBJS
     DEFINES SIMPLER_DFX=0 SIMPLER_ORCH_PROFILING=0
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_entry_preparation_gc}
+    TIMEOUT 20)
+
+# Supply an event-controlled clock to exercise a failure during a real wait.
+get_target_property(_kernel_error_sources a2a3_tmr_objs SOURCES)
+list(FILTER _kernel_error_sources EXCLUDE REGEX "device_time_stub.cpp$")
+a2a3_tmr_case(test_kernel_error.cpp NO_OBJS
+    SOURCES ${_kernel_error_sources}
+        ${A2A3_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+        ${A2A3_RUNTIME_DIR}/runtime_core.cpp
+    LINK a2a3_ut_support
+    DEFINES SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_entry_preparation_gc}
+    TIMEOUT 30)
+
+# Replace only the clock boundary to drive scalar waits deterministically.
+if(APPLE)
+    set(_scalar_gc_link_option -Wl,-dead_strip)
+else()
+    set(_scalar_gc_link_option -Wl,--gc-sections)
+endif()
+get_target_property(_scalar_sources a2a3_tmr_objs SOURCES)
+list(FILTER _scalar_sources EXCLUDE REGEX "device_time_stub.cpp$")
+a2a3_tmr_case(test_scalar_access_deps.cpp NO_OBJS
+    SOURCES ${_scalar_sources} ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtime/runtime_core.cpp
+    LINK a2a3_ut_support
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_scalar_gc_link_option}
     TIMEOUT 20)
 
 # Everything not named above is a plain case: one file, this runtime's whole

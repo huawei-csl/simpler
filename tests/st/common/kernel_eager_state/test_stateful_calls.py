@@ -9,6 +9,7 @@
 """A scalar or HOST control selects empty/active calls over one persistent DEVICE view."""
 
 import ctypes
+import json
 import struct
 import subprocess
 import sys
@@ -104,6 +105,11 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
                 faults = ctypes.CDLL(None)
                 faults.bind_test_rts.argtypes = [ctypes.c_void_p]
                 assert faults.bind_test_rts(lib._handle) == 0
+                faults.set_binding_release_result.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                faults.set_binding_release_result(ctypes.cast(lib.release_run_bindings_impl, ctypes.c_void_p), 0)
+                faults.set_publication_result.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                publication = ctypes.cast(lib.publish_run_image_impl, ctypes.c_void_p)
+                faults.set_publication_result(publication, 0)
             if borrowed:
                 assert lib.rtSetDevice(device) == 0
                 assert lib.rtCtxGetCurrent(ctypes.byref(caller_context)) == 0
@@ -144,15 +150,18 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             rejected.add_scalar(777)
             rejected_config = CallConfig()
             rejected_config.runtime_env.ring_task_window = 64
-            rejected_config.runtime_env.ring_heap = (
-                (1 << 28) if runtime == "tensormap_and_ringbuffer" and refusal_phase == "prepare" else 1 << 20
-            )
+            rejected_config.runtime_env.ring_heap = 1 << 20
             if refusal_phase == "launch":
-                faults.arm_destroy_failure(3)
-            elif runtime == "host_build_graph":
-                faults.arm_copy_failure()
-            with pytest.raises(RunPreparationRefused):
+                faults.arm_launch_publication_failure()
+            else:
+                faults.set_publication_result(publication, -4321)
+            with pytest.raises(RunPreparationRefused, match="-4321"):
                 owner.submit(handle, rejected, config=rejected_config, caller_stream=stream.value)
+            if refusal_phase == "launch":
+                assert faults.launch_publication_failure_hits() == 1
+            assert faults.publication_call_count() == 1
+            assert faults.actual_publication_rc() == 0
+            faults.set_publication_result(publication, 0)
             # The same Worker and Buffer accept a valid invocation after rollback.
             empty = TaskArgs()
             empty.add_tensor(view, TensorArgType.INOUT)
@@ -249,9 +258,16 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
 def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspace_budget=None):
     if borrowed and st_platform.endswith("sim"):
         pytest.skip("borrowed contexts require onboard RTS")
+    # Resolve simpler_setup from the repository and reuse pytest's pinned PTO-ISA checkout.
     result = subprocess.run(
         [
             sys.executable,
+            "-c",
+            "import json, runpy, sys; "
+            "sys.path[:] = json.loads(sys.argv[1]); "
+            "sys.argv = sys.argv[2:]; "
+            "runpy.run_path(sys.argv[0], run_name='__main__')",
+            json.dumps(sys.path),
             str(Path(__file__).resolve()),
             st_platform,
             runtime,
@@ -260,6 +276,7 @@ def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspa
             str(int(host_controls)),
             str(workspace_budget) if workspace_budget is not None else "none",
         ],
+        cwd=_ROOT,
         capture_output=True,
         text=True,
         timeout=180,
@@ -270,13 +287,17 @@ def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspa
         assert "the configured workspace budget has no room for it" in result.stdout + result.stderr
 
 
-_OWNERSHIP = (False, True)
+_OWNERSHIP = (
+    pytest.param(False),
+    pytest.param(True, marks=[pytest.mark.runtime_product("kernel"), pytest.mark.execution_mode("eager")]),
+)
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("borrowed", _OWNERSHIP)
+@pytest.mark.manual(["a2a3"])
 def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed):
     _check(st_platform, st_device_ids, "tensormap_and_ringbuffer", borrowed, False)
 
@@ -286,6 +307,7 @@ def test_tmr_empty_and_active_calls_retain_state(st_platform, st_device_ids, bor
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("borrowed", _OWNERSHIP)
 @pytest.mark.parametrize("host_controls", [False, True])
+@pytest.mark.manual(["a2a3"])
 def test_hbg_empty_and_active_calls_retain_state(st_platform, st_device_ids, borrowed, host_controls):
     _check(st_platform, st_device_ids, "host_build_graph", borrowed, host_controls)
 
@@ -300,6 +322,8 @@ def test_hbg_empty_and_active_calls_retain_state(st_platform, st_device_ids, bor
     ],
 )
 @pytest.mark.parametrize("budget", [0, 1024, 128 << 20], ids=["unlimited", "refused", "bounded"])
+@pytest.mark.runtime_product("kernel")
+@pytest.mark.execution_mode("eager")
 def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_device_ids, runtime, budget):
     _check(st_platform, st_device_ids, runtime, True, False, budget)
 

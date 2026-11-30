@@ -82,6 +82,14 @@ public:
             context.core_type_compact_[i] = static_cast<uint8_t>(i < 2 ? CoreType::AIC : CoreType::AIV);
         }
     }
+    static void set_interleaved_core_types(SchedulerContext &context) {
+        for (int i = 0; i < kCores; ++i) {
+            context.core_type_compact_[i] = static_cast<uint8_t>(i % 3 == 0 ? CoreType::AIC : CoreType::AIV);
+        }
+    }
+    static uint32_t urma_sender(const SchedulerContext &context, int core, int buffer) {
+        return context.payload_per_core_[core][buffer].local_context.async_ctx.urma_sender_id;
+    }
     static void configure_diagnostic(
         SchedulerContext &context, ChipTaskSlotState *running, int32_t running_token, int32_t pending_token,
         bool busy = true
@@ -227,11 +235,11 @@ TEST_F(SchedulerRetirement, NewGenerationClearsEveryReturnGateBeforePublication)
     context->assign_own_clusters(1);
     ASSERT_EQ(context->retire_all_cores(), 0);
     for (int i = 0; i < kCores; ++i)
-        ASSERT_EQ(runtime->dev.teardown_gates[i].post_close_release, AICORE_POST_CLOSE_RELEASE);
+        ASSERT_EQ(runtime->get_teardown_gates()[i].post_close_release, AICORE_POST_CLOSE_RELEASE);
     context->deinit();
     ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
     for (int i = 0; i < kCores; ++i)
-        EXPECT_EQ(runtime->dev.teardown_gates[i].post_close_release, 0U);
+        EXPECT_EQ(runtime->get_teardown_gates()[i].post_close_release, 0U);
 }
 
 TEST_F(SchedulerRetirement, EmergencyBeforeInitializationRetiresLateCores) {
@@ -310,6 +318,50 @@ TEST_F(SchedulerRetirement, SerialInitializationPublishesAssignedGroups) {
     context->shutdown(1);
     context->shutdown(2);
     expect_once();
+}
+
+TEST_F(SchedulerRetirement, ParallelInitializationAssignsDistinctResidentAivSenders) {
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    for (int core = 0; core < kCores; ++core) {
+        for (int buffer = 0; buffer < 2; ++buffer) {
+            EXPECT_EQ(
+                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
+                core < 2 ? UINT32_MAX : static_cast<uint32_t>(core - 2)
+            );
+        }
+    }
+}
+
+TEST_F(SchedulerRetirement, SerialInitializationAssignsDistinctResidentAivSenders) {
+    runtime->dev.serial_orch_sched = true;
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
+    SchedulerRetirementTestPeer::set_core_types(*context);
+    ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
+    for (int core = 0; core < kCores; ++core) {
+        for (int buffer = 0; buffer < 2; ++buffer) {
+            EXPECT_EQ(
+                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
+                core < 2 ? UINT32_MAX : static_cast<uint32_t>(core - 2)
+            );
+        }
+    }
+}
+
+TEST_F(SchedulerRetirement, SerialInitializationEnumeratesDiscoveredAivsAndRejectsUnboundCores) {
+    runtime->dev.serial_orch_sched = true;
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
+    SchedulerRetirementTestPeer::set_interleaved_core_types(*context);
+    ASSERT_EQ(context->post_handshake_init(runtime.get()), 0);
+    const uint32_t expected[kCores] = {UINT32_MAX, 0, 1, UINT32_MAX, 2, 3};
+    for (int core = 0; core < RUNTIME_MAX_WORKER; ++core) {
+        for (int buffer = 0; buffer < 2; ++buffer) {
+            EXPECT_EQ(
+                SchedulerRetirementTestPeer::urma_sender(*context, core, buffer),
+                core < kCores ? expected[core] : UINT32_MAX
+            );
+        }
+    }
 }
 
 TEST_F(SchedulerRetirement, NewGenerationDoesNotInheritPendingRetirement) {
@@ -391,13 +443,13 @@ TEST_F(SchedulerRetirement, NonemptyGraphStillWaitsForItsLastTask) {
 
 TEST_F(SchedulerRetirement, InitializationClearsRequestAndReleaseForEveryCore) {
     for (int i = 0; i < kCores; ++i) {
-        auto &control = runtime->dev.teardown_gates[i];
+        auto &control = runtime->get_teardown_gates()[i];
         control.post_close_release = AICORE_POST_CLOSE_RELEASE;
         control.exit_request = 9;
     }
     ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
     for (int i = 0; i < kCores; ++i) {
-        const auto &control = runtime->dev.teardown_gates[i];
+        const auto &control = runtime->get_teardown_gates()[i];
         EXPECT_EQ(control.post_close_release, 0u);
         EXPECT_EQ(control.exit_request, 0u);
     }

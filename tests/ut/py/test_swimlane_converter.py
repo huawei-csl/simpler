@@ -23,7 +23,7 @@ from _task_ids import tmr_task as _tmr
 
 from simpler_setup.tools import containment
 from simpler_setup.tools import swimlane_converter as sc
-from simpler_setup.tools._runtime_dispatch import HBG_RUNTIME, TMR_RUNTIME
+from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
 from simpler_setup.tools.strace_timing import parse_spans, to_host_swimlane
 
 # Every capture names the runtime whose TaskId layout its ids follow — the collector
@@ -43,7 +43,7 @@ def _trace(*args, **kwargs):
     clock placement and rank merging rather than anything a runtime decides. A test
     whose fixture carries runtime-specific data -- a task id in one layout, or a phase
     only one runtime emits (hbg: graph_prepare, resolve_standalone, and its AICore
-    scheduler's bootstrap / state_probe / worksteal / refill / idle; tmr: release,
+    scheduler's bootstrap / state_probe / idle; tmr: release,
     dummy_task, predicated_skip) -- must name its runtime explicitly instead, so
     the document it builds is one a real run could produce.
 
@@ -97,6 +97,122 @@ def _task_row(
         "local_setup_us": start - receive,
         "run_epoch": run_epoch,
     }
+
+
+@pytest.mark.parametrize("recorded_window", [False, True])
+@pytest.mark.parametrize(
+    "runtime,scheduler_model",
+    [(HBG_RUNTIME, None), (HBG_RUNTIME, CALENDAR_MODEL), (TMR_RUNTIME, None)],
+)
+def test_l1_worker_order_counts_idle_cores(tmp_path, runtime, scheduler_model, recorded_window):
+    core_types = ["aic"] * 32 + ["aiv"] * 64
+    workers = (2, 10, 31, 32, 42, 95)
+    if runtime == HBG_RUNTIME and scheduler_model is None:
+        core_types = ["aiv", "aic", "aiv"] * 32
+        workers = (7, 31, 94, 0, 15, 95)
+    capture = Capture(runtime=runtime, scheduler_model=scheduler_model, level=1, core_types=core_types)
+    for worker in reversed(workers):
+        capture.aicore_task(task_id=worker, core_id=worker, start=10, end=20)
+    if recorded_window:
+        capture.metadata(collection={"recorded_window": True})
+    data = sc._decode_perf_data(capture.build())
+    trace = _trace(
+        data["tasks"],
+        tmp_path / "trace.json",
+        runtime_name=runtime,
+        scheduler_model=scheduler_model,
+        chip_swimlane_level=1,
+        timeline_metadata=data.get("timeline_metadata"),
+    )
+    names = {e["tid"]: e["args"]["name"] for e in trace["traceEvents"] if e["name"] == "thread_name"}
+    order = sorted(
+        (e["args"]["sort_index"], e["tid"]) for e in trace["traceEvents"] if e["name"] == "thread_sort_index"
+    )
+    assert [(rank, names[tid]) for rank, tid in order] == [
+        (2, "AIC2"),
+        (10, "AIC10"),
+        (31, "AIC31"),
+        (32, "AIV0"),
+        (42, "AIV10"),
+        (95, "AIV63"),
+    ]
+    task_key = "task_id" if recorded_window else "taskId"
+    drawn = {e["tid"]: e["args"][task_key] for e in trace["traceEvents"] if e["ph"] == "X"}
+    assert tuple(drawn[tid] for _, tid in order) == workers
+
+
+@pytest.mark.parametrize("scheduler_model", [None, CALENDAR_MODEL])
+def test_l2_worker_flows_through_unmeasured_dependency_only_tasks(tmp_path, scheduler_model):
+    # The second run has no timing for producer 16. Task 28 is a creator with no kernel row.
+    rows = [_task_row(16, 0), _task_row(26, 1), _task_row(26, 1, run_epoch=1)]
+    for epoch in (0, 1):
+        rows.append(_task_row(29, 2, dispatch=30, receive=31, start=32, end=40, run_epoch=epoch))
+    trace = _trace(
+        rows,
+        tmp_path / "controls.json",
+        runtime_name=HBG_RUNTIME,
+        scheduler_model=scheduler_model,
+        chip_swimlane_level=2,
+        deps_edges={16: [25, 29], 25: [27], 26: [27], 27: [29], 28: [29]},
+        deps_kernel_map={25: [-1, -1, -1], 27: [-1, -1, -1]},
+    )
+    workers = {e["id"]: e["args"] for e in trace["traceEvents"] if e["ph"] == "X" and e["pid"] == 4}
+    starts = {e["id"]: workers[e["bind_id"]] for e in trace["traceEvents"] if e["ph"] == "s" and e["pid"] == 4}
+    pairs = []
+    for event in trace["traceEvents"]:
+        if event["ph"] == "f" and event["pid"] == 4:
+            source, target = starts[event["id"]], workers[event["bind_id"]]
+            assert source["run_epoch"] == target["run_epoch"]
+            pairs.append((target["run_epoch"], source["taskId"], target["taskId"]))
+    assert sorted(pairs) == [(0, 16, 29), (0, 26, 29), (1, 26, 29)]
+    hints = [args for args in workers.values() if args["taskId"] == 29]
+    assert [args["kernel-fanin-via-control"] for args in hints] == ["t27 ← t16, t26", "t27 ← t26"]
+    assert all(args["fanin-hint"] == "3: [t16, t27, t28]" for args in hints)
+
+
+@pytest.mark.parametrize("dropped,expected", [(0, [(16, 27), (27, 29)]), (1, [(16, 29)])])
+def test_calendar_control_completion_flow(tmp_path, dropped, expected):
+    coordinates = dict(run_epoch=0, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1)
+    issue = dict(**coordinates, kind="completion_issue", time_us=23, cycles=23, contribution=1, task_id=27)
+    timing = [
+        dict(**coordinates, task_id=29, kind=kind, time_us=ts, cycles=ts)
+        for kind, ts in (("row_begin", 22), ("inputs_ready", 28), ("ready", 29))
+    ]
+    trace = _trace(
+        [_task_row(16, 0), _task_row(29, 1, dispatch=30, receive=31, start=32, end=40)],
+        tmp_path / "control.json",
+        runtime_name=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        chip_swimlane_level=2,
+        calendar_task_events={
+            "records": [issue, *timing],
+            "dropped": dropped,
+            "unmatched_deferred_updates": 0,
+            "folded_task_ids": [],
+            "inline_completed_task_ids": [],
+        },
+        deps_edges={16: [27], 27: [29], 28: [29]},
+        deps_kernel_map={27: [-1, -1, -1]},
+        deps_block_map={27: 1},
+        sources_by_consumer={29: {27: {"explicit"}, 28: {"creator"}}},
+    )
+    events = [e for e in trace["traceEvents"] if e["pid"] == 4]
+    bars = {e["id"]: e["args"]["taskId"] for e in events if e["ph"] == "X"}
+    for marker in (e for e in events if e["ph"] == "i"):
+        assert marker["name"] == "t27-Control completion"
+        assert (marker["ts"], marker["args"]["evidence"]) == (23, "completion_issue")
+        bars[marker["id"]] = marker["args"]["task_id"]
+    starts = {e["id"]: bars[e["bind_id"]] for e in events if e["ph"] == "s"}
+    assert sorted((starts[e["id"]], bars[e["bind_id"]]) for e in events if e["ph"] == "f") == expected
+    consumer = next(e for e in events if e["ph"] == "X" and e["args"]["taskId"] == 29)
+    assert consumer["args"]["fanin-sources"] == "t27 (explicit), t28 (creator)"
+    spans = [e["args"] for e in trace["traceEvents"] if e["ph"] == "X" and e["cat"] == "calendar_task_timing"]
+    wait, finalize = spans
+    assert wait["kind"] == "input_wait"
+    assert wait["fanin-sources"] == consumer["args"]["fanin-sources"]
+    assert wait.get("kernel-fanin-via-control") == consumer["args"].get("kernel-fanin-via-control")
+    assert finalize["kind"] == "finalize_ready"
+    assert "fanin-sources" not in finalize
 
 
 def _count_dependency_flow_starts(trace_path, *, pid, tid=None):
@@ -332,6 +448,23 @@ def _write_dispatch_identity(capture_dir, *, run_id, task_slot, group_index, gro
         "callable_digest": "ab" * 32,
     }
     (capture_dir / "dispatch_identity.json").write_text(json.dumps(payload))
+
+
+def test_recorded_window_refuses_multi_rank_host_placement_without_source_changes(tmp_path):
+    root = tmp_path / "dfx_outputs"
+    paths = [_write_l3_rank(root, rank, host_shift_ns=rank * 10_000, task_id=rank + 7) for rank in (0, 1)]
+    for path in paths:
+        records = path / "chip_swimlane_records.json"
+        raw = json.loads(records.read_text())
+        raw["metadata"]["collection"] = {"recorded_window": True, "counts_unknown": True}
+        records.write_text(json.dumps(raw))
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    output = tmp_path / "rejected.json"
+    args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(output)])
+    with pytest.raises(ValueError, match="recorded windows cannot be merged"):
+        sc._generate_l3_trace(args, root)
+    assert not output.exists()
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
 
 
 def test_l3_directory_merge_uses_common_host_origin_and_rank_namespaces(tmp_path):
@@ -978,6 +1111,7 @@ def test_l3_directory_merge_keeps_scheduler_streams_and_lifecycle_records(tmp_pa
                 "register_release_end_cycles": device_base + 650,
             }
         ]
+        records["scheduler_tasks"]["producer"] = "aicore"
         records_path.write_text(json.dumps(records))
 
     output = tmp_path / "l3.json"
@@ -1005,6 +1139,7 @@ def test_l3_directory_merge_keeps_scheduler_streams_and_lifecycle_records(tmp_pa
     }
     assert "rank0 / AICore Scheduler" in process_names
     assert "rank1 / AICore Scheduler" in process_names
+    assert not any(name.endswith(" / Scheduler View") for name in process_names)
     register_releases = [event for event in events if event.get("name") == "register_release"]
     assert {event["args"]["rank"] for event in register_releases} == {0, 1}
 
@@ -1547,6 +1682,66 @@ def test_level_two_accepts_task_timing_from_either_scheduler_producer(tmp_path, 
     assert data["tasks"][0]["finish_time_us"] == pytest.approx(0.075)
 
 
+@pytest.mark.parametrize("producer", ["aicpu", "aicore"])
+@pytest.mark.parametrize("level", [2, 3, 4])
+def test_aicore_detail_keeps_task_boundaries_and_flows_on_worker_view(tmp_path, producer, level):
+    capture = Capture(runtime=HBG_RUNTIME, level=level, clock_freq_hz=1_000_000, scheduler_producer=producer)
+    for task_id, offset in [(7, 0), (8, 60)]:
+        capture.task(
+            task_id=task_id,
+            start=40 + offset,
+            end=70 + offset,
+            dispatch=20 + offset,
+            finish=75 + offset,
+            receive_to_start=5,
+        )
+        if level >= 3:
+            add_phase = capture.aicore_sched_phase if producer == "aicore" else capture.sched_phase
+            add_phase(phase="dispatch", start=18 + offset, end=22 + offset, task_id=task_id)
+            add_phase(phase="complete", start=75 + offset, end=78 + offset, task_id=task_id)
+    raw = tmp_path / "raw.json"
+    raw.write_text(json.dumps(capture.build()))
+    before = raw.read_bytes()
+    data = sc.read_perf_data(raw)
+    trace = _trace(
+        data["tasks"],
+        None,
+        runtime_name=HBG_RUNTIME,
+        scheduler_task_producer=data["scheduler_task_producer"],
+        chip_swimlane_level=data["chip_swimlane_level"],
+        scheduler_phases=data.get("scheduler_records"),
+        scheduler_streams=data.get("scheduler_streams"),
+        core_to_thread=[0],
+        deps_edges={7: [8]},
+    )
+    events = trace["traceEvents"]
+    hidden = producer == "aicore" and level >= 3
+    assert any(e.get("pid") == 3 for e in events) is not hidden
+    workers = [e for e in events if e.get("pid") == 4 and e.get("ph") == "X"]
+    assert len(workers) == 2
+    origin = 18 if level >= 3 else 20
+    for event, offset in zip(workers, (0, 60)):
+        assert event["ts"] == 35 + offset - origin
+        assert event["dur"] == 35
+        assert event["args"]["kernel-duration-us"] == 30
+        if hidden:
+            args = event["args"]
+            assert args["dispatch-time-us"] == 20 + offset - origin
+            assert args["receive-time-us"] == 35 + offset - origin
+            assert args["kernel-start-time-us"] == 40 + offset - origin
+            assert args["kernel-end-time-us"] == 70 + offset - origin
+            assert args["finish-time-us"] == 75 + offset - origin
+            assert args["scheduler-duration-us"] == 55
+    flows = [e for e in events if e.get("ph") in ("s", "f")]
+    for flow_id in {e["id"] for e in flows}:
+        assert sorted(e["ph"] for e in flows if e["id"] == flow_id) == ["f", "s"]
+    names = {e["name"] for e in flows}
+    assert "dependency" in names
+    if level >= 3:
+        assert {"dispatch", "complete"} <= names
+    assert raw.read_bytes() == before
+
+
 @pytest.mark.parametrize("dispatch_cycles,finish_cycles", [(125, 185), (115, 175)])
 def test_level_two_accepts_cross_producer_clock_skew(tmp_path, dispatch_cycles, finish_cycles):
     raw = tmp_path / "chip_swimlane_records.json"
@@ -2077,7 +2272,7 @@ def test_perf_data_preserves_each_block_dispatch_identity(tmp_path, runtime, lev
 @pytest.mark.parametrize("runtime", [HBG_RUNTIME, TMR_RUNTIME])
 @pytest.mark.parametrize("level", [1, 4])
 @pytest.mark.parametrize("reverse_blocks", [False, True])
-def test_multiblock_same_core_flows_bind_to_earliest_execution(tmp_path, runtime, level, reverse_blocks):
+def test_multiblock_same_core_flows_bind_to_each_worker_execution(tmp_path, runtime, level, reverse_blocks):
     capture = Capture(runtime=runtime, level=level, clock_freq_hz=1_000_000)
     for task_id, shift in ((7, 0), (8, 200)):
         blocks = [(0, 90, 100, 140, 160), (1, 130, 170, 180, 190)]
@@ -2109,7 +2304,7 @@ def test_multiblock_same_core_flows_bind_to_earliest_execution(tmp_path, runtime
 
     for pid in (4,) if level == 1 else (3, 4):
         flows = [event for event in events if event.get("name") == "dependency" and event.get("pid") == pid]
-        assert len(flows) == 2
+        assert len(flows) == (4 if pid == 4 else 2)
         for task_id, phase in ((7, "s"), (8, "f")):
             bars = [
                 event
@@ -2119,11 +2314,10 @@ def test_multiblock_same_core_flows_bind_to_earliest_execution(tmp_path, runtime
             assert len(bars) == 2
             if pid == 3:
                 assert len({event["tid"] for event in bars}) == 2, "overlapping dispatches need separate lanes"
-            anchor = min(bars, key=lambda event: event["ts"])
-            flow = next(event for event in flows if event["ph"] == phase)
-            assert flow["bind_id"] == anchor["id"]
-            assert flow["tid"] == anchor["tid"]
-            assert flow["ts"] == anchor["ts"]
+            anchors = bars if pid == 4 and phase == "f" else [min(bars, key=lambda event: event["ts"])]
+            assert {(e["bind_id"], e["tid"], e["ts"]) for e in flows if e["ph"] == phase} == {
+                (e["id"], e["tid"], e["ts"]) for e in anchors
+            }
 
 
 def test_multiblock_same_core_complete_flow_binds_to_matching_execution(tmp_path):
@@ -2162,7 +2356,7 @@ def test_multiblock_same_core_complete_flow_binds_to_matching_execution(tmp_path
         assert starts[0]["tid"] == anchor["tid"]
 
 
-def test_spmd_succ_routes_dependency_to_earliest_slice(tmp_path):
+def test_spmd_succ_routes_dependency_to_each_worker_slice(tmp_path):
     pred_id = 100
     succ_id = 200
     tasks = [
@@ -2174,8 +2368,9 @@ def test_spmd_succ_routes_dependency_to_earliest_slice(tmp_path):
     deps_block_map = {pred_id: 1, succ_id: 2}
 
     out = _generate_trace(tasks, deps_edges, deps_block_map, tmp_path)
-    assert _count_dependency_flow_starts(out, pid=4) == 1
+    assert _count_dependency_flow_starts(out, pid=4) == 2
     assert _count_dependency_flow_starts(out, pid=3) == 1
+    assert _worker_flow_finish_tids(out) == {_core_tid(26), _core_tid(33)}
     worker_flow = _first_worker_dependency_flow(out)
     scheduler_flow = _first_scheduler_dependency_flow(out)
     assert worker_flow[0]["output_task_count"] == 1
@@ -2205,7 +2400,7 @@ def test_hb_violation_flows_render_between_bar_starts(tmp_path):
     assert [event["ts"] for event in scheduler_flow] == [10.0, 15.0]
 
 
-def test_spmd_to_spmd_one_edge_on_earliest_slice(tmp_path):
+def test_spmd_to_spmd_one_producer_anchor_feeds_all_worker_slices(tmp_path):
     pred_id = 100
     succ_id = 200
     tasks = [_task_row(pred_id, core_id, dispatch=10.0 + core_id) for core_id in range(4)]
@@ -2214,7 +2409,9 @@ def test_spmd_to_spmd_one_edge_on_earliest_slice(tmp_path):
     deps_block_map = {pred_id: 4, succ_id: 4}
 
     out = _generate_trace(tasks, deps_edges, deps_block_map, tmp_path)
-    assert _count_dependency_flow_starts(out, pid=4) == 1
+    assert _count_dependency_flow_starts(out, pid=4, tid=_core_tid(0)) == 4
+    assert _count_dependency_flow_starts(out, pid=4) == 4
+    assert _count_dependency_flow_starts(out, pid=3) == 1
     assert not _has_spmd_block_level_track(out)
     flow = _first_worker_dependency_flow(out)
     assert flow[0]["output_task_count"] == 4
@@ -2236,12 +2433,12 @@ def test_spmd_mix_to_mix_uses_anchor_cartesian_product(tmp_path):
     deps_block_map = {pred_id: 3, succ_id: 3}
 
     out = _generate_trace(tasks, deps_edges, deps_block_map, tmp_path)
-    assert _count_dependency_flow_starts(out, pid=4) == 4
+    assert _count_dependency_flow_starts(out, pid=4) == 6
     finish_tids = _worker_flow_finish_tids(out)
-    assert finish_tids == {_core_tid(4), _core_tid(5)}
+    assert finish_tids == {_core_tid(4), _core_tid(5), _core_tid(7)}
 
 
-def test_spmd_aiv_only_pred_connects_to_mix_spmd_succ_both_anchors(tmp_path):
+def test_spmd_aiv_only_pred_connects_to_all_mix_spmd_succ_slices(tmp_path):
     pred_id = 100
     succ_id = 200
     tasks = [
@@ -2255,8 +2452,8 @@ def test_spmd_aiv_only_pred_connects_to_mix_spmd_succ_both_anchors(tmp_path):
     deps_block_map = {pred_id: 16, succ_id: 24}
 
     out = _generate_trace(tasks, deps_edges, deps_block_map, tmp_path)
-    assert _count_dependency_flow_starts(out, pid=4) == 2
-    assert _worker_flow_finish_tids(out) == {_core_tid(0), _core_tid(24)}
+    assert _count_dependency_flow_starts(out, pid=4) == 3
+    assert _worker_flow_finish_tids(out) == {_core_tid(0), _core_tid(24), _core_tid(27)}
 
 
 def test_mix_keeps_worker_view_dependency_flows(tmp_path):
@@ -2328,15 +2525,34 @@ def test_identify_spmd_task_ids_respects_authoritative_block_num_one():
     assert spmd_ids == {2}
 
 
+def test_calendar_l2_worker_labels_put_task_id_first():
+    tasks = [_task_row(2, 1), _task_row(7, 0, "aic", func_id=1), _task_row(7, 2, func_id=2)]
+    trace = _trace(
+        tasks,
+        None,
+        runtime_name=HBG_RUNTIME,
+        scheduler_model=CALENDAR_MODEL,
+        chip_swimlane_level=2,
+        func_id_to_name={"0": "add", "1": "proj_aic", "2": "proj_aiv"},
+        deps_block_map={2: 1, 7: 2},
+    )
+    workers = [e for e in trace["traceEvents"] if e["pid"] == 4 and e["ph"] == "X"]
+    assert sorted(event["name"] for event in workers) == ["t2-add", "t7-proj_spmd", "t7-proj_spmd"]
+
+
 def test_spmd_task_display_name_suffix():
-    assert sc._task_display_name(16, {"16": "fa_fused_aic"}, "r2t18", spmd=True) == "fa_fused_aic_spmd(r2t18)"
-    assert sc._task_display_name(16, {"16": "fa_fused_aic"}, "r2t18", spmd=False) == "fa_fused_aic(r2t18)"
+    names = {"16": "fa_fused_aic", "17": "fa_fused_aiv", "18": "fa_fused_aic_spmd", "19": "fa_fused_aiv_spmd"}
+    assert {sc._task_display_name(func_id, names, "r2t18", spmd=True) for func_id in range(16, 20)} == {
+        "fa_fused_spmd(r2t18)"
+    }
+    assert sc._task_display_name(16, names, "r2t18") == "fa_fused_aic(r2t18)"
+    assert sc._task_display_name(18, names, "r2t18") == sc._task_display_name(19, names, "r2t18")
     assert sc._task_display_name(-1, {}, "r2t18", spmd=True) == "task_spmd(r2t18)"
     assert sc._task_display_name(0, {"0": "spmd_write_aiv"}, "t0", spmd=True) == "spmd_write_aiv(t0)"
     assert sc._task_display_name(0, {"0": "SPMDKernel"}, "t0", spmd=True) == "SPMDKernel(t0)"
 
 
-def test_spmd_cross_type_single_anchor_pair(tmp_path):
+def test_spmd_cross_type_dependency_reaches_each_worker_slice(tmp_path):
     pred_id = 100
     succ_id = 200
     tasks = [_task_row(pred_id, core_id, "aic", dispatch=10.0 + core_id) for core_id in range(1, 9, 3)]
@@ -2345,7 +2561,8 @@ def test_spmd_cross_type_single_anchor_pair(tmp_path):
     deps_block_map = {pred_id: 8, succ_id: 16}
 
     out = _generate_trace(tasks, deps_edges, deps_block_map, tmp_path)
-    assert _count_dependency_flow_starts(out, pid=4) == 1
+    assert _count_dependency_flow_starts(out, pid=4) == 8
+    assert _worker_flow_finish_tids(out) == {_core_tid(core) for core in range(24, 40, 2)}
 
 
 def _complete_flows(trace_path):
@@ -2486,12 +2703,12 @@ def test_aicore_scheduler_uses_one_lane_and_display_names(tmp_path):
     out = tmp_path / "trace.json"
     scheduler_phases = [
         [
-            sched_record(phase="complete", start=1.0, end=4.0, tasks_processed=1, task_id=23),
-            sched_record(phase="resolve", start=2.0, end=3.0, tasks_processed=1, task_id=23),
+            sched_record(phase="complete", start=1.0, end=2.0, tasks_processed=1, task_id=23),
+            sched_record(phase="complete", start=2.0, end=3.0, tasks_processed=1, task_id=23),
             sched_record(phase="state_probe", start=4.0, end=5.0, tasks_processed=1, task_id=5),
             sched_record(phase="dispatch", start=5.0, end=6.0, tasks_processed=1, task_id=5),
-            sched_record(phase="worksteal", start=6.0, end=7.0, tasks_processed=1, task_id=7),
-            sched_record(phase="refill", start=7.0, end=8.0, tasks_processed=1, task_id=9),
+            sched_record(phase="dispatch", start=6.0, end=7.0, tasks_processed=1, task_id=7),
+            sched_record(phase="state_probe", start=7.0, end=8.0, tasks_processed=1, task_id=9),
         ]
     ]
     scheduler_streams = [
@@ -2527,11 +2744,11 @@ def test_aicore_scheduler_uses_one_lane_and_display_names(tmp_path):
     assert {event["tid"] for event in phases} == {30000}
     assert [event["name"] for event in phases] == [
         "Completion(t23)",
-        "Resolve(t23)",
+        "Completion(t23)",
         "StateProbe(t5)",
         "Dispatch(t5)",
-        "Worksteal(t7)",
-        "Refill(t9)",
+        "Dispatch(t7)",
+        "StateProbe(t9)",
     ]
     assert [event["args"]["task_id"] for event in phases] == [23, 23, 5, 5, 7, 9]
 
@@ -3518,3 +3735,17 @@ def test_an_unpaired_retained_capture_converts_from_what_it_was_given(tmp_path, 
 
     assert func_names == {}
     assert "is not paired with a dispatch identity" in capsys.readouterr().err
+
+
+def test_calendar_l1_keeps_graph_task_identity_and_setup_interval(tmp_path):
+    task = _task_row(_hbg_sub_task(7, 2), 0, start=11.0, end=20.0, receive=10.5, run_epoch=4)
+    output = tmp_path / "calendar.json"
+    sc.generate_chrome_trace_json([task], str(output), runtime_name=HBG_RUNTIME, scheduler_model=CALENDAR_MODEL)
+    events = json.loads(output.read_text())["traceEvents"]
+    worker = [e for e in events if e.get("ph") == "X" and e.get("pid") == 4]
+    assert len(worker) == 1
+    assert "g7t2" in worker[0]["name"]
+    assert worker[0]["dur"] == pytest.approx(9.5)
+    assert worker[0]["args"]["kernel-duration-us"] == pytest.approx(9.0)
+    assert worker[0]["args"]["local_setup_us"] == pytest.approx(0.5)
+    assert worker[0]["args"]["run_epoch"] == 4

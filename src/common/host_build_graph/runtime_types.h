@@ -313,9 +313,8 @@ static_assert(offsetof(TaskDescriptor, packed_buffer_base) == 24, "packed_buffer
  * by bulk tensor and scalar data. Fanin is always inline: it is hard-capped at
  * CHIP_MAX_FANIN and there is no spill pool.
  */
-// Host early-dispatch verdicts for ChipTaskSlotState::ed_flags (bitmask).
-inline constexpr uint8_t ED_FLAG_CANDIDATE = 1u << 0;
-inline constexpr uint8_t ED_FLAG_TRACKED = 1u << 1;
+inline constexpr uint8_t ED_FLAG_CANDIDATE = simpler::hbg::recorded_dispatch::candidate;
+inline constexpr uint8_t ED_FLAG_TRACKED = simpler::hbg::recorded_dispatch::tracked;
 
 // Publish-list drain batch bound: waiters one Phase 4b pass rescans before
 // the remainder goes back to the pending-drain queue, so one huge-fanout
@@ -377,6 +376,9 @@ struct TaskPayload {
     simpler::hbg::SelfRelativePtr<simpler::hbg::Tensor> tensors;
     simpler::hbg::SelfRelativePtr<uint64_t> scalars;
     simpler::hbg::SelfRelativePtr<int32_t> fanin;
+    // On a launch-backed task, resolve all three deltas in the immutable RTS
+    // record that travels with the pools. Its distance from this slot is unbounded.
+    const TaskPayload *image_arguments{nullptr};
 
     // === Cache line 1 — early-dispatch metadata (AICPU-side only) ===
     // Ordered by descending alignment (8B mask, 4B fanin, then 2B/1B counters and
@@ -432,12 +434,13 @@ struct TaskPayload {
     // accessor: one inside a loop would re-resolve the delta on every iteration, and
     // a store through an unrelated pointer in the loop body is enough to stop the
     // compiler hoisting that load — build_payload's args[] writes are exactly that.
-    simpler::hbg::Tensor *tensor_data() { return tensors.get(); }
-    const simpler::hbg::Tensor *tensor_data() const { return tensors.get(); }
-    uint64_t *scalar_data() { return scalars.get(); }
-    const uint64_t *scalar_data() const { return scalars.get(); }
-    int32_t *fanin_data() { return fanin.get(); }
-    const int32_t *fanin_data() const { return fanin.get(); }
+    const TaskPayload &argument_source() const { return image_arguments == nullptr ? *this : *image_arguments; }
+    simpler::hbg::Tensor *tensor_data() { return argument_source().tensors.get(); }
+    const simpler::hbg::Tensor *tensor_data() const { return argument_source().tensors.get(); }
+    uint64_t *scalar_data() { return argument_source().scalars.get(); }
+    const uint64_t *scalar_data() const { return argument_source().scalars.get(); }
+    int32_t *fanin_data() { return argument_source().fanin.get(); }
+    const int32_t *fanin_data() const { return argument_source().fanin.get(); }
 
     /**
      * Point this payload's three argument regions at pool-resident storage. Must run
@@ -447,6 +450,7 @@ struct TaskPayload {
      * Definition's CSR, so the region does not exist and fanin_count stays 0.
      */
     void bind_regions(simpler::hbg::Tensor *tensor_region, uint64_t *scalar_region, int32_t *fanin_region) {
+        image_arguments = nullptr;
         tensors.set(tensor_region);
         scalars.set(scalar_region);
         fanin.set(fanin_region);
@@ -527,17 +531,11 @@ struct TaskPayload {
         memcpy(dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
 #endif
 
-        // Early-dispatch metadata — the single init point for these
-        // fields. reset_for_reuse MUST NOT touch the payload (it runs at slot
-        // init and would pull this cold cache line across structures);
-        // prepare_task only allocates/binds. prefetch() warms this
-        // line (cache line 1) so these writes land in warm cache.
-        //
-        // early_dispatch_state / staged_core_mask are CONSUMER-side: a task
-        // whose own allow_early_resolve is false can still have them touched
-        // by the release path, independent of the consumer's own hint. So they
-        // MUST be zeroed here unconditionally. Publication and launch fields
-        // share this same per-submit lifetime and are reset here too.
+        reset_execution_state();
+    }
+
+    // Only execution progress: argument regions, predicate and dump metadata survive replay.
+    void reset_execution_state() {
         early_dispatch_state.store(EARLY_DISPATCH_NONE, std::memory_order_relaxed);
         for (int w = 0; w < EARLY_DISPATCH_CORE_MASK_WORDS; w++)
             staged_core_mask[w].store(0, std::memory_order_relaxed);
@@ -711,9 +709,9 @@ struct alignas(64) ChipTaskSlotState {
     //                      so its publication state must be recorded
     uint8_t ed_flags{0};
 
-    // Keeps the record at one cache line. Members run widest-first up to the
-    // byte block above, so their sizes sum to exactly the bytes this leaves.
-    uint8_t reserved[3];
+    ChipTaskState initial_task_state{CHIP_TASK_PENDING};  // Host-established state, immutable during execution
+    // Keeps the record at one cache line.
+    uint8_t reserved[2];
 
     int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
         int16_t current = next_block_idx.load(std::memory_order_relaxed);
@@ -736,15 +734,17 @@ struct alignas(64) ChipTaskSlotState {
 
     bool has_any_subtask_deferred() const { return any_subtask_deferred.load(std::memory_order_acquire); }
 
-    /**
-     * Reset dynamic scheduling fields to their pristine values. Called once per
-     * slot as the orchestrator claims it in prepare_task, and again as an
-     * sub-task's storage is materialized — whole-graph-resident hbg has no
-     * execution-time slot recycle. The task's completion state is not here; its
-     * owning array is cleared alongside this call.
-     * wake_list_head starts nullptr (open for registration), NOT SENTINEL.
-     */
-    void reset_for_reuse() {
+    // The task table owns logical completion; this is the all-FIN deferred phase.
+    bool has_finished_deferred_subtasks() const {
+        return total_required_subtasks > 0 &&
+               completed_subtasks.load(std::memory_order_acquire) == total_required_subtasks &&
+               has_any_subtask_deferred();
+    }
+
+    // Restore progress before any reader of this invocation, after prior device users have retired.
+    // Prepared task kind, ED qualification, shape and attributes remain unchanged.
+    // The owning table restores the separate completion byte; an open wake list starts null.
+    void reset_execution_state() {
         wake_list_head.store(nullptr, std::memory_order_relaxed);
         next_in_wake_list = nullptr;
         any_subtask_deferred.store(false, std::memory_order_relaxed);
@@ -752,19 +752,18 @@ struct alignas(64) ChipTaskSlotState {
         next_block_idx.store(0, std::memory_order_relaxed);
         sub_task_local_id = -1;
         graph_context = nullptr;
-        task_kind = TaskKind::KERNEL;
-        // ED_FLAG_TRACKED is only ever set by a consumer submitted AFTER this
-        // slot was claimed (producers precede consumers), so clearing at claim
-        // time cannot race a tracker.
-        ed_flags = 0;
         ed_publish_scan_cursor = 0;
         wake_scan_cursor = 0xFFFF;
         ed_publish_list_head.store(nullptr, std::memory_order_relaxed);
         next_in_ed_publish_list = nullptr;
-        // Note: active_mask and task_attrs are per-submit-constant fields
-        // rewritten in prepare_task on every reuse, so they are not reset here.
-        // Payload early-dispatch/fanin fields are (re)initialized in
-        // TaskPayload::init on every submit, before the slot is visible.
+    }
+
+    void reset_for_reuse() {
+        reset_execution_state();
+        task_kind = TaskKind::KERNEL;
+        ed_flags = 0;
+        initial_task_state = CHIP_TASK_PENDING;
+        // Shape and attributes are assigned by the submitter; payload has its own initializer.
     }
 
     // This task's other two records, defined below once ChipTaskStorage is complete.
@@ -783,7 +782,7 @@ static_assert(offsetof(ChipTaskSlotState, active_mask) == 56);
 static_assert(
     offsetof(ChipTaskSlotState, ed_publish_list_head) == 16, "the ED publish pair sits right after its wake-list twin"
 );
-static_assert(offsetof(ChipTaskSlotState, reserved) == 61, "ChipTaskSlotState grew interior padding");
+static_assert(offsetof(ChipTaskSlotState, initial_task_state) == 61, "ChipTaskSlotState grew interior padding");
 
 // =============================================================================
 // Per-Task Storage
@@ -815,6 +814,24 @@ struct alignas(64) ChipTaskStorage {
     // array, so its size is the same for every task and the storage array strides by
     // this type.
     TaskPayload payload;
+    // Restore the submission fields needed by a writable scheduler slot.
+    // The argument pools and the deltas naming them stay together in RTS storage.
+    void bind_initial_task(const ChipTaskStorage &initial) {
+        task = initial.task;
+        slot.total_required_subtasks = initial.slot.total_required_subtasks;
+        slot.logical_block_num = initial.slot.logical_block_num;
+        slot.active_mask = initial.slot.active_mask;
+        slot.task_attrs = initial.slot.task_attrs;
+        slot.task_kind = initial.slot.task_kind;
+        slot.ed_flags = initial.slot.ed_flags;
+        slot.initial_task_state = initial.slot.initial_task_state;
+        payload.image_arguments = &initial.payload;
+        payload.tensor_count = initial.payload.tensor_count;
+        payload.scalar_count = initial.payload.scalar_count;
+        payload.fanin_count = initial.payload.fanin_count;
+        payload.predicate = initial.payload.predicate;
+        payload.dump_metadata = initial.payload.dump_metadata;
+    }
 };
 
 // offsetof is defined for a standard-layout type, which is what the accessors need.

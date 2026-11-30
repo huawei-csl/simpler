@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <vector>
@@ -193,16 +194,8 @@ public:
         ContextDestroyed = 6,
     };
 
-    /**
-     * References one block can carry at once.
-     *
-     * A reference is dropped when its run retires or when its run's context is
-     * destroyed, and a set admits no new run until its previous one has been
-     * finalized, so the live references on one block cannot outnumber the
-     * granted run-resource sets. The two spare entries exist so that reaching
-     * the bound is a refusal rather than a truncation: a reference this manager
-     * cannot record is a reference it would silently stop protecting.
-     */
+    // Reserve the ordinary pipeline's reference slots up front. Shared blocks
+    // grow their host ledger when more original runs outlive slot reuse.
     size_t max_block_refs() const { return runs_.size() + 2; }
 
     /** The identity workspace requests made outside any run belong to. */
@@ -318,6 +311,12 @@ public:
         return has_limit_;
     }
 
+    /** The finite limit in force, or zero when management carries none. */
+    uint64_t limit_bytes() const {
+        std::scoped_lock lk(mu_);
+        return has_limit_ ? limit_bytes_ : 0;
+    }
+
     /**
      * Acquire a block for one consumer region, reusing an existing generation
      * when it both fits and has no consumer left.
@@ -344,7 +343,7 @@ public:
             if (!(b.region == region)) continue;
             if (b.quarantined || b.release_unconfirmed) continue;
             if (b.bytes < bytes) continue;
-            if (b.ref_count != 0) continue;  // capacity is not permission
+            if (b.ref_count != 0 || b.prepared_references()) continue;  // capacity is not permission
             if (!add_ref(b, run_epoch, max_block_refs())) return refuse(why, AcquireRefusal::NotServing);
             // Handed out as this region's backing, so it stops being an
             // obsolete generation now rather than at publication: between the
@@ -381,7 +380,9 @@ public:
         // storage whose free was attempted and failed would let a run write
         // where the platform may already have reclaimed.
         if (b == nullptr || b->quarantined || b->release_unconfirmed) return false;
-        return add_ref(*b, run_epoch, max_block_refs());
+        // Caller-owned runs keep a ledger row after their submission slot is reused.
+        // A shared allocation may have one such reader per outstanding run.
+        return add_ref(*b, run_epoch, max_block_refs() + observation_runs_.size());
     }
 
     /**
@@ -566,6 +567,17 @@ public:
         return b->bytes;
     }
 
+    // Slot reuse can precede execution. Keep this run's facts addressable by epoch.
+    bool preserve_run_record(uint32_t slot, uint64_t epoch) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return true;
+        if (slot >= runs_.size()) return false;
+        RunRecord record{};
+        if (runs_[slot].epoch == epoch) record = runs_[slot];
+        record.epoch = epoch;
+        return observation_runs_.emplace(epoch, record).second;
+    }
+
     /** End execution references while preserving the call's host IO reader. */
     bool retire_execution(uint32_t slot, uint64_t run_epoch) {
         std::scoped_lock lk(mu_);
@@ -689,7 +701,7 @@ public:
         std::scoped_lock lk(mu_);
         int last_error = 0;
         for (Block &b : blocks_) {
-            if (b.quarantined || b.ref_count != 0 || b.released || b.swept) continue;
+            if (b.quarantined || b.ref_count != 0 || b.prepared_references() || b.released || b.swept) continue;
             // A release that already failed is not attempted again here. Its
             // bytes keep their charge and its record keeps the failure, and
             // the terminal sweep below still gets the one further attempt that
@@ -745,6 +757,51 @@ public:
         }
         compact_locked();
         return last_error;
+    }
+
+    // A backing lease is independent of a run's retirement. Its destruction
+    // only drops a host reference; reclamation still uses the device backend.
+    struct BackingReference {};
+    using BackingLease = std::shared_ptr<const BackingReference>;
+    // Identity without a use obligation, including after an allocation's address is reused.
+    using BackingIdentity = std::weak_ptr<const BackingReference>;
+
+    BackingLease retain_backing(void *base) {
+        std::scoped_lock lk(mu_);
+        Block *b = find_locked(base);
+        if (b == nullptr || b->released || b->swept || b->quarantined || b->release_unconfirmed) return {};
+        if (!b->prepared_reference) b->prepared_reference = std::make_shared<BackingReference>();
+        return b->prepared_reference;
+    }
+
+    // Prepared-owner close releases only its own obsolete backing and retries
+    // its unmapped failed frees. Current backing and live readers stay protected.
+    int release_prepared_backing(const std::vector<BackingIdentity> &backing) {
+        std::scoped_lock lk(mu_);
+        int first_error = 0;
+        bool recovered = false;
+        for (Block &b : blocks_) {
+            if (!b.prepared_reference || b.released) continue;
+            const bool selected = std::any_of(backing.begin(), backing.end(), [&](const auto &identity) {
+                return !identity.owner_before(b.prepared_reference) && !b.prepared_reference.owner_before(identity);
+            });
+            if (!selected) continue;
+            const bool failed = b.release_unconfirmed || b.quarantined;
+            int rc = failed ? (b.release_rc != 0 ? b.release_rc : PTO_RUNTIME_ERR_INVALID_STATE) : 0;
+            if (reclaimable_locked(b) || (b.release_unconfirmed && !b.current && !b.swept && !b.quarantined &&
+                                          !b.mapping_retained && b.ref_count == 0 && !b.prepared_references())) {
+                rc = apply_release_locked(b);
+                recovered = recovered || (failed && rc == 0);
+            }
+            if (first_error == 0) first_error = rc;
+        }
+        if (recovered) {
+            degraded_ = std::any_of(blocks_.begin(), blocks_.end(), [](const Block &b) {
+                return b.quarantined || b.release_unconfirmed;
+            });
+        }
+        compact_locked();
+        return first_error;
     }
 
     /** Whether the allocator's terminal sweep must keep `base`. */
@@ -876,7 +933,9 @@ public:
     BlockState block_state(void *base) const {
         std::scoped_lock lk(mu_);
         const Block *b = find_locked(base);
-        return b == nullptr ? BlockState::ProvenUnused : b->state;
+        if (b == nullptr) return BlockState::ProvenUnused;
+        if (b->state == BlockState::ProvenUnused && b->prepared_references()) return BlockState::Referenced;
+        return b->state;
     }
 
 private:
@@ -889,6 +948,8 @@ private:
         // consumer the block belongs to, so an epoch identifies a reference.
         std::vector<uint64_t> refs;
         uint32_t ref_count{0};
+        std::shared_ptr<const BackingReference> prepared_reference;
+        bool prepared_references() const { return prepared_reference.use_count() > 1; }
         int release_rc{0};
         bool quarantined{false};
         bool release_unconfirmed{false};
@@ -910,7 +971,7 @@ private:
 
     bool must_keep_locked(void *base) const noexcept {
         const Block *b = find_locked(base);
-        return b != nullptr && b->quarantined;
+        return b != nullptr && (b->quarantined || b->prepared_references());
     }
 
     /**
@@ -1029,7 +1090,13 @@ private:
             if (b.refs[i] == epoch) return true;
         }
         if (b.ref_count >= ref_capacity) return false;  // refuse, never truncate
-        if (b.refs.size() <= b.ref_count) b.refs.resize(ref_capacity, 0);
+        if (b.refs.size() <= b.ref_count) {
+            try {
+                b.refs.resize(static_cast<size_t>(b.ref_count) + 1);
+            } catch (const std::bad_alloc &) {
+                return false;
+            }
+        }
         b.refs[b.ref_count++] = epoch;
         if (!b.quarantined && !b.release_unconfirmed) b.state = BlockState::Referenced;
         return true;
@@ -1105,9 +1172,9 @@ private:
      * Ownership of some block can no longer be proved, so this manager stops
      * publishing new ones.
      *
-     * Nothing this manager does on its own can clear such a record. The
-     * terminal sweep is the one place a failed free can still be settled, and
-     * only there, once; a failed unmap leaves a live host address that no
+     * Ordinary reclamation cannot clear such a record. Explicit prepared-owner
+     * close or the terminal sweep can settle an unmapped failed free; a failed
+     * unmap leaves a live host address that no
      * later attempt makes safe; and a run destroyed before its facts completed
      * can never produce them. Without this latch each later round could
      * publish another block and leave another record behind it, so the ledger
@@ -1132,6 +1199,8 @@ private:
         if (outcome == ReleaseOutcome::Freed) {
             b.released = true;
             b.swept = true;  // accounted for here; the terminal sweep skips it
+            b.release_unconfirmed = false;
+            b.release_rc = 0;
             b.state = BlockState::ProvenUnused;
             reserved_bytes_ -= b.bytes;
             return 0;
@@ -1141,6 +1210,7 @@ private:
             // never be handed to another allocation. Quarantined rather than
             // merely unconfirmed: this is not a free that might be retried.
             b.quarantined = true;
+            b.release_rc = platform_rc;
             b.state = BlockState::Quarantined;
             if (!b.mapping_retained) {
                 b.mapping_retained = true;
@@ -1169,7 +1239,7 @@ private:
      */
     static bool compactable_locked(const Block &b) {
         return b.released && b.swept && !b.mapping_retained && !b.quarantined && !b.release_unconfirmed &&
-               b.release_rc == 0 && b.ref_count == 0;
+               b.release_rc == 0 && b.ref_count == 0 && !b.prepared_references();
     }
 
     /**
@@ -1204,7 +1274,7 @@ private:
     static bool reclaimable_locked(const Block &b) {
         if (b.current || b.released || b.swept) return false;
         if (b.quarantined || b.release_unconfirmed || b.mapping_retained) return false;
-        return b.ref_count == 0;
+        return b.ref_count == 0 && !b.prepared_references();
     }
 
     /**
@@ -1224,7 +1294,7 @@ private:
     static bool idle_backing_locked(const Block &b) {
         if (!b.current || b.released || b.swept || !b.run_referenced) return false;
         if (b.quarantined || b.release_unconfirmed || b.mapping_retained) return false;
-        return b.ref_count == 0;
+        return b.ref_count == 0 && !b.prepared_references();
     }
 
     bool make_room_locked(size_t bytes) {

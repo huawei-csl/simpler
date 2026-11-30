@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "kernel_error.h"
 #include <dlfcn.h>
 #include <unistd.h>
 
@@ -203,13 +204,14 @@ struct AicpuExecutor {
     // definition for what depends on that.
     int32_t run_orchestration(Runtime *runtime, int32_t thread_idx, EntryArgsPreparation entry_args_preparation);
     void deinit(Runtime *runtime);
+    void reset_entry_state();
     // Decide this run's terminal record while the state it reads is still
     // valid. Runs inside the completion gate's finalizer, on the last
     // participant out.
     void snapshot_run_terminal(Runtime *runtime);
     // Commit the decided record. Runs on the thread that claims cleanup, after
     // teardown and before it returns from the kernel.
-    void publish_run_terminal();
+    void handoff_run_terminal();
 
     static int32_t release_callable(OrchSoEntry &entry, int (*close_so)(void *) = dlclose) {
         if (entry.handle != nullptr) {
@@ -241,6 +243,10 @@ struct AicpuExecutor {
 };
 
 static AicpuExecutor g_aicpu_executor;
+
+extern "C" __attribute__((visibility("default"))) void aicpu_reset_execution_entry() {
+    g_aicpu_executor.reset_entry_state();
+}
 
 extern "C" int32_t aicpu_release_callables() { return g_aicpu_executor.release_callables(); }
 
@@ -612,9 +618,8 @@ int32_t AicpuExecutor::load_orch_so(
  * submitted task count to the scheduler.
  *
  * Returns 0, or -1 after publishing `runtime_init_ready_` so the scheduler
- * peers stop spinning. `rt` is null on every failure path — deinit() leaves it
- * so between runs, and the paths that had already set it clear it again — which
- * is how those peers know to skip dispatch.
+ * peers stop spinning. `rt` is null on every failure path, which is how those
+ * peers know to skip dispatch.
  *
  * A failure returns to run() rather than out of it. The caller's teardown tail
  * is what retires this thread's cores and arrives at the completion gate, and
@@ -775,7 +780,7 @@ AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx, EntryArgs
             // Wire every arena-internal pointer field (host wrote host-mirror
             // addresses; we overwrite them with device addresses).
             runtime_wire_arena_pointers(runtime_arena_, rt->prebuilt_layout, rt);
-            sm_size = SharedMemoryHandle::calculate_size_per_ring(rt->prebuilt_layout.sizing.task_window_sizes);
+            sm_size = rt->prebuilt_layout.prepared.sm_bytes;
         }
 
         // Reset SM state. setup_pointers + init_header_per_ring restore
@@ -783,15 +788,16 @@ AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx, EntryArgs
         {
             AicpuPhaseScope sm_reset(AicpuPhase::SmReset);
             memset(rt->sm_handle, 0, sizeof(*rt->sm_handle));
-            if (!rt->sm_handle->init_per_ring(
-                    sm_ptr, sm_size, rt->prebuilt_layout.sizing.task_window_sizes, rt->prebuilt_layout.sizing.heap_sizes
+            if (!rt->sm_handle->init_prepared(
+                    sm_ptr, sm_size, rt->prebuilt_layout.sizing.task_window_sizes,
+                    rt->prebuilt_layout.sizing.heap_sizes, rt->prebuilt_layout.prepared
                 )) {
-                LOG_ERROR("Thread %d: sm_handle->init_per_ring failed", thread_idx);
+                LOG_ERROR("Thread %d: sm_handle->init_prepared failed", thread_idx);
                 rt = nullptr;
                 runtime_init_ready_.store(true, std::memory_order_release);
                 return -1;
             }
-            if (!runtime_reset_for_reuse(runtime_arena_, rt->prebuilt_layout, rt)) {
+            if (!runtime_reset_for_reuse_prepared(rt->prebuilt_layout, rt)) {
                 LOG_ERROR("Thread %d: runtime_reset_for_reuse failed", thread_idx);
                 rt = nullptr;
                 runtime_init_ready_.store(true, std::memory_order_release);
@@ -1145,7 +1151,26 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
     // The shared header outranks a participant's own return: a thread can
     // finish with a zero return while the state it wrote — a scheduler timeout
     // latched beside a non-negative completed count — is the run's failure.
-    const int32_t header_status = read_runtime_status(runtime);
+    terminal_.record_participant(0, sched_ctx_.retirement_error());
+    auto *header = runtime != nullptr ? static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr()) : nullptr;
+    const int32_t orch_error = header != nullptr ? header->orch_error_code.load(std::memory_order_acquire) : 0;
+    const int32_t sched_error = header != nullptr ? header->sched_error_code.load(std::memory_order_acquire) : 0;
+    const int32_t header_status = runtime_status_from_error_codes(orch_error, sched_error);
+    // An earlier orchestration failure can outrank a later async failure.
+    // Drain either channel's known records without changing the primary error.
+    if (orch_error == SIMPLER_ERROR_PEER_RUN_FAILED || sched_error == SIMPLER_ERROR_PEER_RUN_FAILED ||
+        is_kernel_error(orch_error) || is_async_tracking_error(orch_error) || is_kernel_error(sched_error) ||
+        is_async_tracking_error(sched_error)) {
+        KernelErrorCleanup cleanup{};
+        sched_ctx_.drain_cancelled_run(platform_aicore_exit_deadline(), cleanup);
+        LOG_ERROR(
+            "kernel retirement: core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
+            "primary_code=%d source=%u core=%d task=0x%llx",
+            cleanup.core_error, cleanup.async_error, cleanup.released_cores, cleanup.expected_cores,
+            cleanup.drained_conditions, cleanup.complete, -header_status, cleanup.source, cleanup.core,
+            static_cast<unsigned long long>(cleanup.task_token)
+        );
+    }
     const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     const RunTerminalSelection selection = run_terminal_select(normal_path, header_status, terminal_);
 
@@ -1163,13 +1188,31 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
     terminal_publisher_.take(selection, payload, payload_bytes);
 }
 
-void AicpuExecutor::publish_run_terminal() {
-    if (!terminal_publisher_.publish(get_platform_run_result_base(), get_platform_run_result_epoch())) {
+void AicpuExecutor::handoff_run_terminal() {
+    if (!terminal_publisher_.handoff()) {
         // Nothing to publish is the normal shape for a run that never reached
         // its rendezvous; a refused record is a producer defect. Either way the
         // host reads the run as undecided, so say which one happened.
-        LOG_INFO("%s", "aicpu_execute: no terminal record published for this run");
+        LOG_INFO("%s", "aicpu_execute: no terminal record handed off for this run");
     }
+}
+
+void AicpuExecutor::reset_entry_state() {
+    // Only invocation-private coordination is reset. The terminal publisher
+    // and resource owners remain valid through teardown and publication.
+    completion_gate_.reset();
+    runtime_init_ready_.store(false, std::memory_order_release);
+    terminal_.reset();
+    normal_path_claims_.store(0, std::memory_order_release);
+    aicpu_thread_num_ = 0;
+    sched_thread_num_ = 0;
+    serial_orch_sched_ = false;
+    init_done_.store(false, std::memory_order_release);
+    init_failed_.store(false, std::memory_order_release);
+    hs_setup_done_.store(false, std::memory_order_release);
+    hs_arrived_.store(0, std::memory_order_release);
+    hs_thread_seq_.store(0, std::memory_order_release);
+    thread_idx_.store(0, std::memory_order_release);
 }
 
 void AicpuExecutor::deinit(Runtime *runtime) {
@@ -1182,21 +1225,7 @@ void AicpuExecutor::deinit(Runtime *runtime) {
     const PlatformEntryArgs view = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
     simpler::tmr::clean_entry_runtime(*runtime, view, terminal_publisher_.snapshot_is_ok(), cache_invalidate_range);
 
-    // Reset all SchedulerContext-owned state in one place.
     sched_ctx_.deinit();
-
-    completion_gate_.reset();
-    runtime_init_ready_.store(false, std::memory_order_release);
-    // Both are this run's inputs to the terminal record, already folded into
-    // terminal_publisher_ by the finalizer. That snapshot is deliberately not
-    // cleared here: the thread running this deinit is the one that publishes it
-    // next, after teardown.
-    terminal_.reset();
-    normal_path_claims_.store(0, std::memory_order_release);
-
-    aicpu_thread_num_ = 0;
-    sched_thread_num_ = 0;
-    serial_orch_sched_ = false;
 
     orch_args_cached_.reset();
     kernel_args_storage_.clear();
@@ -1204,20 +1233,11 @@ void AicpuExecutor::deinit(Runtime *runtime) {
     // are loaded once by register_callable and consumed by every subsequent
     // run. The destructor releases them at process teardown.
 
-    // Clear file-scope RuntimeContext pointer (freed by orchestrator thread before deinit)
-    rt = nullptr;
-
     // Clear dep_gen file-local bookkeeping. No-op when dep_gen is disabled.
     dep_gen_aicpu_finalize();
 
+    reset_entry_state();
     LOG_INFO("DeInit: Runtime execution state reset");
-
-    init_done_.store(false, std::memory_order_release);
-    init_failed_.store(false, std::memory_order_release);
-    hs_setup_done_.store(false, std::memory_order_release);
-    hs_arrived_.store(0, std::memory_order_release);
-    hs_thread_seq_.store(0, std::memory_order_release);
-    thread_idx_.store(0, std::memory_order_release);
 
     LOG_INFO("DeInit: AicpuExecutor reset complete");
 }
@@ -1322,7 +1342,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
             LOG_INFO("aicpu_execute: Last thread finished, cleaning up");
             g_aicpu_executor.deinit(runtime);
         }
-        g_aicpu_executor.publish_run_terminal();
+        g_aicpu_executor.handoff_run_terminal();
     }
 
     INSTRUMENTATION_MARK_RESET(g_tracr_thread_idx);

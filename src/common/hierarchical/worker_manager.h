@@ -35,6 +35,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -50,6 +51,7 @@
 
 class Ring;  // forward decl — owns the slot state pool
 class WorkerManager;
+class PosixShmHolder;
 
 // =============================================================================
 // Unified mailbox layout (PROCESS mode)
@@ -177,6 +179,8 @@ struct MailboxRunEntry {
     /* Parent, identity-checked while occupied; child acquire-loads in its
        existing mailbox loop. A level request, not an activation or verdict. */
     int32_t observation_requested;
+    /* Parent, identity-checked while occupied. Read by the child's native wait. */
+    int32_t peer_cancel_requested;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,
@@ -300,6 +304,8 @@ static constexpr ptrdiff_t MAILBOX_OFF_FRAME_GENERATION = MAILBOX_OFF_ERROR_MSG 
 // matter what state word a concurrent control command leaves behind.
 static constexpr ptrdiff_t MAILBOX_OFF_SHUTDOWN = MAILBOX_OFF_ERROR_MSG - 80;
 static constexpr int32_t MAILBOX_SHUTDOWN_REQUESTED = 1;
+// Python reserves the preceding 32-bit word (MAILBOX_OFF_SHUTDOWN - 4) for
+// the parent to publish that all CCU peers have stopped.
 // The chip child's teardown observation, published once on the control frame
 // after its device teardown returns. Reserved on every frame for the same
 // reason the shutdown word is: a task-args blob must not be able to reach it.
@@ -570,6 +576,7 @@ public:
     virtual bool activate_progress(RunId run_id);
     virtual void request_progress_stop() noexcept;
     virtual void request_observation(RunId) {}
+    virtual void request_peer_cancel(RunId) {}
     virtual void progress_observations() {}
     void set_observation_demand(std::function<bool(RunId)> query) { observation_demand_ = std::move(query); }
     void set_activation_permission(std::function<bool(RunId)> query) { activation_permission_ = std::move(query); }
@@ -630,6 +637,9 @@ public:
     virtual std::vector<uint8_t> control_remote_domain(
         remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
     );
+    virtual void check_control_payload_retired() {}
+    virtual std::vector<uint8_t>
+    control_payload(uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s, bool retiring);
     virtual void control_generic(
         uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
     );
@@ -666,6 +676,7 @@ public:
     bool activate_progress(RunId run_id) override;
     void request_progress_stop() noexcept override;
     void request_observation(RunId run_id) override;
+    void request_peer_cancel(RunId run_id) override;
     void progress_observations() override;
     void report_progress_error(const std::string &reason) override;
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) override;
@@ -707,6 +718,10 @@ public:
         int32_t importer_worker_id, const RemoteBufferExport &export_desc, uint32_t requested_access_flags
     ) override;
     void control_remote_release_import(const RemoteBufferHandle &handle) override;
+    std::vector<uint8_t> control_payload(
+        uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s, bool retiring
+    ) override;
+    void check_control_payload_retired() override;
     void control_generic(
         uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
     ) override;
@@ -731,6 +746,15 @@ private:
     size_t poll_cursor_{0};
     std::chrono::steady_clock::time_point next_liveness_check_{};
     std::atomic<bool> mailbox_control_timed_out_{false};
+    struct PendingPayload {
+        uint64_t sub_cmd;
+        std::vector<uint8_t> request;
+        std::shared_ptr<PosixShmHolder> staging;
+    };
+    std::optional<PendingPayload> pending_payload_;
+    void require_control_admission(bool retiring = false) const;
+    void wait_control_done(const char *op_name, double timeout_s);
+
     int child_pid_{-1};
     // Set once the child has been reaped or observed unwaitable; the exit
     // status is only available from the reaping waitpid(), so it is retained
@@ -745,7 +769,7 @@ private:
     char *task_frame(size_t index) const;
     /** Run-state entry `index`. The table follows the request frames. */
     MailboxRunEntry *run_entry(size_t index) const;
-    void run_control_command(const char *op_name, double timeout_s = -1.0);
+    void run_control_command(const char *op_name, double timeout_s = -1.0, bool retiring = false);
 
     /** One run's state as this endpoint reads it, in one coherent pass. */
     struct EntrySnapshot {
@@ -917,6 +941,7 @@ public:
         endpoint_->set_activation_permission(std::move(query));
     }
     void request_observation(RunId run_id) { endpoint_->request_observation(run_id); }
+    void request_peer_cancel(RunId run_id) { endpoint_->request_peer_cancel(run_id); }
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;
 
@@ -978,6 +1003,9 @@ public:
     std::vector<uint8_t> control_remote_domain(
         remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
     );
+    std::vector<uint8_t>
+    control_payload(uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s, bool retiring);
+    void check_control_payload_retired();
     void control_generic(
         uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
     );
@@ -1149,6 +1177,7 @@ public:
     void stop();
     void progress();
     void request_observation(RunId run_id);
+    void request_peer_cancel(RunId run_id);
 
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
     std::vector<int32_t> next_level_worker_ids() const;
@@ -1178,8 +1207,10 @@ public:
     ControlResult
     control_digest_only(WorkerType type, int worker_id, uint64_t sub_cmd, const uint8_t *digest, double timeout_s);
     std::vector<uint8_t> control_payload(
-        WorkerType type, int worker_id, uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s
+        WorkerType type, int worker_id, uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s,
+        bool retiring = false
     );
+    void check_control_payloads_retired();
     ControlResult control_remote_prepare_register(
         int worker_id, remote_l3::RemoteRegistryTarget target_registry, CallableKind callable_kind, const void *payload,
         size_t payload_size, const uint8_t *digest

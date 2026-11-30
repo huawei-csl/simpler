@@ -24,7 +24,6 @@
 
 #include "graph_execution.h"
 #include "graph_host_state.h"
-#include "scheduler/scheduler.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
 #include "task_interface/assert_compat.h"
@@ -34,18 +33,15 @@
 class HbgGraphSubmitFailureTest : public ::testing::Test {
 protected:
     DeviceArena sm_arena;
-    DeviceArena runtime_arena;
     SharedMemoryHandle *sm_handle = nullptr;
     OrchestratorState orch{};
-    SchedulerState sched{};
-    SchedulerLayout sched_layout{};
     GraphHostStatePtr graph_state;
     std::vector<char> gm_heap;
     // The Definition objects are built in here, as a bind's retained staging.
     // vector<std::byte>::data() is aligned for any fundamental type, which is what
     // an object base has to carry.
     std::vector<std::byte> definition_staging;
-    GraphDefinitionArena arena{};
+    GraphImageArena arena{};
 
     // A Graph task's heap allocation covers its tasks' packed outputs *and* the
     // execution storage the device materializes into, so the pool has to hold a
@@ -57,10 +53,10 @@ protected:
 
     // Where an entry's image is: in the arena at the offset it claimed, or in the
     // buffer it spilled to.
-    const GraphDefinition *definition_image(const GraphHostDefinition &entry) const {
+    const Graph *definition_image(const GraphHostImage &entry) const {
         const std::byte *image =
             entry.spill != nullptr ? entry.spill : arena.base + entry.object_offset + arena.object_prefix_bytes;
-        return reinterpret_cast<const GraphDefinition *>(image);
+        return reinterpret_cast<const Graph *>(image);
     }
 
     void SetUp() override {
@@ -68,17 +64,12 @@ protected:
         ASSERT_NE(sm_handle, nullptr);
         gm_heap.resize(HEAP_BYTES);
 
-        sched_layout = SchedulerState::reserve_layout(runtime_arena);
-        ASSERT_NE(runtime_arena.commit(), nullptr);
-
-        ASSERT_TRUE(sched.init_data_from_layout(sched_layout, runtime_arena, sm_handle->sm_base));
-        sched.wire_arena_pointers(sched_layout, runtime_arena);
         ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
 
         definition_staging.assign(STAGING_BYTES, std::byte{0});
         arena.base = definition_staging.data();
         arena.capacity = definition_staging.size();
-        arena.object_prefix_bytes = sizeof(GraphDefinitionHeader);
+        arena.object_prefix_bytes = sizeof(GraphImageHeader);
         arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
@@ -88,8 +79,6 @@ protected:
     void TearDown() override {
         orch.graph_host_state = nullptr;
         graph_state.reset();
-        sched.destroy();
-        runtime_arena.release();
         sm_arena.release();
     }
 };
@@ -131,8 +120,12 @@ TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommi
     EXPECT_GT(orch.task_allocator.heap_top(), 0u);
     const std::optional<GraphHostUpload> first_upload = graph_host_upload(*graph_state, 0);
     const std::optional<GraphHostUpload> second_upload = graph_host_upload(*graph_state, 1);
-    ASSERT_TRUE(first_upload.has_value());
-    ASSERT_TRUE(second_upload.has_value());
+    if (!first_upload.has_value()) {
+        FAIL() << "first_upload must exist";
+    }
+    if (!second_upload.has_value()) {
+        FAIL() << "second_upload must exist";
+    }
     EXPECT_EQ(first_upload->graph_key, 0x1715u);
     EXPECT_EQ(second_upload->graph_key, first_upload->graph_key) << "both shells replay one Graph";
     // Distinct bases alone would still pass if finalization handed out a wrong
@@ -142,10 +135,10 @@ TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommi
     const auto *first_end = static_cast<const char *>(first_upload->outer_slot->to_descriptor().packed_buffer_end);
     const auto *second_base = static_cast<const char *>(second_upload->outer_slot->to_descriptor().packed_buffer_base);
     const auto *second_end = static_cast<const char *>(second_upload->outer_slot->to_descriptor().packed_buffer_end);
-    const GraphHostDefinitionList definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.entries.size(), 1u);
-    ASSERT_EQ(definitions.entries[0].graph_key, first_upload->graph_key);
-    const GraphDefinition *definition = definition_image(definitions.entries[0]);
+    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
+    ASSERT_EQ(definitions.size(), 1u);
+    ASSERT_EQ(definitions[0].graph_key, first_upload->graph_key);
+    const Graph *definition = definition_image(definitions[0]);
     const uint64_t expected_extent =
         CHIP_ALIGN_UP(definition->required_heap + definition->execution_storage_bytes, CHIP_ALIGN_SIZE);
     EXPECT_EQ(static_cast<uint64_t>(first_end - first_base), expected_extent);
@@ -252,16 +245,18 @@ TEST_F(HbgGraphSubmitFailureTest, WorkerRecordsWhileMainThreadSubmitsSameHashShe
     ASSERT_FALSE(orch.is_fatal());
     ASSERT_EQ(graph_host_upload_count(*graph_state), 3u);
 
-    const GraphHostDefinitionList definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.entries.size(), 1u);
-    const GraphDefinition *definition = definition_image(definitions.entries[0]);
+    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
+    ASSERT_EQ(definitions.size(), 1u);
+    const Graph *definition = definition_image(definitions[0]);
     const uint64_t expected_extent =
         CHIP_ALIGN_UP(definition->required_heap + definition->execution_storage_bytes, CHIP_ALIGN_SIZE);
 
     std::vector<std::pair<const char *, const char *>> ranges;
     for (size_t i = 0; i < 3; ++i) {
         const std::optional<GraphHostUpload> upload = graph_host_upload(*graph_state, i);
-        ASSERT_TRUE(upload.has_value());
+        if (!upload.has_value()) {
+            FAIL() << "upload must exist";
+        }
         EXPECT_EQ(upload->graph_key, definition->graph_key) << "shell " << i;
         const auto *base = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const auto *end = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_end);
@@ -382,7 +377,7 @@ TEST_F(HbgGraphSubmitFailureTest, AFatalDuringRecordingRetiresTheEntryAndFreesTh
     EXPECT_TRUE(orch.is_fatal());
     EXPECT_EQ(orch.fatal_code.load(std::memory_order_acquire), SIMPLER_ERROR_EXPLICIT_ORCH_FATAL)
         << "first-writer-wins: commit's own SIMPLER_ERROR_INVALID_ARGS must not displace the body's code";
-    EXPECT_EQ(graph_host_definitions(*graph_state).entries.size(), 0u) << "no Definition may be published";
+    EXPECT_EQ(graph_host_definitions(*graph_state).size(), 0u) << "no Definition may be published";
 }
 
 // The ordinary path reports SIMPLER_ERROR_INVALID_ARGS for an auto scope opened
@@ -911,7 +906,9 @@ TEST_F(HbgGraphSubmitFailureTest, ConcurrentDefinitionsFinalizeInSubmissionOrder
     const char *previous_end = nullptr;
     for (size_t i = 0; i < kGraphCount; ++i) {
         const std::optional<GraphHostUpload> upload = graph_host_upload(*graph_state, i);
-        ASSERT_TRUE(upload.has_value()) << "Graph " << i;
+        if (!upload.has_value()) {
+            FAIL() << "upload must exist" << "Graph " << i;
+        }
         EXPECT_EQ(upload->graph_key, graph_keys[i]) << "Graph " << i;
         const auto *base = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const auto *end = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_end);
@@ -1052,7 +1049,7 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
     const uint64_t nbytes = storage.size() * sizeof(uint32_t);
 
     auto record_with = [&](void *boundary_addr, uint64_t graph_key) -> std::optional<BoundaryRecording> {
-        const size_t definitions_before = graph_host_definitions(*graph_state).entries.size();
+        const size_t definitions_before = graph_host_definitions(*graph_state).size();
         const size_t uploads_before = graph_host_upload_count(*graph_state);
         simpler::hbg::Tensor boundary = simpler::hbg::make_tensor_external(boundary_addr, shape, 1);
         GraphTaskArgs boundary_args;
@@ -1076,10 +1073,10 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
         // and appends exactly one upload. That upload names this call's graph_key,
         // which is how the Definition is selected: graph_host_definitions walks an
         // unordered_map, so the order of `entries` says nothing about which call published which.
-        const GraphHostDefinitionList definitions = graph_host_definitions(*graph_state);
-        if (definitions.entries.size() != definitions_before + 1) {
-            ADD_FAILURE() << "graph_key " << graph_key << " published "
-                          << (definitions.entries.size() - definitions_before) << " Definitions, expected 1";
+        const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
+        if (definitions.size() != definitions_before + 1) {
+            ADD_FAILURE() << "graph_key " << graph_key << " published " << (definitions.size() - definitions_before)
+                          << " Definitions, expected 1";
             return std::nullopt;
         }
         if (graph_host_upload_count(*graph_state) != uploads_before + 1) {
@@ -1092,8 +1089,8 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
             ADD_FAILURE() << "graph_key " << graph_key << " has no upload at index " << uploads_before;
             return std::nullopt;
         }
-        const GraphHostDefinition *published = nullptr;
-        for (const GraphHostDefinition &entry : definitions.entries) {
+        const GraphHostImage *published = nullptr;
+        for (const GraphHostImage &entry : definitions) {
             if (entry.graph_key == upload->graph_key) {
                 published = &entry;
                 break;
@@ -1103,7 +1100,7 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
             ADD_FAILURE() << "graph_key " << graph_key << " published no Definition under its own graph_key";
             return std::nullopt;
         }
-        const GraphDefinition *def = definition_image(*published);
+        const Graph *def = definition_image(*published);
         if (def->boundary_tensor_count != 1 || def->tensor_arg_count != 2) {
             ADD_FAILURE() << "graph_key " << graph_key << " recorded " << def->boundary_tensor_count
                           << " boundaries and " << def->tensor_arg_count << " tensor args, expected 1 and 2";
@@ -1125,8 +1122,12 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
     orch.begin_scope();
     const std::optional<BoundaryRecording> heap_recording = record_with(heap_resident, 0x1801);
     const std::optional<BoundaryRecording> caller_recording = record_with(storage.data(), 0x1802);
-    ASSERT_TRUE(heap_recording.has_value());
-    ASSERT_TRUE(caller_recording.has_value());
+    if (!heap_recording.has_value()) {
+        FAIL() << "heap_recording must exist";
+    }
+    if (!caller_recording.has_value()) {
+        FAIL() << "caller_recording must exist";
+    }
 
     // Two distinct Definitions, so the comparison below is between two recordings
     // rather than one Definition against itself.
@@ -1191,4 +1192,56 @@ TEST_F(HbgGraphSubmitFailureTest, AHiddenAllocTaskLeavesItsDispatchPredicateDefi
     ASSERT_LT(slot, kPoisonedSlots) << "the submitted slot must be one this test poisoned";
     EXPECT_EQ(storage[slot].payload.predicate.op, PredicateOp::NONE);
     EXPECT_EQ(storage[slot].payload.predicate.addr, 0u);
+}
+
+TEST(HbgGraphDefinitionClaims, PublishedAndRetainedInflightKeyClaimsOneDefinition) {
+    GraphHostState state(GraphImageArena{});
+    state.inflight.emplace(17, std::make_unique<GraphInflightRecording>());
+    EXPECT_EQ(state.claimed_definitions(), 1u);
+    state.definitions.try_emplace(17);
+    EXPECT_EQ(state.claimed_definitions(), 1u);
+    state.inflight.clear();
+    EXPECT_EQ(state.claimed_definitions(), 1u);
+}
+
+TEST(HbgGraphDefinitionClaims, MixedPublishedAndUnpublishedKeysPreserveSixteenDefinitionLimit) {
+    GraphHostState state(GraphImageArena{});
+    for (uint64_t key = 0; key < 11; ++key) {
+        state.definitions.try_emplace(key);
+        state.inflight.emplace(key, std::make_unique<GraphInflightRecording>());
+    }
+    EXPECT_EQ(state.claimed_definitions(), 11u);
+    for (uint64_t key = 11; key < GRAPH_MAX_DEFINITIONS; ++key) {
+        state.inflight.emplace(key, std::make_unique<GraphInflightRecording>());
+    }
+    EXPECT_EQ(state.claimed_definitions(), GRAPH_MAX_DEFINITIONS);
+    state.inflight.emplace(GRAPH_MAX_DEFINITIONS, std::make_unique<GraphInflightRecording>());
+    EXPECT_EQ(state.claimed_definitions(), GRAPH_MAX_DEFINITIONS + 1);
+}
+
+TEST_F(HbgGraphSubmitFailureTest, PublishedRetainedKeysAdmitSixteenthDefinitionOnly) {
+    std::array<uint32_t, 16> storage{};
+    uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
+    auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+    GraphTaskArgs args;
+    args.add_input(boundary);
+    orch.begin_scope();
+    for (uint64_t key = 1; key <= GRAPH_MAX_DEFINITIONS; ++key) {
+        const auto graph = orch.graph_begin(key, args);
+        ASSERT_FALSE(graph.has_error) << key;
+        ASSERT_TRUE(graph.recording) << key;
+        ASSERT_TRUE(graph.task_id.is_valid()) << key;
+        ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, args));
+        CoreTaskArgs task_args;
+        task_args.add_input(graph.params->tensor(0).ref());
+        ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
+        ASSERT_TRUE(orch.graph_end());
+        EXPECT_EQ(graph_state->claimed_definitions(), key);
+        EXPECT_EQ(graph_state->definitions.size(), key);
+        EXPECT_EQ(graph_state->inflight.size(), key);
+    }
+    const auto rejected = orch.graph_begin(GRAPH_MAX_DEFINITIONS + 1, args);
+    EXPECT_TRUE(rejected.has_error);
+    EXPECT_FALSE(rejected.task_id.is_valid());
+    EXPECT_EQ(graph_state->claimed_definitions(), GRAPH_MAX_DEFINITIONS);
 }

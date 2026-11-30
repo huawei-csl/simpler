@@ -12,9 +12,11 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 #include "call_config.h"
 #include "common/host_api.h"
@@ -38,11 +40,21 @@ struct NativeRunContext {
         Runner *runner_in, const CallConfig &config_in, uint64_t trace_hid_in, const NativeRunDescriptor &descriptor_in,
         const HostApiOps *host_api_ops
     ) :
+        NativeRunContext(
+            runner_in, config_in, trace_hid_in, descriptor_in, host_api_ops,
+            RegionBanks{descriptor_in.arena_bank, descriptor_in.arena_bank, descriptor_in.arena_bank}
+        ) {}
+
+    NativeRunContext(
+        Runner *runner_in, const CallConfig &config_in, uint64_t trace_hid_in, const NativeRunDescriptor &descriptor_in,
+        const HostApiOps *host_api_ops, RegionBanks banks_in
+    ) :
         runner(runner_in),
         config(config_in),
         descriptor(descriptor_in),
+        banks(banks_in),
         host_api(
-            runner_in, descriptor_in.pipeline_slot, descriptor_in.arena_bank, descriptor_in.run_epoch, host_api_ops,
+            runner_in, descriptor_in.pipeline_slot, banks_in, descriptor_in.run_epoch, host_api_ops,
             HostApi::DiagnosticConfig{static_cast<uint32_t>(config_in.enable_chip_swimlane), config_in.enable_pmu > 0}
         ),
         trace_hid(trace_hid_in) {
@@ -70,6 +82,9 @@ struct NativeRunContext {
     Runner *runner{nullptr};
     CallConfig config{};
     NativeRunDescriptor descriptor{};
+    // The bank selection this context's HostApi was built with; retained
+    // resources use the same one rather than re-deriving it from the contract.
+    RegionBanks banks{};
     HostApi host_api;
     std::unique_ptr<Runtime> runtime{std::make_unique<Runtime>()};
     uint64_t trace_hid{0};
@@ -81,6 +96,53 @@ struct NativeRunContext {
     bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};
+    bool completion_feedback_attempted{false};
+    const int32_t *peer_cancel_request{nullptr};
+    bool peer_cancel_sent{false};
+
+    bool bind_peer_cancel(const int32_t *request) {
+        if (request == nullptr || phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
+            (peer_cancel_request != nullptr && peer_cancel_request != request))
+            return false;
+        peer_cancel_request = request;
+        return true;
+    }
+
+    int poll_peer_cancel() {
+        if (peer_cancel_request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
+            __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+            return 0;
+        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        if (rc == 0) peer_cancel_sent = true;
+        return rc;
+    }
+
+    int await_peer_cancel_progress() {
+        if (peer_cancel_request != nullptr) {
+            const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
+            const auto start = std::chrono::steady_clock::now();
+            // Keep short completions fast, but let a healthy long-running kernel
+            // execute without occupying a host core for its entire lifetime.
+            const auto spin_until = start + std::chrono::microseconds(100);
+            while (runner->poll_execution(*active_execution) == SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
+                const int rc = poll_peer_cancel();
+                if (rc != 0) return rc;
+                const auto now = std::chrono::steady_clock::now();
+                if (timeout_ms >= 0 && now - start >= std::chrono::milliseconds(timeout_ms))
+                    return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                if (now >= spin_until) std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        return 0;
+    }
+
+    DrainOutcome drain_with_peer_cancel() {
+        const int rc = await_peer_cancel_progress();
+        return rc == 0 ? runner->drain_execution(*active_execution) : DrainOutcome::device_error(rc);
+    }
+    // Captured while the actual arguments exist, before physical retirement
+    // releases their Runtime. HOST views never acquire this entitlement.
+    bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
     // Detached unmanaged HOST staging, owned until output delivery/release.
@@ -94,6 +156,14 @@ struct NativeRunContext {
     // submission, or whose returned transaction explicitly reports NotStarted.
     // Backend exceptions return Partial with an active owner, never this proof.
     bool launch_not_started_proven{false};
+    // A returned finalize may leave a Canonical carrier for cleanup retry.
+    // The synchronous output reader is not repeated after it has returned.
+    bool caller_prepared{false};
+    bool caller_owns_submission{false};
+    bool copyback_returned{false};
+    bool failure_reported{false};
+    int copyback_rc{0};
+    bool bindings_released{false};
     bool runner_resources_owned{false};
     bool runner_reserved{false};
     bool runner_claimed{false};

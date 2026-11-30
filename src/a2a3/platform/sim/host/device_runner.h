@@ -18,6 +18,7 @@
  */
 
 #pragma once
+#include "aicore/sim_core_abi.h"
 
 #include <cstdint>
 #include <memory>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "common/core_type.h"
+#include "aicpu/native_invocation_entry.h"
 #include "device_runner_base.h"
 #include "host/dep_gen_collector.h"
 #include "sim_run_completion.h"
@@ -47,7 +49,6 @@ public:
     // Also arms the loaded runtime's host-side graph capture, which a host-orch
     // runtime uses instead of the device collector. Defined in the .cpp so this
     // header stays free of the runtime-provided capture symbols.
-    void arm_host_dep_gen_capture(bool enable) override;
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
@@ -114,10 +115,12 @@ private:
     // a2a3 sim's dlsym'd function-pointer table. Loaded once via
     // ensure_binaries_loaded(), nulled on unload_executor_binaries().
     int (*aicpu_execute_func_)(Runtime *){nullptr};
+    NativeInvocationFunctions native_invocation_functions_;
     // The runtime exports simpler_aicpu_register_callable(void*) directly (TMARB
     // only; hbg does not export it). Optional dlsym: null on the hbg SO.
     int (*aicpu_register_callable_func_)(void *){nullptr};
-    void (*aicore_execute_func_)(Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t){nullptr};
+    SimA2a3CoreEntryFn aicore_execute_func_{nullptr};
+    int (*bind_aicpu_thread_func_)(int32_t *){nullptr};
     void (*set_platform_regs_func_)(uint64_t){nullptr};
     void (*set_orch_device_id_func_)(int){nullptr};
     void (*set_scheduler_timeout_ms_func_)(int){nullptr};

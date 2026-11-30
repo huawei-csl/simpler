@@ -103,10 +103,10 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
         6,
         UINT32_MAX,
         {
-            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_HOST_PER_RUN, 0},
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DEVICE_SCRATCH, 0},
-            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_DEVICE_SCRATCH, 0},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DEVICE_SCRATCH, 0},
+            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, 0},
+            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, 0},
+            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, 0},
+            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, 0},
             {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
             {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
         },
@@ -115,6 +115,8 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
 }
 
 extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
+
+extern "C" int peer_cancel_supported_impl(void) { return 1; }
 
 /**
  * One run's native submission may be ordered behind another's on this platform.
@@ -544,10 +546,10 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
         6,
         2,
         {
-            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_HOST_PER_RUN, sizeof(ChipStorageTaskArgs)},
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_DEVICE_SCRATCH, sizes.total_heap},
-            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_DEVICE_SCRATCH, sizes.sm_size},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DEVICE_SCRATCH, sizes.runtime_image_size},
+            {PTO_PIPELINE_TASK_ARGS, PTO_PIPELINE_DELIVERED, sizeof(ChipStorageTaskArgs)},
+            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_SCRATCH, sizes.total_heap},
+            {PTO_PIPELINE_GM_SM, PTO_PIPELINE_SCRATCH, sizes.sm_size},
+            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_SCRATCH, sizes.runtime_image_size},
             {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
             {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
         }
@@ -719,6 +721,11 @@ static bool build_runtime_image(
 ) {
     RuntimeArenaLayout layout =
         runtime_reserve_layout(*host_arena, sizing.task_window_sizes, sizing.heap_sizes, sizing.dep_pool_capacities);
+    if (!build_prepared_run_layout(layout.sizing, layout.prepared) || layout.prepared.sm_bytes != sizes.sm_size ||
+        layout.prepared.heap_bytes != sizes.total_heap) {
+        LOG_ERROR("Invalid prebuilt runtime layout");
+        return false;
+    }
     if (host_arena->commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
         LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
         return false;
@@ -738,16 +745,29 @@ static bool build_runtime_image(
     return true;
 }
 
-static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const RuntimeArenaLayout &layout) {
+static simpler::dfx::scope_stats_runs::Capacities
+scope_stats_capacities(const ArenaSizingKey &sizing, int32_t pool_size) {
     static_assert(CHIP_MAX_RING_DEPTH == SCOPE_STATS_MAX_RING_DEPTH);
     simpler::dfx::scope_stats_runs::Capacities caps;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
-        caps.task_window[r] = static_cast<int32_t>(layout.sizing.task_window_sizes[r]);
-        caps.heap[r] = layout.sizing.heap_sizes[r];
-        caps.dep_pool[r] = layout.sizing.dep_pool_capacities[r];
+        caps.task_window[r] = static_cast<int32_t>(sizing.task_window_sizes[r]);
+        caps.heap[r] = sizing.heap_sizes[r];
+        caps.dep_pool[r] = sizing.dep_pool_capacities[r];
     }
-    caps.tensormap = layout.offsets.orch.tensor_map.pool_size;
+    caps.tensormap = pool_size;
     return caps;
+}
+
+static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const RuntimeArenaLayout &layout) {
+    return scope_stats_capacities(layout.sizing, layout.offsets.orch.tensor_map.pool_size);
+}
+
+// The cache owns a host template, not proof that an earlier graph executed.
+// Every run snapshots its image before the backing can be reused or invalidated.
+static int stage_runtime_image(const HostApi *api, void *target, const void *source, size_t bytes) {
+    const HostMetadataRegion region{target, source, bytes};
+    const int rc = api->stage_launch_metadata(&region, 1);
+    return rc > 0 ? PTO_RUNTIME_ERR_INTERNAL : rc;
 }
 
 static int bind_cached_runtime_image(
@@ -775,12 +795,25 @@ static int bind_cached_runtime_image(
         LOG_ERROR("Cached runtime arena has no complete host layout");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    RuntimeArenaLayout layout;
-    std::memcpy(
-        &layout, static_cast<const char *>(cached_image) + runtime_off + offsetof(RuntimeContext, prebuilt_layout),
-        sizeof(layout)
-    );
-    runtime->scope_stats_capacity_.values = scope_stats_capacities(layout);
+    const char *image_layout =
+        static_cast<const char *>(cached_image) + runtime_off + offsetof(RuntimeContext, prebuilt_layout);
+    const char *image_offsets = image_layout + offsetof(RuntimeArenaLayout, offsets);
+    size_t arena_size;
+    std::memcpy(&arena_size, image_offsets + offsetof(ArenaOffsets, arena_size), sizeof(arena_size));
+    if (arena_size != cached_image_size) {
+        LOG_ERROR("Cached runtime image size differs from its layout");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const int stage_rc = stage_runtime_image(api, runtime_arena_dev, cached_image, cached_image_size);
+    if (stage_rc != 0) return stage_rc;
+
+    ArenaSizingKey sizing;
+    std::memcpy(&sizing, image_layout + offsetof(RuntimeArenaLayout, sizing), sizeof(sizing));
+    int32_t pool_size;
+    constexpr size_t pool_off = offsetof(ArenaOffsets, orch) + offsetof(OrchestratorLayout, tensor_map) +
+                                offsetof(ChipTensorMapLayout, pool_size);
+    std::memcpy(&pool_size, image_offsets + pool_off, sizeof(pool_size));
+    runtime->scope_stats_capacity_.values = scope_stats_capacities(sizing, pool_size);
     runtime->set_orch_args(device_args);
     runtime->set_gm_sm_ptr(sm_ptr);
     runtime->set_prebuilt_arena(runtime_arena_dev, runtime_off);
@@ -797,17 +830,12 @@ static void store_prebuilt_runtime_image(
     );
 }
 
-// Reserve the pooled arenas, build the host image, rtMemcpy it to the pooled
-// runtime-arena region, and record it in the DeviceRunnerBase prebuilt-arena
-// cache for `sizing`. Needs no Runtime and no per-run args — the image is
-// arg-independent. The cache store is best-effort (a no-op on backends without
-// cache callbacks); `out_ptrs`/`out_layout` return the freshly built arena so
-// the run path can wire the runtime directly instead of depending on a cache
-// round-trip. Shared by the lazy first-run miss path and the eager
-// prewarm_config_impl entry, so both build the arena identically.
+// The image is arg-independent. A run snapshots it for ordered launch; explicit
+// prewarm publishes immediately. Cache callbacks are best-effort, so the current
+// bind receives fresh addresses and layout without requiring a cache round-trip.
 static int build_and_cache_prebuilt_arena(
     const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs *out_ptrs = nullptr,
-    RuntimeArenaLayout *out_layout = nullptr
+    RuntimeArenaLayout *out_layout = nullptr, bool for_launch = false
 ) {
     ArenaStaticSizes sizes;
     if (!derive_arena_static_sizes(sizing, &sizes)) {
@@ -825,10 +853,12 @@ static int build_and_cache_prebuilt_arena(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    int rc_upload = api->copy_to_device(ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size);
+    const int rc_upload =
+        for_launch ? stage_runtime_image(api, ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size) :
+                     api->copy_to_device(ptrs.runtime_arena_dev, host_arena.base(), layout.offsets.arena_size);
     if (rc_upload != 0) {
-        LOG_ERROR("Failed to rtMemcpy prebuilt runtime arena to device (rc=%d)", rc_upload);
-        return PTO_RUNTIME_ERR_INTERNAL;
+        LOG_ERROR("Prebuilt runtime arena publication failed (rc=%d)", rc_upload);
+        return for_launch ? rc_upload : PTO_RUNTIME_ERR_INTERNAL;
     }
 
     PrebuiltRuntimeArenaCacheProbe probe = make_prebuilt_runtime_arena_cache_probe(sizing);
@@ -937,18 +967,14 @@ extern "C" int bind_callable_to_runtime_impl(
         PrebuiltRuntimeArenaCacheProbe cache_probe = make_prebuilt_runtime_arena_cache_probe(sizing);
         int cache_rc = bind_cached_runtime_image(runtime, api, cache_probe, device_args);
         if (cache_rc < 0) {
-            return PTO_RUNTIME_ERR_INTERNAL;
+            return cache_rc;
         }
         if (cache_rc != 0) {
-            // Miss: build + upload the arena image, then wire the runtime
-            // directly from the freshly built arena (same three fields the
-            // cache-hit path sets). The store inside build_and_cache is
-            // best-effort for the NEXT bind — this bind must not depend on the
-            // cache round-trip, so a backend with no-op cache callbacks still
-            // binds successfully.
+            // Both cache paths snapshot their own image for launch. A later
+            // cache hit does not depend on this run ever being launched.
             StaticArenaPtrs ptrs;
             RuntimeArenaLayout layout;
-            if (const int rc = build_and_cache_prebuilt_arena(api, sizing, &ptrs, &layout); rc != 0) {
+            if (const int rc = build_and_cache_prebuilt_arena(api, sizing, &ptrs, &layout, true); rc != 0) {
                 return rc;
             }
             runtime->set_orch_args(device_args);
@@ -998,9 +1024,9 @@ extern "C" int prewarm_config_impl(
 /**
  * Publish the device write a run's bind prepared. Nothing to do for this runtime.
  *
- * This runtime's bind writes its own prebuilt arena image where it builds it, so
- * it records no pending publication. The entry exists on both runtimes so the
- * platform's prepare path has one shape, the way copy_in_run_inputs_impl does.
+ * Bind snapshots the complete arena image through stage_launch_metadata while
+ * its local or cached host source is valid. The platform owns that snapshot and
+ * publishes it on the ordered launch stream before the descriptor and entry.
  */
 extern "C" int publish_run_image_impl(Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
@@ -1116,12 +1142,14 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
             int32_t detail = host_header.sched_stall_detail.load(std::memory_order_acquire);
             LOG_ERROR(
                 "scheduler timeout sub_class=%s (detail=%d) completed=%d/%d running=%d ready=%d waiting=%d "
+                "async_wait=%d "
                 "orch_done=%d stuck_task_id=0x%" PRIx64 " stuck_core=%d",
                 stall_detail_name(detail), detail, host_header.sched_stall_completed.load(std::memory_order_relaxed),
                 host_header.sched_stall_total.load(std::memory_order_relaxed),
                 host_header.sched_stall_cnt_running.load(std::memory_order_relaxed),
                 host_header.sched_stall_cnt_ready.load(std::memory_order_relaxed),
                 host_header.sched_stall_cnt_waiting.load(std::memory_order_relaxed),
+                host_header.sched_stall_cnt_async_wait.load(std::memory_order_relaxed),
                 host_header.sched_stall_orch_done.load(std::memory_order_relaxed),
                 TaskId::to_uint64(host_header.sched_stall_task_id.load(std::memory_order_relaxed)),
                 host_header.sched_stall_core.load(std::memory_order_relaxed)

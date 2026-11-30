@@ -93,6 +93,15 @@ Runtime binaries (host `.so`, aicpu `.so`, aicore `.o`) are pre-built during `pi
 
 Persistent cmake build directories under `build/cache/` enable incremental compilation — only changed files are recompiled.
 
+Runtime cache validity follows source contents and the pinned PTO-ISA version,
+not Git history. Documentation-only commits and unchanged exported snapshots
+preserve the cache. Normal source edits retain CMake incrementality; depfiles
+select the objects to rebuild. Backdated or removed inputs, replacements of the
+compiler/linker executables, pin changes, and missing or malformed input
+provenance trigger a conservative clean rebuild. Source-file content checks
+also detect edits that preserve modification times. This does not provide
+cross-worktree object reuse.
+
 **Architecture note:** binaries are built separately for each architecture and
 backend. The onboard AICore targets are `dav-c220-cube/vec` for a2a3 and
 `dav-c310-cube/vec` for a5, so their artifacts are not interchangeable.
@@ -107,8 +116,11 @@ use `build_package_sim` for simulation only. Build availability does not imply
 that the host has both kinds of NPU.
 Toolchain detection (`build_runtimes.py`):
 
-- **sim** (a2a3sim, a5sim): requires `gcc` + `g++` in `PATH`
+- **sim** (a2a3sim, a5sim, wsesim): requires `gcc` + `g++` in `PATH`
 - **onboard** (a2a3, a5): requires `ccec` in `PATH` + cross-compiler under `ASCEND_HOME_PATH`
+
+Platform documentation: [A2/A3](../src/a2a3/docs/platform.md),
+[A5](../src/a5/docs/platform.md), [WSE](../src/wse/docs/README.md).
 
 ### User code (per-example)
 
@@ -201,10 +213,10 @@ This builds the nanobind `_task_interface` extension **and** pre-builds runtime 
 
 `_task_interface` records the commit it was compiled from, and
 `simpler.task_interface` compares it against the working tree at import,
-raising when they differ. It is git-based for the same reason
-`RuntimeBuilder._build_cache_stamp` is — mtimes do not survive a branch switch —
-and deliberately keyed on the whole HEAD rather than on the binding sources
-alone: a root `CMakeLists.txt`, `pyproject.toml` or nanobind change alters the
+raising when they differ. It is git-based because mtimes do not survive a
+branch switch, and is deliberately keyed on the whole HEAD rather than on the
+binding sources alone: a root `CMakeLists.txt`, `pyproject.toml` or nanobind
+change alters the
 extension without touching `python/bindings/`, and under-detecting here means
 silently wrong values. The cost of over-detecting is one ~20 s reinstall, and
 120 of the last 200 commits touched the ABI surface anyway — so most of those

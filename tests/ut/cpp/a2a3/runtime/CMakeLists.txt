@@ -29,10 +29,22 @@ a2a3_runtime_case(test_scheduler_retirement.cpp NO_OBJS
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_retirement_gc_link_option}
     TIMEOUT 20)
+target_compile_definitions(test_a2a3_tmr_scheduler_retirement PRIVATE SIMPLER_TEST_EPOCH_RETIREMENT=1)
 target_sources(test_a2a3_tmr_scheduler_retirement PRIVATE
     ${A2A3_RUNTIME_DIR}/shared/runtime.cpp)
+target_include_directories(test_a2a3_hbg_scheduler_retirement PRIVATE
+    ${SIMPLER_SRC}/a2a3/runtime/host_build_graph)
 target_sources(test_a2a3_hbg_scheduler_retirement PRIVATE
-    ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
+    ${HBG_COMMON_SHARED_DIR}/runtime.cpp
+    ${HBG_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+    ${HBG_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+    ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
+    ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
+    ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
+    ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
+    ${SIMPLER_SRC}/common/platform/shared/aicpu/platform_entry_args.cpp
+    ${SIMPLER_SRC}/common/platform/sim/aicpu/platform_aicpu_affinity.cpp
+    ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp)
 
 # NO_OBJS: this case compiles platform/shared/aicpu/platform_regs.cpp, and the
 # runtime object libraries carry support/platform_regs_stub.cpp, which defines the
@@ -56,9 +68,16 @@ hbg_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
              ${RETIREMENT_SOURCES}
     INCLUDES ${RETIREMENT_INCLUDES})
 tmr_case(test_aicore_retirement.cpp ARCHS a2a3 NO_OBJS TIMEOUT 20
+    DEFINES SIMPLER_TEST_EPOCH_RETIREMENT=1
     SOURCES  ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/aicore/aicore_executor.cpp
              ${RETIREMENT_SOURCES}
     INCLUDES ${RETIREMENT_INCLUDES})
+
+# Observe the real executor's polling branch without adding product test hooks.
+# GNU ld wrapping is available on the Linux CPU-test runners.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_a2a3_tmr_aicore_retirement PRIVATE -Wl,--wrap=sched_yield -Wl,--wrap=_Z16reg_load_acquirePVKj)
+endif()
 
 simpler_ut_glob_cases(a2a3_runtime_case)
 

@@ -27,8 +27,8 @@ from simpler.task_interface import ExecutionContextRefused
 from simpler.worker import Worker, _Lifecycle
 
 _ROOT = Path(__file__).resolve().parents[3]
-_CONSUMER = _ROOT / "examples/workers/l2/framework_eager/preflight_recovery.py"
-_ST = _ROOT / "tests/st/worker/framework_eager/test_preflight_recovery.py"
+_CONSUMER = _ROOT / "examples/workers/l2/framework_kernel/preflight_recovery.py"
+_ST = _ROOT / "tests/st/worker/framework_kernel/test_preflight_recovery.py"
 
 
 def _load(path, name):
@@ -205,6 +205,7 @@ def transport(consumer, monkeypatch):
     )
     worker._lifecycle = _Lifecycle.READY
     monkeypatch.setattr(worker, "_resolve_handle", lambda *args, **kwargs: SimpleNamespace(slot_id=3))
+    monkeypatch.setattr(worker, "_resolve_handle_locked", lambda *args, **kwargs: SimpleNamespace(slot_id=3))
     monkeypatch.setattr(worker, "register", lambda spec: object())
     monkeypatch.setattr(worker, "init", lambda **kwargs: None)
 

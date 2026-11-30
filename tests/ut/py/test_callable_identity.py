@@ -597,6 +597,11 @@ def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypa
 
         # Eager init() forks the local L3 child and starts the C++ scheduler, so
         # the mock must satisfy the register/init/orchestrator surface.
+        def _map_mailbox(self, fd, extent):
+            shm = next(shm for shm in worker._next_level_shms if shm._fd == fd)
+            assert worker_mod._mailbox_extent(shm) == extent
+            return worker_mod._mailbox_addr(shm)
+
         def add_sub_worker(self, *args):
             pass
 
@@ -616,6 +621,9 @@ def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypa
 
         def get_orchestrator(self):
             return None
+
+        def check_control_payloads_retired(self):
+            pass
 
         def close(self):
             self.closed = True
@@ -2484,6 +2492,9 @@ def test_partial_init_failure_cleans_open_remote_session(monkeypatch):
         def add_remote_l3_socket(self, *args):
             self.added.append(args)
 
+        def check_control_payloads_retired(self):
+            pass
+
         def close(self):
             self.closed = True
 
@@ -2532,6 +2543,9 @@ def test_partial_init_failure_closes_unregistered_open_remote_session(monkeypatc
 
         def add_remote_l3_socket(self, *args):
             raise RuntimeError("remote socket register failed")
+
+        def check_control_payloads_retired(self):
+            pass
 
         def close(self):
             self.closed = True
@@ -2797,6 +2811,9 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
 
         def remote_free(self, worker_id, buffer_id, generation):
             self.calls.append(("free", worker_id, buffer_id, generation))
+
+        def check_control_payloads_retired(self):
+            pass
 
         def close(self):
             self.calls.append(("close",))

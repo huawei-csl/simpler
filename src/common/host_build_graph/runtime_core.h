@@ -38,8 +38,10 @@
 
 #include "utils/device_arena.h"
 #include "host_build_graph/shared_memory.h"
-#include "scheduler/scheduler.h"
-#include "aicore_completion_mailbox.h"
+#include "host_build_graph/shared_arena_layout.h"
+
+struct SchedulerState;
+struct AICoreCompletionMailbox;
 
 // =============================================================================
 // Runtime Context
@@ -91,7 +93,7 @@ struct RuntimeArenaLayout {
     // therefore not known when this layout is built. bind grows the device region
     // to cover it once orchestration ends.
     //
-    // The copied zone is padded to a CHIP_ALIGN_SIZE boundary, so that tail begins
+    // Both ends of the copied zone are CHIP_ALIGN_SIZE aligned, so that tail begins
     // exactly at off_copied_end: the copied zone and the shared-memory image are
     // adjacent on the device and travel as one copy.
     //
@@ -114,8 +116,9 @@ struct RuntimeArenaLayout {
 /**
  * Runtime context
  *
- * Contains all state for orchestration and scheduling.
- * In simulated mode, runs in single process with shared address space.
+ * A2A3/WSE publish this context with their full runtime arena. A5 uses a
+ * host-local instance during orchestration; its device starts from the compact
+ * task image and the independent resident scheduler bootstrap.
  */
 struct RuntimeContext {
     // Components
@@ -146,7 +149,7 @@ struct RuntimeContext {
     RuntimeArenaLayout prebuilt_layout;
 };
 
-// bind copies this header to the device as one contiguous range, so every byte
+// Full-arena binds copy this header to the device as one range, so every byte
 // of it has to survive a memcpy with no fix-up. That rules out an owning or
 // otherwise non-trivial member — the orchestrator's scratch is reached through
 // a pointer for exactly this reason.
@@ -166,6 +169,15 @@ static_assert(
  * commits/attaches the arena before Phase 2/3.
  */
 RuntimeArenaLayout runtime_reserve_layout(DeviceArena &arena, uint64_t task_capacity);
+
+/**
+ * Phase 1 with the run's reachable scheduler-queue populations. A run whose
+ * graph is already known supplies them so the arena holds queue slots sized to
+ * the graph; the task-capacity form above reserves the capacity limits and is
+ * for callers without a graph.
+ */
+RuntimeArenaLayout
+runtime_reserve_layout(DeviceArena &arena, uint64_t task_capacity, const ReadyQueueCapacities &ready_queue_capacities);
 
 /**
  * Phase 2 — write the data half of the runtime arena: standalone fields,

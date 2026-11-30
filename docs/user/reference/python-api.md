@@ -51,7 +51,7 @@ else raises. Remote-worker and remote-memory calls require `level >= 4`.
 | Method | Notes |
 | ------ | ----- |
 | `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
-| `unregister(handle_or_slot)` | Releases a registration |
+| `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
 | `add_worker(worker) -> int` | Attaches a child worker; returns its id |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
 | `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
@@ -86,18 +86,22 @@ rejects implicit tensor H2D. Keep external allocations, context and stream alive
 through retirement. Successful submit has already enqueued both kernels and the
 caller exit dependency, so work appended to that caller stream is ordered after
 the operator. Caller synchronization can establish device results; `RunHandle.wait`
-still performs runtime retirement. Capture is rejected before run/source state is
-published. Borrowed close does not reset the caller device or destroy its stream.
+still performs runtime retirement. Graph recording uses the native framework
+queue interface below; ordinary RunHandle retirement does not establish a
+graph's last-use boundary. Borrowed close does not reset the caller device or destroy its stream.
 
 Frameworks with a separate host emission queue must place the submission in
 that queue's callback; passing a stream integer alone does not order a Python
 call against framework work still waiting for host emission. The optional
-[A3 framework eager reference](../../../examples/workers/l2/framework_eager/README.md)
+[framework Kernel reference](../../../examples/workers/l2/framework_kernel/README.md)
 uses the same public Worker for TMR and HBG, preserves frame/storage owners and
 uses the final framework completion boundary before runtime retirement. It
 demonstrates ordering, not overlapping execution: native admission, predecessor
 retirement and capacity backpressure can still wait. It
-requires matching torch/torch_npu/CANN and does not enable capture submission.
+requires matching torch/torch_npu/CANN. Its graph consumer uses the same
+`Worker.prepare_submission` token and native queue bridge, retaining the original
+run until graph destruction and checked cleanup. See the
+[common execution contract](../../design/native-capture-common-contract.md).
 
 ### Memory
 
@@ -109,6 +113,9 @@ requires matching torch/torch_npu/CANN and does not enable capture submission.
 | `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
+| `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
+| `release_buffer(buffer)` | Release Worker-owned storage after accepted uses retire. For a mapped Host Buffer, this also releases its cached registration |
+| `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
 | `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` / `remote_export` / `remote_import` / `remote_release_import` | L4 only |
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
@@ -116,6 +123,18 @@ dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior v
 allocation; it is a different canonical identity that names no allocation at all, and is refused.
 Both offsets are bounded together with the length against the *registered* extent, so an offset
 cannot walk a legal-looking length past the end.
+
+For direct A3/A5 L2 Workers with an owned device context, use
+`args.add_tensor(tensor, transfer=TensorTransfer.MAP)` to let the device access
+a Worker-owned Host Buffer without staging a copy. The Tensor keeps its HOST
+descriptor. Each accepted call retains its use until completion or proven
+cancellation. Borrowed contexts and graph capture do not accept Host MAP. See
+[Buffer ABI](../../buffer-abi.md) for transfer defaults and release behavior.
+
+For local A3/A5 TMR L3 Workers, set MAP on the child task arguments inside the
+callback. Each consuming child prepares or reuses its own mapping of the
+Worker-owned Host Buffer. See the [L3 shared-table contract](../../design/a5-host-ddr.md#l3-shared-tables)
+for backing lifetime and release behavior.
 
 ### Execution
 
@@ -177,11 +196,17 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `submit_next_level(callable_handle, args, config=None, *, worker: int) -> TaskHandle` | Hands a callable to one exact NEXT_LEVEL child and returns an opaque handle for explicit task dependencies |
 | `submit_next_level_group(callable_handle, args_list, config=None, *, workers: list[int]) -> TaskHandle` | Submits one group DAG node and returns its opaque handle |
 | `submit_sub(callable_handle, args=None)` | Schedules a registered host-side Python callable |
-| `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
-| `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False)` | Reuse the same live handle after full configuration validation, or create it |
+| `allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | L3/L4 creation returning `CommDomainHandle`; legacy L3 `workers=` and chip-id indexing remain supported |
+| `get_or_allocate_domain(*, name, members, window_size, buffers=(), retain_after_run=False, memory_source=AddressSpace.DEVICE)` | Reuse the same live handle after full configuration validation, or create it |
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
-| `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging before task submission; L3 requires declared slices |
+| `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Delegates allocation to the owning Worker; target chip memory is named by the returned handle |
+
+Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
+Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
+slices with `domain.buffer_range(name)`. Both allocation methods accept a synchronous
+`initializer(domain)` for new Host domains. See [A5 Host-source domains](../../a5-host-comm-domain.md)
+and [A2/A3 Host-source windows](../../comm-domain.md#a2a3-host-source-windows).
 
 `domain.member(rank).buffers[name].tensor(...)` has the same L3/L4 semantics and routes to its owning chip.
 `domain.ref` is immutable across nodes; `local_context(rank)` requires a local mapping.
@@ -251,18 +276,28 @@ Add tensors **in signature order**, before any scalars. Use `INPUT` for an
 input, `OUTPUT_EXISTING` for a caller-allocated output, and `INOUT` for an
 input/output view. `DataType` carries the element types.
 
-### Eager workspace capacity
+### Invocation workspace capacity
 
-Owned and borrowed direct-L2 calls reuse internal arena capacity and grow it
-when a later invocation needs more storage. An empty first HBG call does not
-require a nonempty warmup or a new Worker before submitting a larger graph.
-A failed replacement allocation preserves the existing arena addresses and
-capacities; public submission errors retain their existing cleanup requirements.
+HBG separates its fixed-capacity GM heap from its growable execution arena.
+`runtime_env.ring_heap[0]` selects the heap capacity; zero selects 256 MiB.
+The first successful allocation fixes the heap capacity and address for that
+context. Later calls must request the same capacity, and preparation rejects a
+graph whose heap requirement exceeds it. Configure sufficient capacity before
+the first allocation; increasing it later requires a new context.
 
-Each native run retains its bank through retirement. Concurrent HBG preparation
-uses a different bank, while shared-bank runtimes require compatible storage
-before preparing ahead of an executing run. This does not make capture/replay
-supported: captured graphs require their own address-retention contract.
+The execution arena can grow when a later graph needs more storage. An empty
+first HBG call does not require a nonempty warmup before submitting a larger
+graph within the configured heap capacity. Failed replacement allocation
+preserves committed storage, and retained runs keep the backing they reference.
+Public submission errors retain their existing cleanup requirements.
+
+Ordered HBG runs in one context share heap and writable execution storage while
+retaining their own initial images. Concurrent Host preparation does not grant
+independent device scratch: launches and recorded replays must be ordered before
+reusing shared contents. Other runtimes follow their declared resource contracts.
+A recorded run retains its prepared backing through the graph's last use;
+ordinary retirement alone cannot establish that boundary. See the
+[resource lifetime contract](../../design/native-hbg-prepared-lifetime.md).
 
 ### Borrowed device storage
 
@@ -339,6 +374,71 @@ the runtime's own. See
 [host trace markers](../../dfx/host-trace.md#emitting-your-own-spans-with-simplertrace)
 for what the namespace guarantees in each view, the cost of one attempt, and how
 to read the records back.
+
+## Native framework queue submission
+
+`Worker.prepare_submission(callable, args, config, caller_stream=address,
+keepalive=(...))` prepares a direct L2 invocation without launching it or waiting
+for lane capacity. It snapshots arguments/configuration, including readonly HOST/NONE control
+contents, and reserves the callable
+and referenced Simpler buffers. Pass external tensor and stream owners in
+`keepalive`; raw addresses do not retain storage. The framework adapter uses the
+same token for ordinary submission and graph recording. For a graph it registers
+the model-destruction notice before enqueue, retains the original run through
+all replays, and releases owners only after checked native cleanup. L3 Python
+orchestration is outside this interface.
+
+The returned `PreparedSubmission` supports the usual `RunHandle.wait()` and
+`done` property. On the Python thread, pass `ticket.native_handle` to your native adapter.
+The capsule is named `simpler.NativeSubmission`. The adapter and extension must
+be rebuilt together; there is no independent ABI version negotiation. Its header is
+`src/common/worker/native_submission.h`. Resolve the include directory with
+`from simpler_setup.environment import PROJECT_ROOT`, then
+`PROJECT_ROOT / "src/common/worker"`. This selects the repository in an editable
+install and `simpler_setup/_assets/src/common/worker` in a wheel install.
+The adapter retains a
+`NativeSubmissionRef` before returning to Python and captures only that native
+reference in its framework queue callback. Calling its `submit()` uses the
+existing chip lane admission and caller-stream entry/exit ordering. Retain,
+submit and release require no Python calls or GIL. Native submit errors must be
+reported through the adapter's error channel before consumers use outputs.
+
+Tokens are one-shot. If enqueue fails, `ticket.cancel()` retires a token that has
+not started native submission; it returns false once the token is consumed or
+already cancelled. A true result confirms cancellation, not successful cleanup:
+check `safe_to_release` before dropping owners. If cancellation raises, keep
+tracking the ticket; the exception does not prove that it remains unconsumed.
+A cancelled or consumed token rejects later submission. `ticket.wait()` or
+`Worker.close()` retires Python owners after completion. An unsubmitted,
+uncancelled token can make close time out; cancel it and retry close. Keep every
+pending ticket in the adapter's tracking collection: dropping its last accessible
+Python reference does not cancel it, and there is no public lookup API to recover
+that ticket for cancellation. If it is never consumed, close cannot drain it.
+Unknown completion errors conservatively retain owners.
+
+`ticket.safe_to_release` reports whether this invocation's external owner uses
+have been discharged by existing cleanup. It is false before retirement and on
+timeout or unknown completion. It can become true even when `wait()` raises an
+execution error whose cleanup is proven; the original error remains observable.
+A successful owner-close recovery can also discharge previously unknown uses.
+An unclassified native submission failure without a returned run supplies no
+cleanup proof and may require successful Worker close before owners can be
+released. This differs from a proven pre-launch refusal or a failed run whose
+cleanup is already complete; do not treat all failures as requiring a new Worker.
+Do not use `done` or error message text as release evidence. The adapter should
+periodically retire completed tickets with bounded observation and retain any
+that cannot yet be safely retired. An enqueue exception may occur after the
+callback starts: check `cancel()` and keep tracking the ticket if it returns false.
+
+The last callable registration cannot be unregistered while a prepared token or
+ordinary L2 run still retains its use. A refusal preserves the registration for
+retry after retirement; physical completion alone does not retire the Python use.
+
+Keep the interpreter alive
+until queued callbacks and Worker cleanup finish; tokens cannot cross a fork.
+
+See the [native queue example](../../../examples/workers/l2/framework_kernel/native_submission.py)
+for real framework producer/kernel/consumer ordering and cancellation handling.
 
 ## `simpler_setup`
 

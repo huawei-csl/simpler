@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "common/module_thread_value.h"
 #include "host_build_graph/host/graph_submit.h"
 
 #include <stdint.h>
@@ -55,19 +56,32 @@ GraphHostState *graph_state_from(OrchestratorState *orch) {
     return orch == nullptr ? nullptr : static_cast<GraphHostState *>(orch->graph_host_state);
 }
 
-// The in-flight entry this thread is recording into, bound by graph_prepare and
-// cleared by graph_end / graph_abort.
-thread_local GraphInflightRecording *g_active_graph_entry = nullptr;
-thread_local GraphRecording *g_active_graph_recording = nullptr;
-// The recording a thread holds belongs to one GraphHostState. Recording into it
-// from a different orchestrator would silently mix two graphs, so the owner is
-// part of the thread-local identity rather than implied by it.
-thread_local GraphHostState *g_active_graph_owner = nullptr;
+// Borrowed identity for the recording currently bound on this thread. Storage
+// belongs to a worker scope or an in-flight fallback lease, never to TLS.
+struct ActiveGraphRecording {
+    GraphInflightRecording *entry{nullptr};
+    GraphRecording *recording{nullptr};
+    GraphHostState *owner{nullptr};
+};
+simpler::ModuleThreadValue<ActiveGraphRecording> active_graph_selector;
+ActiveGraphRecording active_graph() { return active_graph_selector.get(); }
 
 // Drop this thread's recording's view of an in-flight entry's boundary. Called where a
 // recording ends, because the entry does not outlive graph_commit while the storage does.
 void unbind_recorder_boundary() {
-    if (g_active_graph_recording != nullptr) g_active_graph_recording->boundary = nullptr;
+    if (active_graph().recording != nullptr) active_graph().recording->boundary = nullptr;
+}
+
+void recycle_fallback_scratch(GraphHostState &state, GraphInflightRecording &entry) {
+    if (!entry.fallback_scratch) return;
+    entry.fallback_scratch->boundary = nullptr;
+    for (auto &cached : state.fallback_scratch_cache) {
+        if (!cached) {
+            cached = std::move(entry.fallback_scratch);
+            return;
+        }
+    }
+    entry.fallback_scratch.reset();
 }
 
 // Bind this thread's storage to one in-flight entry and empty it. Returns false when the
@@ -107,8 +121,8 @@ bool graph_recording_reset(GraphRecording &recording, const GraphInflightRecordi
 
 GraphRecording *active_graph_recording(OrchestratorState *orch) {
     GraphHostState *state = graph_state_from(orch);
-    if (state == nullptr || state != g_active_graph_owner) return nullptr;
-    return g_active_graph_recording;
+    if (state == nullptr || state != active_graph().owner) return nullptr;
+    return active_graph().recording;
 }
 
 namespace {
@@ -135,8 +149,7 @@ bool graph_require_boundary_match(
     OrchestratorState *orch, BoundaryExpectation origin, int32_t expected_tensor_count, int32_t expected_scalar_count,
     const GraphBoundaryTensorMatch *expected_tensors, const GraphTaskArgs &args
 ) {
-    if (args.scalar_count() != expected_scalar_count || args.explicit_dep_count() != 0 ||
-        args.tensor_count() != expected_tensor_count) {
+    if (args.scalar_count() != expected_scalar_count || args.tensor_count() != expected_tensor_count) {
         orch->report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
             "[GraphExecution] %s boundary contract mismatch: tensors=%d/%d scalars=%d/%d explicit_deps=%u",
@@ -223,7 +236,7 @@ void graph_reset_outer_payload(TaskPayload &payload) {
 
 bool graph_submit_outer(
     OrchestratorState *orch, GraphHostState *state, uint64_t graph_key, int32_t owned_heap, bool defer_heap,
-    const GraphTaskArgs &args, TaskId *submitted_id
+    const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
     always_assert(orch->scope_stack_top >= 0 && "Cannot submit Graph outside a scope");
     auto &allocator = orch->task_allocator;
@@ -273,8 +286,12 @@ bool graph_submit_outer(
     pending.graph_key = graph_key;
     pending.deferred_heap = defer_heap;
 
+    // Explicit predecessors belong to this invocation's outer shell. They are
+    // consumed now, like ordinary task dependencies, and never become edges or
+    // identity fields of the immutable recorded body.
     DepInputs boundary_inputs{
-        args.tensor_count(), args.tensor_data(), args.tag_data(), 0, nullptr,
+        args.tensor_count(),       args.tensor_data(), args.tag_data(), static_cast<int32_t>(args.explicit_dep_count()),
+        args.explicit_deps_data(),
     };
     const int32_t tensormap_needed = count_registrable_outputs(boundary_inputs, orch->in_manual_scope());
     if (tensormap_needed > 0 && !ensure_tensormap_capacity(orch, tensormap_needed)) return false;
@@ -362,6 +379,14 @@ bool graph_submit_outer(
             task_id, orch->in_manual_scope(), /*early_dispatch=*/false, kernel_ids_capture.data(),
             slot.logical_block_num, args.tensor_count(), args.tensor_data(), args.tag_data()
         );
+    }
+    if (!append_explicit_fanins_or_fail(
+            *orch, task_id, boundary_inputs, fanin_slots, payload.fanin_count, capture_dep_graph
+        )) {
+        if (capture_dep_graph) dep_gen_host_graph_end_task();
+        return false;
+    }
+    if (capture_dep_graph) {
         const bool ok =
             compute_task_fanin(boundary_inputs, orch->tensor_map, orch->in_manual_scope(), emit, DepGraphAnnotate{});
         // The task's last capture point, so the entry closes whether or not the
@@ -405,6 +430,7 @@ bool graph_submit_outer(
     }
 
     pending.outer_slot = &slot;
+    pending.calendar_hint = calendar_hint;
     state->pending_uploads.push_back(pending);
     if (submitted_id != nullptr) *submitted_id = task_id;
 #if SIMPLER_DFX
@@ -414,25 +440,24 @@ bool graph_submit_outer(
 }
 
 bool graph_submit_definition(
-    OrchestratorState *orch, GraphHostState *state, const GraphDefinition *definition,
-    const GraphDefinitionRecord &record, const GraphTaskArgs &args, TaskId *submitted_id
+    OrchestratorState *orch, GraphHostState *state, const Graph *definition, const GraphCacheRecord &record,
+    const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
-    // A published Definition is this process's own product: a null one, a zero-byte
-    // execution image, or a heap total that overflows cannot come from a recording this
-    // runtime completed.
+    // A published Definition is immutable and has a cached runtime-owned
+    // invocation budget. Native argument backing can legitimately be empty.
     always_assert(definition != nullptr && "a cached Definition record carries a Definition");
-    always_assert(definition->execution_storage_bytes != 0 && "a published Definition has an execution image");
-    always_assert(
-        definition->required_heap <= UINT64_MAX - definition->execution_storage_bytes &&
-        "a published Definition's heap total does not overflow"
-    );
+    const uint64_t execution_bytes = record.invocation_storage_bytes;
+    if (execution_bytes > UINT64_MAX - definition->required_heap) {
+        orch->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid Graph execution storage");
+        return false;
+    }
     if (!graph_require_boundary_match(
             orch, BoundaryExpectation::CachedDefinition, definition->boundary_tensor_count,
             definition->boundary_scalar_count, record.boundary_match_info.tensors.data(), args
         )) {
         return false;
     }
-    const uint64_t owned_heap = definition->required_heap + definition->execution_storage_bytes;
+    const uint64_t owned_heap = definition->required_heap + execution_bytes;
     if (owned_heap > static_cast<uint64_t>(INT32_MAX)) {
         orch->report_fatal(
             SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
@@ -442,30 +467,32 @@ bool graph_submit_definition(
         return false;
     }
     return graph_submit_outer(
-        orch, state, definition->graph_key, static_cast<int32_t>(owned_heap), false, args, submitted_id
+        orch, state, definition->graph_key, static_cast<int32_t>(owned_heap), false, args, calendar_hint, submitted_id
     );
 }
 
 bool graph_submit_pending_definition(
-    OrchestratorState *orch, GraphHostState *state, uint64_t graph_key, const GraphTaskArgs &args, TaskId *submitted_id
+    OrchestratorState *orch, GraphHostState *state, uint64_t graph_key, const GraphTaskArgs &args,
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
-    return graph_submit_outer(orch, state, graph_key, 0, true, args, submitted_id);
+    return graph_submit_outer(orch, state, graph_key, 0, true, args, calendar_hint, submitted_id);
 }
 
 bool graph_finalize_pending_submissions(OrchestratorState *orch, GraphHostState *state, uint64_t *failed_key) {
     for (GraphPendingUpload &pending : state->pending_uploads) {
         if (!pending.deferred_heap) continue;
         auto definition_it = state->definitions.find(pending.graph_key);
-        const GraphDefinition *definition = definition_it == state->definitions.end() ?
-                                                nullptr :
-                                                graph_record_definition(*state, definition_it->second);
-        if (definition == nullptr || definition->execution_storage_bytes == 0 ||
-            definition->required_heap > UINT64_MAX - definition->execution_storage_bytes ||
+        const Graph *definition = definition_it == state->definitions.end() ?
+                                      nullptr :
+                                      graph_record_definition(*state, definition_it->second);
+        const uint64_t execution_bytes =
+            definition_it == state->definitions.end() ? 0 : definition_it->second.invocation_storage_bytes;
+        if (definition == nullptr || execution_bytes > UINT64_MAX - definition->required_heap ||
             pending.outer_slot == nullptr || pending.outer_slot->task_kind != TaskKind::GRAPH) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
         }
-        const uint64_t owned_heap = definition->required_heap + definition->execution_storage_bytes;
+        const uint64_t owned_heap = definition->required_heap + execution_bytes;
         if (owned_heap > static_cast<uint64_t>(INT32_MAX)) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
@@ -777,31 +804,35 @@ TaskOutputTensors graph_record_submit_sub_task(
     // nothing that scans the recorded tasks can see the task being built.
     recording.task_count = task_index + 1;
     ORCH_PHASE_END_WITH_INDEX(
-        HostPhaseKind::OrchRecordSubTask, TaskId::to_uint64(task_id), g_active_graph_entry->submit_idx
+        HostPhaseKind::OrchRecordSubTask, TaskId::to_uint64(task_id), active_graph().entry->submit_idx
     );
     return result;
 }
 
-GraphScopeResult OrchestratorState::graph_begin(uint64_t graph_key, const GraphTaskArgs &args) {
+GraphScopeResult OrchestratorState::graph_begin(
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+) {
     if (!require_device_arguments(this, args)) {
         GraphScopeResult rejected;
         rejected.has_error = true;
         return rejected;
     }
-    ORCH_PHASE_START_SPANNING(g_active_graph_entry != nullptr ? g_active_graph_entry->submit_idx : g_orch_submit_idx);
-    const GraphScopeResult result = graph_begin_inner(graph_key, args);
+    ORCH_PHASE_START_SPANNING(active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx);
+    const GraphScopeResult result = graph_begin_inner(graph_key, args, calendar_hint);
     ORCH_PHASE_END_SPANNING(HostPhaseKind::OrchGraphBegin, graph_key);
     return result;
 }
 
-GraphScopeResult OrchestratorState::graph_begin_inner(uint64_t graph_key, const GraphTaskArgs &args) {
+GraphScopeResult OrchestratorState::graph_begin_inner(
+    uint64_t graph_key, const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+) {
     auto *orch = this;
     GraphScopeResult result;
     GraphHostState *state = graph_state_from(orch);
     // Every orchestrator this runtime builds carries a Graph host state; reaching here
     // without one means the orchestrator was not the one this call belongs to.
     always_assert(state != nullptr && "an HBG orchestrator owns a Graph host state");
-    if (!rt_graph_args_cacheable(args) || args.explicit_dep_count() != 0) {
+    if (!rt_graph_args_cacheable(args)) {
         orch->report_fatal(
             SIMPLER_ERROR_INVALID_ARGS, __FUNCTION__,
             "[GraphExecution] boundary cannot open a Graph: tensors=%d scalars=%d explicit_deps=%u error=%d",
@@ -830,7 +861,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(uint64_t graph_key, const 
         ORCH_PHASE_START();
         if (graph_submit_definition(
                 orch, state, graph_record_definition(*state, definition_it->second), definition_it->second, args,
-                &submitted
+                calendar_hint, &submitted
             )) {
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
@@ -872,7 +903,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(uint64_t graph_key, const 
         }
         TaskId submitted = TaskId::invalid();
         ORCH_PHASE_START();
-        if (graph_submit_pending_definition(orch, state, graph_key, args, &submitted)) {
+        if (graph_submit_pending_definition(orch, state, graph_key, args, calendar_hint, &submitted)) {
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
 #if SIMPLER_DFX
@@ -977,7 +1008,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(uint64_t graph_key, const 
 
     TaskId submitted = TaskId::invalid();
     ORCH_PHASE_START();
-    if (graph_submit_pending_definition(orch, state, graph_key, args, &submitted)) {
+    if (graph_submit_pending_definition(orch, state, graph_key, args, calendar_hint, &submitted)) {
         result.recording = true;
         result.recording_handle = entry_ptr;
         result.params = &entry_ptr->boundary.params;
@@ -1005,7 +1036,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(uint64_t graph_key, const 
 // against it.
 bool OrchestratorState::graph_prepare(void *recording_handle, const GraphTaskArgs &) {
     GraphHostState *state = graph_state_from(this);
-    if (state == nullptr || recording_handle == nullptr || g_active_graph_recording != nullptr) return false;
+    if (state == nullptr || recording_handle == nullptr || active_graph().recording != nullptr) return false;
     auto *entry = static_cast<GraphInflightRecording *>(recording_handle);
     // graph_begin published this entry before the private job was enqueued, and
     // the entry's address is stable for as long as the recording lives, so the
@@ -1018,18 +1049,28 @@ bool OrchestratorState::graph_prepare(void *recording_handle, const GraphTaskArg
     if (entry->status() != GraphRecordingStatus::RECORDING) {
         return false;
     }
-    // This thread's own storage, emptied rather than allocated -- see
-    // recorder_recording(). Failure is reachable only on this thread's first recording,
-    // where the hazard map is stood up; the caller then aborts the recording, and the
-    // outer shell it already submitted replays nothing.
-    GraphRecording &recording = recorder_recording();
+    GraphRecording *scratch = recorder_recording();
+    if (scratch == nullptr) {
+        std::scoped_lock lock(state->recording_mutex);
+        for (auto &cached : state->fallback_scratch_cache) {
+            if (cached) {
+                entry->fallback_scratch = std::move(cached);
+                break;
+            }
+        }
+        if (!entry->fallback_scratch) entry->fallback_scratch = std::make_unique<GraphRecording>();
+        scratch = entry->fallback_scratch.get();
+    }
+    GraphRecording &recording = *scratch;
     if (!graph_recording_reset(recording, *entry)) {
         LOG_WARN("%s", "[GraphExecution] recording hazard map allocation failed; recording abandoned");
         return false;
     }
-    g_active_graph_entry = entry;
-    g_active_graph_recording = &recording;
-    g_active_graph_owner = state;
+    if (const int error = active_graph_selector.try_set({entry, &recording, state})) {
+        recording.boundary = nullptr;
+        LOG_WARN("[GraphExecution] recording TLS binding failed: %d", error);
+        return false;
+    }
     return true;
 }
 
@@ -1037,20 +1078,30 @@ void OrchestratorState::graph_abort(void *recording_handle) {
     GraphHostState *state = graph_state_from(this);
     auto *entry = static_cast<GraphInflightRecording *>(recording_handle);
     if (state == nullptr || entry == nullptr) return;
-    {
-        std::scoped_lock lock(state->recording_mutex);
-        entry->set_status(GraphRecordingStatus::FAILED);
+    std::scoped_lock lock(state->recording_mutex);
+    // A failed graph_end can already have retired the handle. Match addresses
+    // before dereferencing it, and never clear another owner's active binding.
+    const ActiveGraphRecording active = active_graph();
+    const bool mine = active.owner == state && active.entry == entry;
+    bool found = false;
+    for (const auto &item : state->inflight) {
+        if (item.second.get() == entry) {
+            found = true;
+            break;
+        }
     }
-    // The storage outlives the entry it was bound to, and graph_commit destroys the
-    // entries, so leaving the pointer behind parks a stale one in thread_local state for
-    // the rest of the process. The next graph_prepare rebinds before anything reads it,
-    // which is why this is hygiene rather than a fix -- but clearing it turns a dangling
-    // boundary into a null one, and null is the only state bound_boundary()'s assertion
-    // can catch a read outside a recording by.
-    unbind_recorder_boundary();
-    g_active_graph_entry = nullptr;
-    g_active_graph_recording = nullptr;
-    g_active_graph_owner = nullptr;
+    if (!found || entry->status() != GraphRecordingStatus::RECORDING) {
+        // The entry is gone or no longer recording, so its storage may already
+        // be recycled. Drop our stale selector without dereferencing it.
+        if (mine) active_graph_selector.restore({});
+        return;
+    }
+    if (mine) {
+        unbind_recorder_boundary();
+        active_graph_selector.restore({});
+    }
+    recycle_fallback_scratch(*state, *entry);
+    entry->set_status(GraphRecordingStatus::FAILED);
     state->recording_cv.notify_all();
 }
 
@@ -1058,19 +1109,18 @@ void OrchestratorState::graph_abort(void *recording_handle) {
 // thread finalizes the already-submitted outer Graph tasks in graph_commit.
 //
 // Retires the entry it bound on every path below that has one, so a caller never has
-// to pair a `false` return with an abort — and must not: graph_commit frees a drained
-// entry after releasing recording_mutex, so a second abort would take that mutex and
-// still touch freed memory.
+// to pair a `false` return with an abort. graph_commit may free a retired entry,
+// so the caller must stop using the handle once graph_end has returned.
 bool OrchestratorState::graph_end() {
     GraphHostState *state = graph_state_from(this);
     GraphRecording *recording = active_graph_recording(this);
-    GraphInflightRecording *entry = g_active_graph_entry;
+    GraphInflightRecording *entry = active_graph().entry;
     if (state == nullptr || recording == nullptr || entry == nullptr) return false;
 
     // A fatal latched anywhere in the run ends this pass with no Definition, but the
     // entry still has to leave RECORDING: graph_commit's drain blocks until every
     // in-flight entry has, and nothing else transitions this one. Returning early
-    // instead would park the entry — and this thread's recorder thread_locals — for
+    // instead would park the entry — and this thread's recorder selectors — for
     // the rest of the process, and hang the bind that is already failing.
     if (is_fatal()) {
         graph_abort(entry);
@@ -1078,12 +1128,12 @@ bool OrchestratorState::graph_end() {
     }
 
     ORCH_PHASE_START();
-    std::optional<GraphDefinition> layout = graph_layout_definition(*recording);
+    std::optional<Graph> layout = graph_layout_definition(*recording);
     // The claim is what decides where this thread writes, so it precedes the fill
     // and never moves the arena: a Definition the retained capacity cannot hold is
     // built in a buffer of its own and copied at upload instead, which keeps the
     // run correct while the next one's arena is sized for it.
-    GraphDefinitionRecord record;
+    GraphCacheRecord record;
     std::byte *image = nullptr;
     if (layout.has_value()) {
         record.bytes = layout->total_bytes;
@@ -1104,8 +1154,8 @@ bool OrchestratorState::graph_end() {
         record.boundary_match_info = recording->bound_boundary().match_info;
         ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildDefinition, recording->task_count, entry->submit_idx);
     }
-    const GraphDefinition *header = built ? graph_record_definition(*state, record) : nullptr;
-    if (header == nullptr) {
+    const Graph *header = built ? graph_record_definition(*state, record) : nullptr;
+    if (header == nullptr || !state->execution_storage_bytes(*header, &record.invocation_storage_bytes)) {
         debug_assert(false && "The recorded Graph contains a construct that Graph Execution does not support");
         LOG_WARN("%s", "[GraphExecution] asynchronous recording produced an unsupported Graph");
         graph_abort(entry);
@@ -1116,8 +1166,11 @@ bool OrchestratorState::graph_end() {
         header->task_count, header->total_bytes
     );
     bool ready = false;
+    unbind_recorder_boundary();
+    active_graph_selector.restore({});
     {
         std::scoped_lock lock(state->recording_mutex);
+        recycle_fallback_scratch(*state, *entry);
         if (entry->status() != GraphRecordingStatus::RECORDING || entry->graph_key != header->graph_key) {
             entry->set_status(GraphRecordingStatus::FAILED);
         } else {
@@ -1126,10 +1179,6 @@ bool OrchestratorState::graph_end() {
         }
         ready = entry->status() == GraphRecordingStatus::READY;
     }
-    unbind_recorder_boundary();
-    g_active_graph_entry = nullptr;
-    g_active_graph_recording = nullptr;
-    g_active_graph_owner = nullptr;
     state->recording_cv.notify_all();
     return ready;
 }
@@ -1137,7 +1186,7 @@ bool OrchestratorState::graph_end() {
 // Join every recording in flight and back-patch all deferred shells in submit
 // order. Orchestration completion is the only normal-path barrier.
 void OrchestratorState::graph_commit() {
-    ORCH_PHASE_START_SPANNING(g_active_graph_entry != nullptr ? g_active_graph_entry->submit_idx : g_orch_submit_idx);
+    ORCH_PHASE_START_SPANNING(active_graph().entry != nullptr ? active_graph().entry->submit_idx : g_orch_submit_idx);
     graph_commit_inner();
     ORCH_PHASE_END_SPANNING(HostPhaseKind::OrchGraphCommit, 0);
 }

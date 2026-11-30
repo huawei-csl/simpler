@@ -14,6 +14,7 @@
  * on SimDeviceRunnerBase; see device_runner_base.cpp.
  */
 
+#include "aicpu/native_invocation_entry.h"
 #include "device_runner.h"
 
 #include <dlfcn.h>
@@ -46,10 +47,11 @@
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
 #include "host/raii_scope_guard.h"
+#include "host/sim_native_launch.h"
 #include "host/run_boundary.h"
 #include "host/runtime_timeout_config.h"
 #include "runtime.h"
-#include "sim_thread_start_gate.h"
+#include "host/sim_thread_start_gate.h"
 
 // dep_gen has two shapes, one per orchestration site, and each runtime provides
 // the strong symbols for the one it uses:
@@ -75,7 +77,6 @@ extern "C" __attribute__((weak, visibility("hidden"))) int dep_gen_replay_emit_d
 }
 
 extern "C" __attribute__((weak, visibility("hidden"))) bool dep_gen_host_graph_active() { return false; }
-extern "C" __attribute__((weak, visibility("hidden"))) void dep_gen_host_graph_set_enabled(bool /*enable*/) {}
 extern "C" __attribute__((weak, visibility("hidden"))) int dep_gen_host_graph_take(
     simpler::dfx::host_graph::HostGraphExport * /*out*/
 ) {
@@ -90,6 +91,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) int dep_gen_host_graph_em
 
 struct DeviceRunner::ActiveRun {
     SimThreadStartGate startup;
+    SimNativeEntryGate entry_gate{PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH};
     Runtime *runtime{nullptr};
     void *reg_blocks{nullptr};
     void *pmu_reg_blocks{nullptr};
@@ -99,7 +101,7 @@ struct DeviceRunner::ActiveRun {
 
     void reset_startup() {
         // The launch owner serializes reset with thread creation and join.
-        // A joinable thread may not have reached startup.wait() yet.
+        // A joinable thread may not have reached startup.arrive_and_wait() yet.
         assert(std::all_of(aicpu_threads.begin(), aicpu_threads.end(), [](const std::thread &thread) {
             return !thread.joinable();
         }));
@@ -170,7 +172,7 @@ int DeviceRunner::ensure_binaries_loaded() {
         auto load_sym = [this](const char *name, void **out) -> bool {
             void *sym = dlsym(aicpu_so_handle_, name);
             if (sym == nullptr) {
-                LOG_ERROR("dlsym failed for %s: %s", name, dlerror());
+                LOG_ERROR("dlsym failed for %s: %s; rebuild AICPU SO with the matching host build", name, dlerror());
                 return false;
             }
             *out = sym;
@@ -183,6 +185,9 @@ int DeviceRunner::ensure_binaries_loaded() {
         };
 
         if (!load_sym("aicpu_execute", reinterpret_cast<void **>(&aicpu_execute_func_)))
+            return PTO_RUNTIME_ERR_INTERNAL;
+        if (!native_invocation_functions_.load(load_sym)) return PTO_RUNTIME_ERR_INTERNAL;
+        if (!load_sym("platform_aicpu_affinity_bind_thread", reinterpret_cast<void **>(&bind_aicpu_thread_func_)))
             return PTO_RUNTIME_ERR_INTERNAL;
         load_optional_sym("simpler_aicpu_register_callable", reinterpret_cast<void **>(&aicpu_register_callable_func_));
         if (!load_sym("set_platform_regs", reinterpret_cast<void **>(&set_platform_regs_func_)))
@@ -324,26 +329,54 @@ int DeviceRunner::ensure_binaries_loaded() {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
 
-        aicore_execute_func_ =
-            reinterpret_cast<void (*)(Runtime *, int, CoreType, uint32_t, uint64_t, uint32_t, uint64_t, uint64_t)>(
-                dlsym(aicore_so_handle_, "aicore_execute_wrapper")
+        auto initialize_tls = reinterpret_cast<int (*)()>(dlsym(aicore_so_handle_, "initialize_aicore_sim_tls"));
+        if (initialize_tls == nullptr) {
+            LOG_ERROR(
+                "dlsym failed for initialize_aicore_sim_tls: %s; rebuild kernel SOs with the matching host build",
+                dlerror()
             );
-        if (aicore_execute_func_ == nullptr) {
-            LOG_ERROR("dlsym failed for aicore_execute_wrapper: %s", dlerror());
+            dlclose(aicore_so_handle_);
+            aicore_so_handle_ = nullptr;
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        LOG_INFO("DeviceRunner(sim): Loaded aicore_execute_wrapper from %s", aicore_so_path_.c_str());
+        if (int error = initialize_tls(); error != 0) {
+            LOG_ERROR("AICore SO failed to create TLS keys: %d", error);
+            dlclose(aicore_so_handle_);
+            aicore_so_handle_ = nullptr;
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+
+        aicore_execute_func_ = reinterpret_cast<decltype(aicore_execute_func_)>(
+            dlsym(aicore_so_handle_, "aicore_execute_wrapper_checked")
+        );
+        if (aicore_execute_func_ == nullptr) {
+            LOG_ERROR(
+                "dlsym failed for aicore_execute_wrapper_checked: %s; rebuild kernel SOs with the matching host build",
+                dlerror()
+            );
+            dlclose(aicore_so_handle_);
+            aicore_so_handle_ = nullptr;
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        LOG_INFO("DeviceRunner(sim): Loaded aicore_execute_wrapper_checked from %s", aicore_so_path_.c_str());
 
         // Pass core identity setter function pointers to the AICore SO so it can
         // set per-thread subblock_id and cluster_id for pto-isa's TPUSH/TPOP hooks.
-        auto set_identity_helpers =
-            reinterpret_cast<void (*)(void *, void *)>(dlsym(aicore_so_handle_, "set_sim_core_identity_helpers"));
-        if (set_identity_helpers != nullptr) {
-            set_identity_helpers(
-                reinterpret_cast<void *>(sim_context_set_subblock_id),
-                reinterpret_cast<void *>(sim_context_set_cluster_id)
+        auto set_identity_helpers = reinterpret_cast<SimIdentityHelpersInstallFn>(
+            dlsym(aicore_so_handle_, "sim_install_core_identity_setters")
+        );
+        if (set_identity_helpers == nullptr) {
+            LOG_ERROR(
+                "dlsym failed for sim_install_core_identity_setters: %s; rebuild kernel SOs with the matching host "
+                "build",
+                dlerror()
             );
+            dlclose(aicore_so_handle_);
+            aicore_so_handle_ = nullptr;
+            aicore_execute_func_ = nullptr;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
+        set_identity_helpers(sim_context_set_subblock_id, sim_context_set_cluster_id);
     }
 
     return 0;
@@ -360,14 +393,6 @@ int DeviceRunner::invoke_device_register(const RegisterCallableArgs &reg_args) {
     // in reg_args stay valid for this synchronous call. The AICPU entry's C ABI
     // takes void* and only reads the args, so the const_cast is safe.
     return aicpu_register_callable_func_(const_cast<RegisterCallableArgs *>(&reg_args));
-}
-
-void DeviceRunner::arm_host_dep_gen_capture(bool enable) {
-    // Arms host-side capture for a host-orch runtime (no-op weak stub for the
-    // device-orch one). The capture is thread-local between orchestration and
-    // emit, so the c_api calls this on the binding thread before every bind; the
-    // orchestration entry resets the graph before recording it.
-    dep_gen_host_graph_set_enabled(enable);
 }
 
 void DeviceRunner::configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) {
@@ -564,7 +589,8 @@ int DeviceRunner::prepare_execution(
     }
     kernel_args_.pmu_reg_addrs = reinterpret_cast<uint64_t>(pmu_regs_array);
 
-    if (aicpu_execute_func_ == nullptr || aicore_execute_func_ == nullptr || set_platform_regs_func_ == nullptr ||
+    if (aicpu_execute_func_ == nullptr || !native_invocation_functions_.ready() || bind_aicpu_thread_func_ == nullptr ||
+        aicore_execute_func_ == nullptr || set_platform_regs_func_ == nullptr ||
         set_platform_dump_base_func_ == nullptr || set_platform_phase_base_func_ == nullptr ||
         set_platform_run_result_func_ == nullptr || set_dump_args_enabled_func_ == nullptr ||
         set_platform_pmu_base_func_ == nullptr || set_platform_pmu_reg_addrs_func_ == nullptr ||
@@ -607,6 +633,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         run->join();
         // Includes workers never created and those cancelled before execution.
         run_completion_.abandon(startup_error);
+        LOG_INFO("Simulated startup cancelled; all created core threads joined");
     });
     std::chrono::steady_clock::time_point sim_t0;
 
@@ -718,18 +745,32 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 uint32_t physical_core_id = static_cast<uint32_t>(i);
                 run->aicore_threads.push_back(create_thread(
                     [this, run, i, core_type, physical_core_id]() {
-                        // Cancelled startup is joined and abandoned by the launch owner;
-                        // only released workers contribute task_finished().
-                        if (!run->startup.wait()) return;
-                        aicore_execute_func_(
+                        auto *regs = reinterpret_cast<uint64_t *>(kernel_args_.regs);
+                        auto *dispatch = reinterpret_cast<volatile uint32_t *>(
+                            regs[physical_core_id] + reg_offset(RegId::DATA_MAIN_BASE)
+                        );
+                        int rc = pto_cpu_sim_bind_cancel_register(dispatch);
+                        if (rc != 0) {
+                            SimThreadStartGate::report_ready_and_wait(&run->startup, rc);
+                            run_completion_.task_finished(PTO_RUNTIME_ERR_INTERNAL);
+                            return;
+                        }
+                        auto unbind_cancel = RAIIScopeGuard([]() {
+                            pto_cpu_sim_bind_cancel_register(nullptr);
+                        });
+                        rc = aicore_execute_func_(
                             run->runtime, i, core_type, physical_core_id, kernel_args_.regs,
                             kernel_args_.enable_profiling_flag, kernel_args_.chip_swimlane_aicore_rotation_table,
-                            kernel_args_.run_result_epoch
+                            kernel_args_.run_result_epoch, &SimThreadStartGate::report_ready_and_wait, &run->startup
                         );
-                        run_completion_.task_finished();
+                        run_completion_.task_finished(rc == 0 ? 0 : PTO_RUNTIME_ERR_INTERNAL);
                     },
                     std::string("sim-") + (core_type == CoreType::AIC ? "aic" : "aiv") + "-" + std::to_string(i)
                 ));
+            }
+            if (int error = run->startup.wait_for_arrivals_or_error(static_cast<size_t>(num_aicore)); error != 0) {
+                LOG_ERROR("AICore thread TLS binding failed: %d", error);
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
             return 0;
         },
@@ -737,25 +778,51 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             LOG_INFO("Launching %d AICPU threads (logical=%d)", over_launch, launch_aicpu_num);
             for (int i = 0; i < over_launch; i++) {
                 run->aicpu_threads.push_back(create_thread(
-                    [this, run, launch_aicpu_num, over_launch, sim_t0]() {
+                    [this, run, launch_aicpu_num, over_launch, sim_t0,
+                     result_base = run_result_region_base(prepared.pipeline_slot)]() {
                         // Cancelled startup is joined and abandoned by the launch owner;
                         // only released workers contribute task_finished().
-                        if (!run->startup.wait()) return;
-                        if (!platform_aicpu_affinity_gate(launch_aicpu_num, over_launch)) {
-                            run_completion_.task_finished();
-                            return;
-                        }
-                        int rc = aicpu_execute_func_(run->runtime);
-                        if (kernel_args_.device_wall_data_base != 0) {
-                            const auto t1 = std::chrono::steady_clock::now();
-                            *reinterpret_cast<uint64_t *>(kernel_args_.device_wall_data_base) = static_cast<uint64_t>(
-                                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - sim_t0).count()
-                            );
-                        }
+                        int32_t affinity_index = -1;
+                        const int affinity_error = bind_aicpu_thread_func_(&affinity_index);
+                        auto unbind = RAIIScopeGuard([this]() {
+                            bind_aicpu_thread_func_(nullptr);
+                        });
+                        if (!run->startup.arrive_and_wait(affinity_error)) return;
+                        auto invocation =
+                            native_invocation_functions_.bind(over_launch, result_base, kernel_args_.run_result_epoch);
+                        const auto entry = run->entry_gate.enter(launch_aicpu_num, invocation.initializer());
+                        const int rc = invocation.complete(
+                            entry,
+                            [this, run, sim_t0] {
+                                const int status = aicpu_execute_func_(run->runtime);
+                                if (kernel_args_.device_wall_data_base != 0) {
+                                    const auto t1 = std::chrono::steady_clock::now();
+                                    *reinterpret_cast<uint64_t *>(kernel_args_.device_wall_data_base) =
+                                        static_cast<uint64_t>(
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - sim_t0).count()
+                                        );
+                                }
+                                return status;
+                            },
+                            [] {},
+                            [this] {
+                                return bind_aicpu_thread_func_(nullptr);
+                            }
+                        );
+                        // The completion released the record; this guard covers
+                        // startup cancellation before the completion runs.
+                        unbind.dismiss();
                         run_completion_.task_finished(rc);
                     },
                     "sim-aicpu-" + std::to_string(i)
                 ));
+            }
+            if (int error = run->startup.wait_for_arrivals_or_error(
+                    static_cast<size_t>(num_aicore) + static_cast<size_t>(over_launch)
+                );
+                error != 0) {
+                LOG_ERROR("AICPU affinity TLS binding failed: %d", error);
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
             return 0;
         }
@@ -789,6 +856,18 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         active_run_->join();
     });
     LOG_INFO("All threads completed");
+    auto *result_storage =
+        reinterpret_cast<NativeInvocationResultStorage *>(run_result_region_base(active.prepared->pipeline_slot));
+    if (result_storage != nullptr) {
+        const auto evidence = result_storage->evidence.read_after_exit();
+        if (evidence.kind != NativeInvocationEvidence::Kind::None) {
+            LOG_ERROR(
+                "native invocation evidence: kind=%u code=%d source=%u faults=%llu",
+                static_cast<unsigned>(evidence.kind), evidence.terminal.code,
+                static_cast<unsigned>(evidence.terminal.source), static_cast<unsigned long long>(evidence.fault_count)
+            );
+        }
+    }
 
     // Snapshot the device_wall buffer into device_wall_ns_.
     device_wall_ns_ = 0;
@@ -959,6 +1038,8 @@ void DeviceRunner::unload_executor_binaries() {
         dlclose(aicpu_so_handle_);
         aicpu_so_handle_ = nullptr;
         aicpu_execute_func_ = nullptr;
+        native_invocation_functions_ = {};
+        bind_aicpu_thread_func_ = nullptr;
         aicpu_register_callable_func_ = nullptr;
         set_platform_regs_func_ = nullptr;
         set_orch_device_id_func_ = nullptr;
@@ -1048,7 +1129,8 @@ int DeviceRunner::finalize() {
     }
 
     if (dma_workspace_handle_ != nullptr) {
-        dma_workspace_release(dma_workspace_handle_);
+        const int rc = dma_workspace_release(dma_workspace_handle_);
+        if (rc != 0) return rc;
         dma_workspace_handle_ = nullptr;
     }
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind) {

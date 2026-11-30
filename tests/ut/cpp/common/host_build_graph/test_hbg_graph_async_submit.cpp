@@ -19,6 +19,7 @@
 #include <memory>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <thread>
 #include <vector>
@@ -59,6 +60,9 @@ struct FakeRuntime {
     int four_prepare_overlaps{0};
     int prepare_overlaps{0};
     int begin_calls{0};
+    std::optional<simpler::hbg::GraphCalendarHint> begin_calendar_hint;
+    uint32_t begin_explicit_dep_count{0};
+    TaskId begin_first_explicit_dep{TaskId::invalid()};
     int prepare_calls{0};
     int end_calls{0};
     // A recorded body reports a fatal on the recorder thread while the bind thread
@@ -121,11 +125,18 @@ void fake_report_fatal(OrchContext *ctx, int32_t error_code, const char * /*func
     fake.fatal.store(true, std::memory_order_release);
 }
 
-GraphScopeResult fake_graph_begin(OrchContext *ctx, uint64_t, const GraphTaskArgs &args) {
+GraphScopeResult fake_graph_begin(
+    OrchContext *ctx, uint64_t, const GraphTaskArgs &args,
+    const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+) {
     FakeRuntime &fake = *as_fake(ctx);
     std::lock_guard<std::mutex> lock(fake.mutex);
     fake.begin_calls++;
+    fake.begin_calendar_hint = calendar_hint;
+    fake.begin_explicit_dep_count = args.explicit_dep_count();
+    fake.begin_first_explicit_dep = args.explicit_dep_count() == 0 ? TaskId::invalid() : args.explicit_dep(0);
     GraphScopeResult result;
+    result.task_id = TaskId::make_global(fake.begin_calls);
     result.has_error = false;
     result.recording = fake.record_every_begin || fake.begin_calls == 1;
     if (result.recording) {
@@ -636,6 +647,7 @@ struct SubmitConfig : simpler::hbg::ConfigBase {
 };
 
 void config_graph_body(const GraphTaskArgs & /*args*/, const SubmitConfig & /*config*/) {}
+void default_graph_body(const GraphTaskArgs & /*args*/) {}
 
 }  // namespace
 
@@ -676,6 +688,47 @@ TEST(HbgGraphAsyncSubmit, SubmittingWithAConfigRetainsItUntilTheBindFinishes) {
     framework_finish_orch();
     EXPECT_TRUE(simpler::hbg::config_registry().empty()) << "the bind's teardown must release every retained Config";
 
+    framework_bind_orch_context(nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, CalendarOptionsCarryThePublicGraphIdentityAndPreserveZero) {
+    FakeBoundary boundary;
+    FakeRuntime fake{};
+    fake.ops = &kFakeOps;
+    fake.boundaries = &boundary;
+    fake.boundary_capacity = 1;
+    fake.later_submit_entered = true;
+    framework_bind_orch_context(reinterpret_cast<OrchContext *>(&fake));
+
+    const GraphTaskArgs args{};
+    const simpler::hbg::GraphSubmitOptions zero{uint64_t{0}};
+    const simpler::hbg::GraphSubmitOptions other{uint64_t{31}};
+    const uint64_t explicit_id = 0xA1C310;
+    const SubmitConfig config{1};
+    const auto expect_hint = [&](uint64_t graph_id, uint64_t calendar_hash) {
+        ASSERT_TRUE(fake.begin_calendar_hint.has_value());
+        EXPECT_EQ(fake.begin_calendar_hint->graph_id, graph_id);
+        EXPECT_EQ(fake.begin_calendar_hint->calendar_hash, calendar_hash);
+    };
+    {
+        ScopeGuard scope;
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, zero).has_error);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, other).has_error);
+        expect_hint(explicit_id, 31);
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args, config, zero).has_error);
+        expect_hint(rt_graph_function_id(&default_graph_body), 0);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &default_graph_body, args, config, other).has_error);
+        expect_hint(explicit_id, 31);
+        EXPECT_FALSE(rt_submit_graph(&config_graph_body, args, config, other).has_error);
+        expect_hint(rt_graph_function_id(&config_graph_body), 31);
+        EXPECT_FALSE(rt_submit_graph(explicit_id, &config_graph_body, args, config, zero).has_error);
+        expect_hint(explicit_id, 0);
+        EXPECT_FALSE(rt_submit_graph(&default_graph_body, args).has_error);
+        EXPECT_FALSE(fake.begin_calendar_hint.has_value());
+    }
+    rt_graph_commit();
+    framework_finish_orch();
     framework_bind_orch_context(nullptr);
 }
 
@@ -726,7 +779,7 @@ TEST(HbgGraphAsyncSubmit, ABoundaryCarryingAConstructionErrorIsRefusedAtTheEntry
     framework_bind_orch_context(nullptr);
 }
 
-TEST(HbgGraphAsyncSubmit, ABoundaryCarryingExplicitDependenciesIsRefusedAtTheEntry) {
+TEST(HbgGraphAsyncSubmit, ABoundaryPredecessorReachesAdmissionAndStaysOutsideRecording) {
     std::array<FakeBoundary, 2> boundaries;
     FakeRuntime fake{};
     fake.ops = &kFakeOps;
@@ -740,15 +793,14 @@ TEST(HbgGraphAsyncSubmit, ABoundaryCarryingExplicitDependenciesIsRefusedAtTheEnt
     uint32_t shape[] = {8};
     simpler::hbg::Tensor boundary = simpler::hbg::make_tensor_external(storage, shape, 1);
 
-    // A boundary that is otherwise valid: only the explicit dependency refuses it, so
-    // this case pins the condition rather than reaching the error path by accident.
+    // The outer predecessor is admission data, never a recorded-local task id.
     const std::array<TaskId, 1> deps{TaskId::make_global(3)};
     GraphTaskArgs args;
     args.add_input(boundary);
     args.set_dependencies(deps.data(), static_cast<uint32_t>(deps.size()));
     ASSERT_FALSE(args.has_error());
     ASSERT_EQ(args.explicit_dep_count(), 1U);
-    ASSERT_TRUE(rt_graph_args_cacheable(args)) << "the tensor half is valid; the dependency is what refuses it";
+    ASSERT_TRUE(rt_graph_args_cacheable(args)) << "valid tensors and invocation predecessors are cacheable";
 
     bool body_ran = false;
     GraphSubmitResult result{};
@@ -757,12 +809,20 @@ TEST(HbgGraphAsyncSubmit, ABoundaryCarryingExplicitDependenciesIsRefusedAtTheEnt
         result = rt_submit_graph_impl(0x1741, args, [&](const GraphTaskArgs &) {
             body_ran = true;
         });
+        // Admission is asynchronous. Join the recorder through the same public
+        // barrier an orchestration completion uses before inspecting its writes.
+        rt_graph_commit();
     }
 
-    EXPECT_TRUE(result.has_error);
-    EXPECT_FALSE(body_ran) << "a refused boundary records nothing";
-    EXPECT_EQ(fake.fatal_code.load(), SIMPLER_ERROR_INVALID_ARGS);
-    EXPECT_EQ(fake.begin_calls, 0) << "the entry refuses before it reaches graph_begin";
+    EXPECT_FALSE(result.has_error);
+    EXPECT_EQ(result.task_id, TaskId::make_global(1));
+    EXPECT_TRUE(body_ran);
+    EXPECT_EQ(fake.fatal_code.load(), 0);
+    EXPECT_EQ(fake.begin_calls, 1);
+    EXPECT_EQ(fake.begin_explicit_dep_count, 1U);
+    EXPECT_EQ(fake.begin_first_explicit_dep, deps[0]);
+    EXPECT_EQ(boundaries[0].params.explicit_dep_count(), 0U)
+        << "the recorded body must not retain the borrowed outer predecessor";
 
     framework_bind_orch_context(nullptr);
 }
@@ -814,4 +874,40 @@ TEST(HbgGraphAsyncSubmit, ASubmissionOntoAnAlreadyFatalRuntimeFailsRatherThanNoO
     EXPECT_EQ(fake.fatal_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT) << "the first fatal's code survives";
 
     framework_bind_orch_context(nullptr);
+}
+
+TEST(HbgGraphAsyncSubmit, ConcurrentShutdownClosesAdmissionAndJoinsWorkers) {
+    GraphAsyncRecordingState pool;
+    ASSERT_TRUE(pool.prewarm());
+    GraphTaskArgs args;
+    std::promise<void> entered, release;
+    auto released = release.get_future().share();
+    ASSERT_TRUE(pool.start(args, [&](const GraphTaskArgs &) {
+        EXPECT_NE(recorder_recording(), nullptr);
+        entered.set_value();
+        released.wait();
+        pool.wait();
+    }));
+    entered.get_future().wait();
+    auto first = std::async(std::launch::async, [&] {
+        pool.shutdown();
+    });
+    const auto deadline = std::chrono::steady_clock::now() + kHandshakeTimeout;
+    bool closed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (!pool.prewarm()) {
+            closed = true;
+            break;
+        }
+    }
+    auto second = std::async(std::launch::async, [&] {
+        pool.shutdown();
+    });
+    EXPECT_TRUE(closed);
+    EXPECT_FALSE(pool.start(args, [](const GraphTaskArgs &) {}));
+    release.set_value();
+    first.get();
+    second.get();
+    EXPECT_FALSE(pool.prewarm());
+    EXPECT_EQ(recorder_recording(), nullptr);
 }

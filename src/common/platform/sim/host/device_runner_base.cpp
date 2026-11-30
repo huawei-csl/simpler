@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <filesystem>
 #include "device_runner_base.h"
 
 #include <sys/stat.h>
@@ -160,7 +161,7 @@ SimDeviceRunnerBase::RunResourceStaging SimDeviceRunnerBase::build_run_resources
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.host_phase_runs = RunResourceSlots<HostPhaseRunState>::build(granted);
-    staged.device_run_results = RunResourceSlots<DeviceRunResultRegion>::build(granted);
+    staged.device_run_results = RunResourceSlots<NativeInvocationResultStorage>::build(granted);
     // The bank carries constructor arguments. Built here rather than filled in
     // after a resize, so the table is never visible holding a null entry.
     staged.arena_banks = RunResourceSlots<std::unique_ptr<ArenaBank>>::build(granted);
@@ -225,10 +226,20 @@ uint64_t SimDeviceRunnerBase::retained_temp_addr(uint32_t slot_id) const {
 }
 
 int SimDeviceRunnerBase::setup_static_arena(
-    uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size
+    RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool fixed_heap
 ) {
-    if (arena_bank >= arena_banks_.size()) return PTO_RUNTIME_ERR_INTERNAL;
-    ArenaBank &bank = this->arena_bank(arena_bank);
+    if (banks.heap >= arena_banks_.size() || banks.sm >= arena_banks_.size() || banks.image >= arena_banks_.size())
+        return PTO_RUNTIME_ERR_INTERNAL;
+    ArenaBank &heap_bank = this->arena_bank(banks.heap);
+    if (fixed_heap && heap_bank.cached_gm_heap_size != 0 && heap_bank.cached_gm_heap_size != gm_heap_size) {
+        LOG_ERROR(
+            "HBG heap capacity is fixed: requested=%zu configured=%zu bytes", gm_heap_size,
+            heap_bank.cached_gm_heap_size
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    ArenaBank &sm_bank = this->arena_bank(banks.sm);
+    ArenaBank &image_bank = this->arena_bank(banks.image);
     // Three independent device_malloc'd buffers: GM heap, shared memory, prebuilt
     // runtime arena. Split out from a single large allocation because the
     // combined size can exceed the device allocator's largest contiguous
@@ -262,20 +273,19 @@ int SimDeviceRunnerBase::setup_static_arena(
         cached_size = requested_size;
         return 0;
     };
-    // Failure of any region releases all peers — mirrors the onboard "rollback
-    // all on any failure" semantic (PR #922). Pooled pointers from a prior
-    // successful call stay valid; a failed resize attempt does not leave a
-    // partial layout behind.
-    bool ok = commit_region(bank.gm_heap, bank.cached_gm_heap_size, gm_heap_size) == 0;
-    ok = ok && commit_region(bank.gm_sm, bank.cached_gm_sm_size, gm_sm_size) == 0;
-    ok = ok && commit_region(bank.runtime_pool, bank.cached_runtime_arena_size, runtime_arena_size) == 0;
+    // The fixed context heap survives a failed image allocation. Its address
+    // must remain valid for already prepared runs; other regions follow their
+    // existing rollback path.
+    bool ok = commit_region(heap_bank.gm_heap, heap_bank.cached_gm_heap_size, gm_heap_size) == 0;
+    ok = ok && commit_region(sm_bank.gm_sm, sm_bank.cached_gm_sm_size, gm_sm_size) == 0;
+    ok = ok && commit_region(image_bank.runtime_pool, image_bank.cached_runtime_arena_size, runtime_arena_size) == 0;
     if (!ok) {
-        bank.gm_heap.release();
-        bank.gm_sm.release();
-        bank.runtime_pool.release();
-        bank.cached_gm_heap_size = 0;
-        bank.cached_gm_sm_size = 0;
-        bank.cached_runtime_arena_size = 0;
+        if (!fixed_heap) heap_bank.gm_heap.release();
+        sm_bank.gm_sm.release();
+        image_bank.runtime_pool.release();
+        if (!fixed_heap) heap_bank.cached_gm_heap_size = 0;
+        sm_bank.cached_gm_sm_size = 0;
+        image_bank.cached_runtime_arena_size = 0;
         prebuilt_runtime_arena_cache_valid_ = false;
         prebuilt_runtime_arena_cache_key_.clear();
         prebuilt_runtime_arena_cache_gm_heap_base_ = nullptr;
@@ -610,6 +620,12 @@ uint64_t SimDeviceRunnerBase::run_result_region_base(uint32_t pipeline_slot) {
     return reinterpret_cast<uint64_t>(&device_run_results_[pipeline_slot]);
 }
 
+int SimDeviceRunnerBase::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
+    if (run_epoch == 0 || pipeline_slot >= device_run_results_.size()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    __atomic_store_n(&device_run_results_[pipeline_slot].peer_cancel_epoch, run_epoch, __ATOMIC_RELEASE);
+    return 0;
+}
+
 SimDeviceRunnerBase::LaunchOutcome
 SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, LaunchPermit permit) noexcept {
     LaunchOutcome outcome;
@@ -648,7 +664,7 @@ SimDeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepare
 
 void SimDeviceRunnerBase::retain_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
     std::lock_guard<std::mutex> lock(retained_result_mu_);
-    retained_run_results_.emplace(run_epoch, device_run_results_[pipeline_slot]);
+    retained_run_results_.emplace(run_epoch, device_run_results_[pipeline_slot].result);
 }
 
 void SimDeviceRunnerBase::release_run_result(uint64_t run_epoch) {
@@ -669,7 +685,7 @@ SimDeviceRunnerBase::device_run_result(uint32_t pipeline_slot, uint64_t run_epoc
     if (pipeline_slot >= device_run_results_.size()) return nullptr;
     const auto retained = retained_run_results_.find(run_epoch);
     const DeviceRunResultRegion &region =
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot];
+        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result;
     if (!device_run_result_published(region, run_epoch)) return nullptr;
     if (bytes_out != nullptr) *bytes_out = region.payload_bytes;
     return region.payload;
@@ -680,7 +696,8 @@ DeviceRunTerminal SimDeviceRunnerBase::device_run_terminal(uint32_t pipeline_slo
     if (pipeline_slot >= device_run_results_.size()) return {};
     const auto retained = retained_run_results_.find(run_epoch);
     return device_run_result_terminal(
-        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot], run_epoch
+        retained != retained_run_results_.end() ? retained->second : device_run_results_[pipeline_slot].result,
+        run_epoch
     );
 }
 
@@ -788,29 +805,8 @@ int SimDeviceRunnerBase::release_scheduler_state_storage() {
 int SimDeviceRunnerBase::acquire_sm_mirror(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out) {
     if (addr_out == nullptr) return -1;
     *addr_out = nullptr;
-    if (pipeline_slot >= sm_mirrors_.size() || bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 ||
-        bytes > SIZE_MAX - (alignment - 1)) {
-        return -1;
-    }
-    RetainedSmMirror &mirror = sm_mirrors_[pipeline_slot];
-    // Grow-only and never shrunk: the task capacity is fixed for a given run
-    // configuration, so past the first bind the image is written into host pages
-    // that are already mapped, and each page of it faults once per process rather
-    // than once per bind.
-    const size_t needed = bytes + alignment - 1;
-    if (mirror.capacity < needed) {
-        // `new[]` on a trivially-typed array default-initializes, so the block
-        // costs no page until a bind writes one; make_unique would zero it. The
-        // outgoing block's bytes are not carried over, because nothing reads a byte
-        // this bind did not write.
-        std::unique_ptr<std::byte[]> storage(new (std::nothrow) std::byte[needed]);
-        if (storage == nullptr) return -1;
-        mirror.storage = std::move(storage);
-        mirror.capacity = needed;
-    }
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(mirror.storage.get());
-    *addr_out = reinterpret_cast<void *>((raw + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1));
-    return 0;
+    if (pipeline_slot >= sm_mirrors_.size()) return -1;
+    return sm_mirrors_[pipeline_slot].acquire(bytes, alignment, addr_out) == 0 ? 0 : -1;
 }
 
 int SimDeviceRunnerBase::acquire_run_image_staging(
@@ -818,26 +814,8 @@ int SimDeviceRunnerBase::acquire_run_image_staging(
 ) {
     if (addr_out == nullptr) return -1;
     *addr_out = nullptr;
-    if (pipeline_slot >= run_image_stagings_.size() || bytes == 0 || alignment == 0 ||
-        (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1)) {
-        return -1;
-    }
-    RetainedSmMirror &staging = run_image_stagings_[pipeline_slot];
-    // Grow-only, like the mirror: an image's size follows the graph a run builds,
-    // so a repeated workload writes host pages that are already mapped.
-    const size_t needed = bytes + alignment - 1;
-    if (staging.capacity < needed) {
-        // `new[]` default-initializes a trivially-typed array, so the block costs
-        // no page until the bind writes one. The outgoing block's bytes are not
-        // carried over: a publication ships what its own bind assembled.
-        std::unique_ptr<std::byte[]> storage(new (std::nothrow) std::byte[needed]);
-        if (storage == nullptr) return -1;
-        staging.storage = std::move(storage);
-        staging.capacity = needed;
-    }
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(staging.storage.get());
-    *addr_out = reinterpret_cast<void *>((raw + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1));
-    return 0;
+    if (pipeline_slot >= run_image_stagings_.size()) return -1;
+    return run_image_stagings_[pipeline_slot].acquire(bytes, alignment, addr_out) == 0 ? 0 : -1;
 }
 
 void SimDeviceRunnerBase::release_run_image_stagings() {
@@ -1047,6 +1025,16 @@ int SimDeviceRunnerBase::unregister_callable(int32_t callable_id) {
 }
 
 bool SimDeviceRunnerBase::has_callable(int32_t callable_id) const { return callables_.count(callable_id) != 0; }
+
+std::shared_ptr<void>
+SimDeviceRunnerBase::acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)()) {
+    const std::lock_guard<std::mutex> lock(callable_registration_mu_);
+    auto it = callables_.find(callable_id);
+    if (it == callables_.end() || it->second.host_dlopen_handle == nullptr) return {};
+    auto &cache = it->second.calendar_cache;
+    if (cache == nullptr) cache = factory();
+    return cache;
+}
 
 // Per-run binding half, defined in each runtime's runtime_maker.cpp and linked
 // into this same sim runtime .so. Declared here (rather than only in
@@ -1263,7 +1251,10 @@ int SimDeviceRunnerBase::start_shared_collectors_for_run(
         } else {
             // The default path keeps its order: the window is opened, then the
             // threads that serve it start.
-            pmu_collector_.begin_run(make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type);
+            if (!pmu_collector_.begin_run(make_pmu_csv_path(dfx.output_prefix), dfx.pmu_event_type, run_epoch)) {
+                decline("pmu");
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
             pmu_collector_.start(thread_factory);
         }
     }
@@ -1687,7 +1678,13 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
         return 0;
     }
 
-    const ChipCallableLayout layout = compute_chip_callable_layout(callable);
+    ChipCallableLayout layout{};
+    try {
+        layout = compute_chip_callable_layout(callable);
+    } catch (const std::invalid_argument &error) {
+        LOG_ERROR("Invalid ChipCallable registration: %s", error.what());
+        return 0;
+    }
 
     auto it = chip_callable_buffers_.find(layout.content_hash);
     if (it != chip_callable_buffers_.end()) {
@@ -1749,7 +1746,9 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
 
         std::string tmpfile;
         if (!simpler::common::sim_host::create_temp_so_file(
-                "/tmp/kernel_" + std::to_string(callable->child_func_id(i)) + "_XXXXXX",
+                (std::filesystem::temp_directory_path() /
+                 ("kernel_" + std::to_string(callable->child_func_id(i)) + "_XXXXXX"))
+                    .string(),
                 reinterpret_cast<const uint8_t *>(kernel_binary), kernel_size, &tmpfile
             )) {
             LOG_ERROR("Failed to create temp file for child kernel #%d", i);
@@ -1794,6 +1793,12 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
                 reinterpret_cast<void *>(pto_sim_get_pipe_shared_state)
             );
         }
+
+        auto install_context = reinterpret_cast<void (*)(int (*)(void *), void *(*)())>(
+            dlsym(handle, "simpler_sim_install_invocation_context_hooks")
+        );
+        if (install_context != nullptr)
+            install_context(sim_context_bind_invocation_context, sim_context_get_invocation_context);
 
         child_in_scratch->set_resolved_addr(reinterpret_cast<uint64_t>(func));
     }

@@ -288,7 +288,7 @@ void SchedulerContext::log_owned_dispatch_records(int32_t thread_idx, StallDumpR
 void SchedulerContext::log_global_stall_diagnostics(
     int32_t trigger_thread_idx, int32_t idle_iterations, int32_t last_progress_count
 ) {
-    int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, submitted_in_ring = 0;
+    int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0, submitted_in_ring = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
         int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
@@ -340,6 +340,17 @@ void SchedulerContext::log_global_stall_diagnostics(
                 );
                 continue;
             }
+            if (slot_state.has_finished_deferred_subtasks()) {
+                cnt_async_wait++;
+                if (cnt_async_wait > STALL_DUMP_READY_MAX) continue;
+                LOG_WARN(
+                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
+                    " state=ASYNC_WAIT fanin_refcount=%d/%d subtasks_done=%d/%d",
+                    trigger_thread_idx, idle_iterations, r, task_id, rc, fi,
+                    slot_state.completed_subtasks.load(std::memory_order_relaxed), slot_state.total_required_subtasks
+                );
+                continue;
+            }
             if (rc >= fi) {
                 cnt_ready++;
                 if (cnt_ready > STALL_DUMP_READY_MAX) continue;
@@ -363,9 +374,9 @@ void SchedulerContext::log_global_stall_diagnostics(
     int32_t c = completed_tasks_.load(std::memory_order_relaxed);
     LOG_WARN(
         "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
-        "scan_ready=%d scan_waiting=%d scan_running=%d",
+        "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
         trigger_thread_idx, idle_iterations, c, effective_total, last_progress_count, cnt_ready, cnt_waiting,
-        cnt_running
+        cnt_running, cnt_async_wait
     );
 }
 
@@ -446,7 +457,8 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
     StallClassification cls{};
     cls.stuck_task_id = TaskId::invalid();
     cls.stuck_core = -1;
-    int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0;
+    int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0, cnt_async_wait = 0;
+    TaskId async_task_id = TaskId::invalid();
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
         int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
@@ -479,6 +491,14 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
                 cnt_running++;
                 continue;
             }
+            if (slot_state.has_finished_deferred_subtasks()) {
+                if (cnt_async_wait == 0) {
+                    TaskDescriptor *task_ptr = slot_state.task;
+                    async_task_id = task_ptr != nullptr ? task_ptr->task_id : TaskId::invalid();
+                }
+                cnt_async_wait++;
+                continue;
+            }
             int32_t rc = slot_state.fanin_refcount.load(std::memory_order_relaxed);
             int32_t fi = slot_state.fanin_count;
             if (rc >= fi) {
@@ -491,10 +511,12 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
     cls.cnt_running = cnt_running;
     cls.cnt_ready = cnt_ready;
     cls.cnt_waiting = cnt_waiting;
+    cls.cnt_async_wait = cnt_async_wait;
     cls.completed = completed_tasks_.load(std::memory_order_relaxed);
     cls.total = total_tasks_;
     cls.orch_done = orchestrator_done_ ? 1 : 0;
-    cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cls.orch_done);
+    cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cnt_async_wait, cls.orch_done);
+    if (cls.detail == SIMPLER_STALL_DETAIL_ASYNC_WAIT) cls.stuck_task_id = async_task_id;
     return cls;
 }
 
@@ -509,10 +531,11 @@ int32_t SchedulerContext::handle_timeout_exit(
     StallClassification cls = classify_stall_reason();
     LOG_ERROR(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d sub_class=%s "
-        "completed=%d/%d running=%d ready=%d waiting=%d orch_done=%d stuck_task_id=0x%" PRIx64 " stuck_core=%d",
+        "completed=%d/%d running=%d ready=%d waiting=%d async_wait=%d orch_done=%d stuck_task_id=0x%" PRIx64
+        " stuck_core=%d",
         thread_idx, idle_iterations, idle_iterations, stall_detail_name(cls.detail), cls.completed, cls.total,
-        cls.cnt_running, cls.cnt_ready, cls.cnt_waiting, cls.orch_done, TaskId::to_uint64(cls.stuck_task_id),
-        cls.stuck_core
+        cls.cnt_running, cls.cnt_ready, cls.cnt_waiting, cls.cnt_async_wait, cls.orch_done,
+        TaskId::to_uint64(cls.stuck_task_id), cls.stuck_core
     );
     // Only the thread that wins the code-100 latch publishes the detail/locators,
     // keeping the host-visible sub-class consistent with the latched code.
@@ -522,6 +545,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         header->sched_stall_cnt_running.store(cls.cnt_running, std::memory_order_relaxed);
         header->sched_stall_cnt_ready.store(cls.cnt_ready, std::memory_order_relaxed);
         header->sched_stall_cnt_waiting.store(cls.cnt_waiting, std::memory_order_relaxed);
+        header->sched_stall_cnt_async_wait.store(cls.cnt_async_wait, std::memory_order_relaxed);
         header->sched_stall_orch_done.store(cls.orch_done, std::memory_order_relaxed);
         header->sched_stall_task_id.store(cls.stuck_task_id, std::memory_order_relaxed);
         header->sched_stall_core.store(cls.stuck_core, std::memory_order_relaxed);
@@ -837,7 +861,7 @@ int32_t SchedulerContext::retire_all_cores() {
 // landed, so the shared aic_count_/aiv_count_ are written by one thread only.
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -967,7 +991,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // ci % active_threads. Same protocol as handshake_partition, but over the owned
 // set instead of a contiguous slice.
 void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -1128,6 +1152,7 @@ void SchedulerContext::assign_own_clusters(int32_t tidx) {
                 ac.completion_error_code = &slab->error_code;
                 ac.completion_entries = &slab->entries[0];
                 ac.completion_capacity = MAX_COMPLETIONS_PER_TASK;
+                ac.urma_sender_id = core_id >= aic_n ? static_cast<uint32_t>(core_id - aic_n) : UINT32_MAX;
                 slab->count = 0;
                 slab->error_code = SIMPLER_ERROR_NONE;
                 for (int k = 0; k < DMA_WORKSPACE_KIND_COUNT; ++k) {
@@ -1438,10 +1463,10 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
         }
     }
 
-    // Prefill the per-dispatch AsyncCtx constant fields once. Of AsyncCtx's five
-    // fields, four are constant for a given (core, buf_idx): the three pointers
-    // target the fixed deferred_slab_per_core_[core][buf] members, and capacity is
-    // MAX_COMPLETIONS_PER_TASK. Only task_token varies per dispatch, so build_payload
+    // Prefill the per-dispatch AsyncCtx constant fields once. The three pointers
+    // target fixed deferred_slab_per_core_[core][buf] members, capacity is
+    // MAX_COMPLETIONS_PER_TASK, and the sender identity belongs to the resident AIV.
+    // Only task_token varies per dispatch, so build_payload
     // writes just that; these constants survive across dispatches because the
     // payload buffer is never zeroed between them.
     // The two context-pointer args are also per-(core, buf_idx) constants — they
@@ -1449,7 +1474,13 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     // here too and drop them from the per-dispatch build_payload writes. This keeps
     // the per-dispatch write footprint on the CL0 control block only (args[48]/[49]
     // live on a later line).
+    uint32_t next_urma_sender = 0;
     for (int32_t core_id = 0; core_id < RUNTIME_MAX_WORKER; core_id++) {
+        // Match the discovered aiv_worker_ids_ order, including non-blocked layouts.
+        const uint32_t urma_sender =
+            core_id < cores_total_num_ && static_cast<CoreType>(core_type_compact_[core_id]) == CoreType::AIV ?
+                next_urma_sender++ :
+                UINT32_MAX;
         for (int32_t buf = 0; buf < 2; buf++) {
             DispatchPayload &dp = payload_per_core_[core_id][buf];
             AsyncCtx &ac = dp.local_context.async_ctx;
@@ -1458,6 +1489,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
             ac.completion_error_code = &slab->error_code;
             ac.completion_entries = &slab->entries[0];
             ac.completion_capacity = MAX_COMPLETIONS_PER_TASK;
+            ac.urma_sender_id = urma_sender;
             // Clear the slab once here; thereafter only the completion path re-clears
             // count (and only when a deferred task dirtied it), never per dispatch.
             slab->count = 0;

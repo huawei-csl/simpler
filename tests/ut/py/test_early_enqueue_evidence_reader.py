@@ -31,13 +31,20 @@ import ast
 import contextlib
 import importlib.util
 import inspect
+import json
 import mmap
+import os
 import sys
 import textwrap
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
+
+from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import UnsettledSubmission, gated_refill
 
 #: The suites carrying this reader. Both are loaded, because they hold separate copies of it and a
 #: repair applied to one would otherwise go missing from the other.
@@ -87,6 +94,8 @@ def _refill_scene_body(relative_path):
             nodes.append(node)
         elif isinstance(node, ast.FunctionDef) and node.name in functions:
             nodes.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name == "_ChildTrace":
+            nodes.append(node)
         elif isinstance(node, ast.ClassDef) and node.name == "TestDfxJoinedLaunchAttribution":
             for member in node.body:
                 if isinstance(member, ast.FunctionDef) and member.name in methods:
@@ -101,7 +110,8 @@ def _refill_scene_body(relative_path):
 
 
 @pytest.mark.parametrize("name", sorted(_REFILL_SUITES))
-def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
+@pytest.mark.parametrize("fail_at_flush", [False, True])
+def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, fail_at_flush):
     """A stream observer can finish later executions without observing their own results.
 
     Two physical credits admit new work independently of retained semantic results. Waiting
@@ -113,7 +123,15 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
     scene = _refill_scene_body(relative_path)
     torch = scene["torch"]
     jobs, events, spans, tiles = [], [], [], []
+    gates = []
     generations = [0, 0]
+    tensor_refs = []
+
+    def tracked_frombuffer(*args, **kwargs):
+        tensor = torch.frombuffer(*args, **kwargs)
+        tensor_refs.append(weakref.ref(tensor))
+        return tensor
+
     owner_patterns = {
         owner: pattern.replace("*", "1")
         for owner, pattern in scene["_OWNER_ARTIFACTS"].items()
@@ -126,6 +144,27 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
     def retire(job):
         job.ended = True
         events.append(("physical_end", job.epoch))
+
+    class Gate:
+        def __init__(self, _prefix):
+            self.index = len(gates)
+            self.address = self.index + 1
+            gates.append(self)
+
+        def wait_entered(self, _timeout):
+            assert self.index < len(jobs) and not jobs[self.index].ended
+            events.append(("entered", self.index + 1))
+
+        def verify(self, identity):
+            assert identity["run_id"] == self.index + 1
+
+        def release(self):
+            if self.index < len(jobs) and not jobs[self.index].ended:
+                retire(jobs[self.index])
+            events.append(("release", self.index + 1))
+
+        def close(self):
+            assert self.index >= len(jobs) or jobs[self.index].ended
 
     def observe(job):
         events.append(("wait", job.epoch))
@@ -142,8 +181,11 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
         output.fill_(value + additions * (value + 1))
         job.observed = True
 
-    def submit(_worker, buffers, prefix, spin_iters):
-        assert spin_iters == scene["_SPIN_ITERS"]
+    def submit(_worker, buffers, prefix, *scalars):
+        if name == "a2a3_tmr":
+            assert not scalars
+        else:
+            assert scalars == (scene["_SPIN_ITERS"],)
         live = [job for job in jobs if not job.ended]
         if len(live) == 2:
             retire(live.pop(0))
@@ -163,16 +205,37 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
                 SimpleNamespace(
                     name=scene["_JOIN_SPAN"],
                     pid=4242,
-                    attrs=f"p_epoch={live[-1].epoch} s_epoch={job.epoch} observed=1 unfired=1 rc=0",
+                    attrs=(
+                        f"p_epoch={live[-1].epoch} p_disp={live[-1].epoch} p_slot={live[-1].slot} "
+                        f"s_epoch={job.epoch} s_disp={job.epoch} s_slot={job.slot} observed=1 unfired=1 rc=0"
+                    ),
                 )
             )
         jobs.append(job)
+        prefix.mkdir(parents=True, exist_ok=True)
+        (prefix / "dispatch_identity.json").write_text(
+            json.dumps(
+                {
+                    "run_id": job.epoch,
+                    "host_pid": 4242,
+                    "owner_instance_id": "controlled-owner",
+                    "endpoint_dispatch_id": job.epoch,
+                    "pipeline_slot": job.slot,
+                    "pipeline_generation": job.generation,
+                    "task_slot": job.epoch - 1,
+                    "group_index": 0,
+                    "group_size": 1,
+                }
+            )
+        )
         events.append(("submit", job.epoch))
-        return SimpleNamespace(wait=lambda: observe(job))
+        return SimpleNamespace(_run_id=job.epoch, wait=lambda: observe(job))
 
     def flush():
         assert len(jobs) == 6 and all(job.observed for job in jobs)
         events.append(("flush", len(jobs)))
+        if fail_at_flush:
+            raise RuntimeError("injected diagnostic failure")
         for job in jobs:
             for pattern in owner_patterns.values():
                 artifact = job.prefix / pattern
@@ -189,6 +252,7 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
             "host_pid": 4242,
             "pipeline_slot": job.slot,
             "pipeline_generation": job.generation,
+            "endpoint_dispatch_id": job.epoch,
         }
 
     def allclose(actual, expected, **kwargs):
@@ -196,8 +260,27 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
         tiles.append(actual.numel())
         return torch.allclose(actual, expected, **kwargs)
 
-    scene["torch"] = SimpleNamespace(frombuffer=torch.frombuffer, allclose=allclose)
+    scene.update(
+        torch=SimpleNamespace(frombuffer=tracked_frombuffer, allclose=allclose),
+        gated_refill=gated_refill,
+        UnsettledSubmission=UnsettledSubmission,
+    )
+    from simpler.worker import _TASK_PROTOCOL_VERSION  # noqa: PLC0415
+
+    def activated(run_id, _timeout):
+        job = jobs[run_id - 1]
+        return {
+            "pid": 4242,
+            "identity": [_TASK_PROTOCOL_VERSION, run_id, job.slot, job.generation, run_id, run_id - 1, 0, 1],
+            "activated": 1,
+            "launched": 1,
+        }
+
+    trace = SimpleNamespace(
+        _paths={4242: None}, spans=lambda: spans, await_activation=activated, await_launch=activated
+    )
     case = SimpleNamespace(
+        _notify=SimpleNamespace(gate=Gate),
         RTOL=0,
         ATOL=0,
         _diagnostic_config=lambda prefix, **_kwargs: prefix,
@@ -208,16 +291,27 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path):
         _wait_for_both_runs=lambda *_args, **_kwargs: spans,
     )
     worker = SimpleNamespace(
+        _config={"device_ids": [0]},
         create_buffer=lambda nbytes: SimpleNamespace(shm=SimpleNamespace(buf=bytearray(nbytes))),
         flush_diagnostics=flush,
     )
+    if fail_at_flush:
+        with pytest.raises(RuntimeError, match="injected diagnostic failure") as failure:
+            scene["_refill_owns_its_records"](case, worker, tmp_path / name, False, trace)
+        assert failure.value.__traceback__ is not None
+        assert not any(ref() is not None for ref in tensor_refs), "traceback retained CPU tensor exports"
+        return
     try:
-        scene["_refill_owns_its_records"](case, worker, tmp_path / name, False, None)
+        scene["_refill_owns_its_records"](case, worker, tmp_path / name, False, trace)
     except AssertionError as error:
         pytest.fail(f"{error}\ncontrolled two-credit/strong-observer events: {events}")
     assert tiles == [16384] * 6
     assert events.index(("submit", 6)) < events.index(("wait", 1))
     assert [epoch for event, epoch in events if event == "wait"] == list(range(1, 7))
+    if gates:
+        for epoch in range(1, len(gates) + 1):
+            assert events.index(("submit", epoch + 1)) < events.index(("release", epoch))
+            assert events.index(("release", epoch)) < events.index(("wait", 1))
 
 
 def _load_suite(name, relative_path, monkeypatch):
@@ -234,6 +328,67 @@ def _load_suite(name, relative_path, monkeypatch):
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("wrong_output", [False, True])
+def test_hbg_control_refusal_traceback_does_not_pin_host_views(monkeypatch, wrong_output):
+    import torch  # noqa: PLC0415
+
+    module = _load_suite("a5_hbg", "st/a5/host_build_graph/early_enqueue/test_early_enqueue.py", monkeypatch)
+    case = module.TestA5ThreeRunCapacity()
+    buffers, errors = [], []
+    owner = mint_owner_instance_id()
+
+    def create_buffer(size):
+        buffer = create_host_shared_buffer(size, owner, len(buffers) + 1)
+        buffers.append(buffer)
+        return buffer
+
+    def copy_from(buffer, device):
+        torch.frombuffer(buffer.shm.buf, dtype=torch.float32).copy_(device)
+
+    class Handle:
+        def __init__(self, source, control, target):
+            self.source, self.control, self.target = source, control, target
+            self.error = RuntimeError("prepare_native_run failed") if isinstance(control, torch.Tensor) else None
+            if self.error is not None:
+                errors.append(self.error)
+
+        def wait(self):
+            if self.error is not None:
+                raise self.error
+            source = torch.frombuffer(self.source.shm.buf, dtype=torch.float32)
+            control = torch.frombuffer(self.control.shm.buf, dtype=torch.float32)
+            self.target.copy_(case._link(source, control))
+            if wrong_output:
+                self.target[-1] += 1
+
+    monkeypatch.setattr(case, "_require_three_sets", lambda *_: None)
+    monkeypatch.setattr(
+        case, "_submit_link", lambda _worker, source, control, target, *_a, **_kw: Handle(source, control, target)
+    )
+    monkeypatch.setattr(module, "_RunTrace", lambda *_: None)
+    monkeypatch.setattr(module, "_await_child_log_line", lambda *_: "require_host_tensor refused DEVICE")
+    worker = SimpleNamespace(
+        create_buffer=create_buffer,
+        alloc_child_tensor=lambda _device, shape, _dtype: torch.empty(shape),
+        copy_from=copy_from,
+        free=lambda *_: None,
+    )
+    try:
+        if wrong_output:
+            with pytest.raises(AssertionError, match="predecessor's own result"):
+                case.test_a_device_control_tensor_is_refused_until_it_is_copied_to_the_host("a5", worker)
+        else:
+            case.test_a_device_control_tensor_is_refused_until_it_is_copied_to_the_host("a5", worker)
+        assert errors and errors[0].__traceback__ is not None
+        for buffer in buffers:
+            buffer.close()
+    finally:
+        for error in errors:
+            error.__traceback__ = None
+        for buffer in buffers:
+            buffer.close()
 
 
 def _controlled_stream_fault_case(
@@ -401,7 +556,50 @@ def _controlled_stream_fault_case(
         count=count,
         log=log,
         sampler_events=sampler_events,
+        worker=worker,
+        handle_type=Handle,
     )
+
+
+@pytest.mark.parametrize("scene", ["a2a3_narrow", "a5_narrow", "a5_wide"])
+@pytest.mark.parametrize("wrong_success_output", [False, True])
+def test_fault_tracebacks_do_not_pin_host_outputs(scene, wrong_success_output, monkeypatch, tmp_path):
+    controlled = _controlled_stream_fault_case(
+        scene, monkeypatch, tmp_path, fault_index=1, wrong_success_output=wrong_success_output
+    )
+    buffers, errors = [], []
+    owner = mint_owner_instance_id()
+
+    def create_buffer(size):
+        buffer = create_host_shared_buffer(size, owner, len(buffers) + 1)
+        buffers.append(buffer)
+        return buffer
+
+    original_wait = controlled.handle_type.wait
+
+    def retain_failure(handle):
+        try:
+            return original_wait(handle)
+        except RuntimeError as error:
+            errors.append(error)
+            raise
+
+    monkeypatch.setattr(controlled.worker, "create_buffer", create_buffer)
+    monkeypatch.setattr(controlled.handle_type, "wait", retain_failure)
+    try:
+        if wrong_success_output:
+            with pytest.raises(AssertionError, match="successful call.*incorrect output"):
+                controlled.invoke()
+        else:
+            controlled.invoke()
+        assert errors and all(error.__traceback__ is not None for error in errors)
+        for buffer in buffers:
+            buffer.close()
+    finally:
+        for error in errors:
+            error.__traceback__ = None
+        for buffer in buffers:
+            buffer.close()
 
 
 @pytest.mark.parametrize(
@@ -951,3 +1149,77 @@ def test_hbg_three_run_wait_does_not_accept_a_permanently_missing_boundary(hbg_s
     records = []
     assert not hbg_suite._await_records(trace, records, 0, _three_run_wait_predicate(hbg_suite, trace, runs))
     assert hbg_suite._whole_operator_order(trace, records, runs)[3] == {(_SUCCESSOR, third)}
+
+
+@pytest.mark.parametrize("name", sorted(_REFILL_SUITES))
+def test_dfx_failure_keeps_initial_timing_outside_log_tail(name):
+    scene = _refill_scene_body(_REFILL_SUITES[name][0])
+    spans = [
+        SimpleNamespace(pid=42, inv=inv, name="chip.run.prepare_execution", ts=inv * 100, dur=10, attrs="")
+        for inv in (7, 8, 9)
+    ]
+    spans.append(
+        SimpleNamespace(pid=42, inv=8, name="chip.run.joined_launch", ts=999, dur=0, attrs="observed=1 unfired=0 rc=0")
+    )
+    trace = SimpleNamespace(_iter_spans=lambda: iter(spans), window_text=lambda: "tail omits first pair")
+    result = scene["_ChildTrace"].safe_window_text(trace)
+    assert "inv=7 name=chip.run.prepare_execution ts=700 dur=10" in result, result
+    assert "inv=8 name=chip.run.joined_launch ts=999 dur=0 observed=1 unfired=0 rc=0" in result
+    assert "inv=9" not in result
+    assert result.endswith("tail omits first pair")
+
+
+@pytest.mark.parametrize("name", sorted(_REFILL_SUITES))
+def test_dfx_failure_streams_only_the_opened_window(name, tmp_path, monkeypatch):
+    scene = _refill_scene_body(_REFILL_SUITES[name][0])
+    scene.update(os=os, parse_spans=parse_spans)
+    path = tmp_path / "host.42.log"
+    path.write_bytes(b"old history\n" * 10000)
+    opened_at = path.stat().st_size
+    with path.open("ab") as handle:
+        for inv in range(7, 1007):
+            handle.write(
+                f"[STRACE] v=1 pid=42 tid=1 inv={inv} hid=ab depth=0 "
+                f"name=chip.run.prepare_execution ts={inv * 100} dur=10\n".encode()
+            )
+        handle.write(b"refusal: current failure\n")
+        handle.write(b"[STRACE] v=1 pid=42 tid=1 inv=7 hid=ab depth=0 name=chip.run ts=999 dur=1")
+    trace = scene["_ChildTrace"].__new__(scene["_ChildTrace"])
+    trace._paths = {42: path}
+    trace._offsets = {42: opened_at}
+    original_open = Path.open
+
+    class WindowReader:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size=-1):
+            assert self.handle.tell() >= opened_at, "must not read history before the window"
+            assert 0 <= size <= 16384, "failure collection must use bounded reads"
+            return self.handle.read(size)
+
+        def __iter__(self):
+            assert self.handle.tell() >= opened_at
+            return iter(self.handle)
+
+    def guarded_open(target, *args, **kwargs):
+        handle = original_open(target, *args, **kwargs)
+        return WindowReader(handle) if target == path else handle
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    result = trace.safe_window_text()
+    assert "inv=7 name=chip.run.prepare_execution ts=700 dur=10" in result, result
+    assert "inv=8 name=chip.run.prepare_execution ts=800 dur=10" in result
+    timing = result.split("--- child", 1)[0]
+    assert "inv=9 " not in timing
+    assert "ts=999 " not in timing, "partial final records are not evidence"
+    assert "refusal: current failure" in result

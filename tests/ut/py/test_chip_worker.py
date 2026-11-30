@@ -237,6 +237,8 @@ def kernel_symbol_runtime(tmp_path_factory):
         unproven_cleanup=False,
         init_error=None,
         progress=False,
+        shared_storage=False,
+        comm_admission=False,
     ):
         nonlocal next_library_id
         key = (
@@ -253,6 +255,8 @@ def kernel_symbol_runtime(tmp_path_factory):
             unproven_cleanup,
             init_error,
             progress,
+            shared_storage,
+            comm_admission,
         )
         # Fault scripts retain their consumed failure budget in the loaded DSO.
         if finalize_failures == 0 and not init_gate and key in cache:
@@ -625,6 +629,45 @@ def kernel_symbol_runtime(tmp_path_factory):
                     """)
                 )
 
+        if shared_storage:
+            with source.open("a", encoding="utf-8") as output:
+                output.write(
+                    "int device_adopt_caller_buffer_ctx(DeviceContextHandle, void *, size_t, size_t, "
+                    "CallerStorageReleaseFn, void *) { return -79; }\n"
+                )
+
+        comm_symbols = {
+            "ensure_acl_ready_ctx",
+            "create_comm_stream_ctx",
+            "destroy_comm_stream_ctx",
+            "comm_init",
+            "comm_release_domain_windows",
+            "comm_alloc_domain_windows",
+            "comm_destroy",
+        }
+        if comm_admission:
+            with source.open("a", encoding="utf-8") as output:
+                output.write(
+                    textwrap.dedent("""
+                    #include "../platform_comm/comm.h"
+                    extern "C" int ensure_acl_ready_ctx(void *, int) { return 0; }
+                    extern "C" void *create_comm_stream_ctx(void *) { return reinterpret_cast<void *>(2); }
+                    extern "C" int destroy_comm_stream_ctx(void *, void *) { return 0; }
+                    extern "C" CommHandle comm_init(int, int, void *, const char *) {
+                        return reinterpret_cast<CommHandle>(1);
+                    }
+                    extern "C" int comm_release_domain_windows(CommHandle, uint64_t, size_t, uint32_t) {
+                        record("marker-unlink-failed"); return -1;
+                    }
+                    extern "C" int comm_alloc_domain_windows(
+                        CommHandle, uint64_t, const uint32_t *, size_t, uint32_t, size_t, uint32_t,
+                        uint64_t *, uint64_t *, size_t *, const CommWorkspaceConfig *) {
+                        return COMM_DOMAIN_ADMISSION_STOPPED;
+                    }
+                    extern "C" int comm_destroy(CommHandle) { record("comm-destroyed"); return 0; }
+                """)
+                )
+
         # These symbols are only resolved during init; any invocation is a test failure.
         # A separate TU keeps the sentinels independent of the C ABI parameter lists.
         sentinels.write_text(
@@ -634,6 +677,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                 f'std::fprintf(stderr, "unexpected runtime leaf: {symbol}\\n"); std::abort(); }}\n'
                 for symbol in (*unused_symbols, *_KERNEL_LIFECYCLE_SYMBOLS)
                 if symbol not in missing
+                and not (comm_admission and symbol in comm_symbols)
                 and not (memory and symbol in memory_symbols)
                 and not (progress and symbol in progress_symbols)
                 and not (
@@ -652,6 +696,8 @@ def kernel_symbol_runtime(tmp_path_factory):
                 "-fPIC",
                 "-I",
                 str(worker_headers),
+                "-I",
+                str(worker_headers.parent / "platform/include"),
                 str(source),
                 str(sentinels),
                 "-o",
@@ -769,6 +815,26 @@ def _submit_progress_call(worker, handle):
 
 
 class TestChipWorkerKernelSymbols:
+    def test_domain_admission_refusal_preserves_base_teardown(self, kernel_symbol_runtime, tmp_path):
+        lifecycle_log = tmp_path / "comm-lifecycle.log"
+        runtime = kernel_symbol_runtime(comm_admission=True, lifecycle_log=lifecycle_log)
+        worker = _ChipWorker()
+        try:
+            worker.init(str(runtime), os.devnull, os.devnull, "", device_id=0)
+            handle = worker.comm_init(0, 1, str(tmp_path / "root.bin"))
+            with pytest.raises(RuntimeError, match="comm_release_domain_windows"):
+                worker.comm_release_domain_windows(handle, 7, 1, 0)
+            with pytest.raises(RuntimeError, match="admission stopped"):
+                ownership = ctypes.c_uint64(0)
+                worker.comm_alloc_domain_windows(handle, 8, [0], 0, 4096, ctypes.addressof(ownership))
+            assert ownership.value == 2
+            assert worker.communication_cleanup_confirmed()
+            worker.comm_destroy(handle)
+            assert "comm-destroyed" in lifecycle_log.read_text().splitlines()
+            assert "marker-unlink-failed" in lifecycle_log.read_text().splitlines()
+        finally:
+            worker.finalize()
+
     @pytest.mark.parametrize("detail", ["", "actual operator timeout 4294967 us exceeds stream 4000 ms; adjust budget"])
     def test_program_init_failure_reports_context_detail_before_cleanup(self, kernel_symbol_runtime, tmp_path, detail):
         lifecycle_log = tmp_path / "init-error-lifecycle.log"
@@ -1071,7 +1137,9 @@ class TestWorkerNativeChip:
             first.wait(timeout=10)
             second.wait(timeout=10)
 
-    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self):
+    @pytest.mark.parametrize("mapped", [False, True])
+    @pytest.mark.parametrize("recovery_required", [False, True], ids=["safe-terminal", "unproven-terminal"])
+    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self, mapped, recovery_required):
         import ast  # noqa: PLC0415
         import inspect  # noqa: PLC0415
 
@@ -1090,6 +1158,11 @@ class TestWorkerNativeChip:
             for node in frame_loop.body
             if isinstance(node, ast.FunctionDef) and node.name == "activate_pending_runs"
         )
+        discard = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "discard_unlaunched_ccu"
+        )
         observation = next(
             node
             for node in ast.walk(frame_loop)
@@ -1099,9 +1172,17 @@ class TestWorkerNativeChip:
         events = []
         terminal_b = False
         a_run = SimpleNamespace(launched=True, lane_poisoned=False)
-        b_run = SimpleNamespace(abandon=lambda: events.append("abandon-b"))
+        # A terminal native run returns from abandon without changing its cleanup proof.
+        b_run = SimpleNamespace(abandon=lambda: events.append("abandon-b"), _owner_recovery_required=recovery_required)
         a = SimpleNamespace(
-            index=0, identity=(1,), entry_addr=100, entry_buf=b"a", activated=True, chip_run=a_run, ended_published=True
+            index=0,
+            identity=(1,),
+            entry_addr=100,
+            entry_buf=b"a",
+            activated=True,
+            native_activated=True,
+            chip_run=a_run,
+            ended_published=True,
         )
         b = SimpleNamespace(
             index=1,
@@ -1109,6 +1190,8 @@ class TestWorkerNativeChip:
             entry_addr=200,
             entry_buf=b"b",
             activated=False,
+            native_activated=False,
+            ccu_binding=None,
             chip_run=b_run,
             ended_published=False,
         )
@@ -1116,6 +1199,7 @@ class TestWorkerNativeChip:
         a.identity = (0, 0, 0, 0, 1)
         b.identity = (0, 0, 0, 0, 2)
         staged_runs = {0: a, 1: b}
+        host_uses = {b.identity} if mapped else set()
 
         def load(address):
             if terminal_b and address >= b.entry_addr:
@@ -1137,10 +1221,21 @@ class TestWorkerNativeChip:
         wrapper = ast.FunctionDef(
             name="exercise",
             args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=[ast.parse('shutdown_message = ""').body[0], activation, observation],
+            body=[ast.parse('shutdown_message = ""').body[0], discard, activation, observation],
             decorator_list=[],
         )
+
+        def release_host_use(identity):
+            assert identity == b.identity
+            host_uses.remove(identity)
+            events.append("release-host-b")
+
         context = {
+            "_StagedRun": SimpleNamespace,
+            "import_registry": SimpleNamespace(
+                host_mappings=SimpleNamespace(release=release_host_use) if mapped else None
+            ),
+            "_format_exc": worker_module._format_exc,
             "staged_runs": staged_runs,
             "device_id": 0,
             "live_execution": False,
@@ -1162,7 +1257,11 @@ class TestWorkerNativeChip:
         )
         exec(code, context)  # noqa: S102 -- source-connected host-only loop control, no SDK or replacement executor
         context["exercise"]()
-        assert events == ["abandon-b", "terminal-b", "observe-a"]
+        expected = ["abandon-b"]
+        if mapped and not recovery_required:
+            expected.append("release-host-b")
+        assert events == [*expected, "terminal-b", "observe-a"]
+        assert host_uses == ({b.identity} if mapped and recovery_required else set())
         assert not staged_runs
 
     def test_l3_failed_child_does_not_freshly_publish_unobserved_successor_success(self, l3_progress_owner):
@@ -1579,7 +1678,8 @@ class TestWorkerNativeChip:
                     worker.copy_from(result, backing)
                 assert control.test_memory_calls() == before and result == bytearray(16)
                 assert worker._abandoned_run_handles == [run] and run._keepalive
-                with pytest.raises(RuntimeError, match="ordered cleanup failed"):
+                # The unproven run keeps its touched identity, so the L2 in-flight guard refuses first.
+                with pytest.raises(RuntimeError, match="in-flight L2 run"):
                     worker.free(backing)
                 assert worker._child_alloc.get(backing.identity) is not None
                 with pytest.raises(RuntimeError, match="device teardown failed.*-77"):
@@ -3323,3 +3423,96 @@ class TestMailboxConfigRoundtrip:
             # because the nonce is urandom output and JSON carries no bytes.
             "owner_instance_id": "0f1e2d3c4b5a6978",
         }
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires ELF interposition")
+@pytest.mark.parametrize(
+    ("acquire", "release"),
+    [
+        ("physical_alloc", "physical_free"),
+        ("va_reserve", "va_release"),
+        ("map", "unmap"),
+        ("export", "unmap"),
+        ("adopt", "unmap"),
+        ("adopt", "va_release"),
+        ("adopt", "physical_free"),
+    ],
+)
+def test_source_allocation_rollback_is_owned_until_close(tmp_path, kernel_symbol_runtime, acquire, release):
+    """Run the real native allocation helper and Worker finalizer, with fake VMM driver calls."""
+    source = tmp_path / "acl.c"
+    source.write_text(
+        "#include <stdlib.h>\n"
+        "int aclInit(const char *s) { return 0; }\n"
+        "int aclrtGetDevice(int *d) { *d = 4; return 0; }\n"
+        "int aclrtGetCurrentContext(void **c) { *c = (void *)1; return 0; }\n"
+        "int aclrtSetCurrentContext(void *c) { return 0; }\n"
+        + "\n".join(
+            f"int {name}(void) {{ abort(); }}"
+            for name in (
+                "aclrtSetDevice",
+                "aclrtMemcpy",
+                "aclrtMemGetAllocationGranularity",
+                "aclrtMallocPhysical",
+                "aclrtReserveMemAddress",
+                "aclrtMapMem",
+                "aclrtMemSetAccess",
+                "aclrtMemExportToShareableHandle",
+                "aclrtMemImportFromShareableHandle",
+                "aclrtUnmapMem",
+                "aclrtReleaseMemAddress",
+                "aclrtFreePhysical",
+            )
+        )
+    )
+    library = tmp_path / "libascendcl.so"
+    subprocess.run(["cc", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    runtime = kernel_symbol_runtime(shared_storage=True)
+    program = r"""
+import os, sys
+import _task_interface as native
+runtime, acquire, release = sys.argv[1:]
+native._region_vmm_test_use_fake_driver()
+baseline = set(native._region_vmm_test_live_handles())
+worker = native._ChipWorker()
+worker.init(runtime, os.devnull, os.devnull, "", device_id=4)
+try:
+    if acquire != "adopt":
+        native._region_vmm_test_fail_stage(acquire, "after")
+    native._region_vmm_test_fail_stage(release, "before")
+    try:
+        worker._malloc_shareable(4096)
+    except RuntimeError as error:
+        assert ("adoption" if acquire == "adopt" else acquire) in str(error), str(error)
+        assert "rollback retained by Worker" in str(error), str(error)
+        assert release in str(error), str(error)
+    else:
+        raise AssertionError("injected allocation failure was not reported")
+    assert set(native._region_vmm_test_live_handles()) != baseline
+    if acquire == "adopt" and release == "unmap":
+        native._region_vmm_test_fail_stage(release, "before")
+        try:
+            worker.finalize()
+        except RuntimeError as error:
+            assert "pending storage cleanup" in str(error), str(error)
+        else:
+            raise AssertionError("failed close silently discarded pending storage")
+        assert set(native._region_vmm_test_live_handles()) != baseline
+    # Recovery uses only public owner finalization, not a private ledger handle.
+    worker.finalize()
+    assert set(native._region_vmm_test_live_handles()) == baseline
+    operations = native._region_vmm_test_issued_ops()
+    for stage in ("unmap", "va_release", "physical_free"):
+        assert operations.count(stage) <= 1, operations
+finally:
+    worker.finalize()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(runtime), acquire, release],
+        env=dict(os.environ, LD_PRELOAD=str(library)),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

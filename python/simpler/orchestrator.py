@@ -37,12 +37,12 @@ from __future__ import annotations
 import contextlib
 import operator
 import threading
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
-from .buffer import AccessMode, BackendKind, Buffer, wrap_fork_inherited
+from .buffer import AddressSpace, Buffer, _wrap_heap_allocation
 from .callable_identity import CallableHandle
 from .task_interface import (
     CallConfig,
@@ -57,12 +57,13 @@ from .task_interface import (
     RemoteAddressSpace,
     TaskArgs,
     TaskHandle,
+    TensorTransfer,
     _empty_remote_sidecar_for,
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _validate_remote_sidecar_access,
-    get_element_size,
 )
+from .workspace_config import WorkspaceEngines
 
 
 def _require_handle(
@@ -135,6 +136,8 @@ def _reject_device_args(args: object, *, kind: str) -> None:
 
     for i in range(args.tensor_count()):
         desc = args.tensor(i).buffer
+        if args.transfer(i) == TensorTransfer.MAP:
+            raise ValueError(f"{kind}: MAP requires its prepared device endpoint")
         if desc.address_space == AddressSpace.DEVICE:
             raise ValueError(
                 f"{kind}: argument {i} is a DEVICE-space tensor ({desc.backend_kind.name}); a Python "
@@ -183,12 +186,14 @@ _CALLBACK_RUN = threading.local()
 
 
 class _CallbackFrame:
-    __slots__ = ("has_submitted_task", "run_id", "worker")
+    __slots__ = ("has_submitted_task", "run_id", "worker", "initializing_domain", "domain_initialization_error")
 
     def __init__(self, worker: Any, run_id: int) -> None:
         self.worker = worker
         self.run_id = int(run_id)
         self.has_submitted_task = False
+        self.initializing_domain = False
+        self.domain_initialization_error: BaseException | None = None
 
 
 def _callback_frames() -> list[_CallbackFrame]:
@@ -218,6 +223,17 @@ def _callback_run(run_id: int, worker: Any = None):
         frames.pop()
 
 
+def _check_domain_initializer_context(worker: Any, api: str) -> None:
+    frame = _callback_frame_for(worker)
+    if frame is not None:
+        if frame.initializing_domain:
+            raise RuntimeError(f"{api}: cannot be called from a domain initializer; only CPU writes are allowed")
+        if frame.domain_initialization_error is not None:
+            raise RuntimeError(
+                f"{api}: domain initialization failed in this run"
+            ) from frame.domain_initialization_error
+
+
 def _admit_task_submission(worker: Any = None) -> None:
     """Gate one native task-submission attempt and record possible work in flight.
 
@@ -231,6 +247,7 @@ def _admit_task_submission(worker: Any = None) -> None:
     an open callback that caught a failed rollback would otherwise keep
     submitting on top of device state this worker can no longer reclaim.
     """
+    _check_domain_initializer_context(worker, "submit")
     if worker is not None:
         worker._require_no_ordered_cleanup_failure("submit")
     frame = _callback_frame_for(worker)
@@ -253,6 +270,7 @@ def direct_control(worker: Any, native_orch: Any, api: str):
     being alone: it takes the same serializer submission uses, so no run can be
     admitted between the check and the command.
     """
+    _check_domain_initializer_context(worker, api)
     frame = _callback_frame_for(worker)
     if frame is not None:
         if frame.has_submitted_task:
@@ -308,16 +326,19 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def submit_next_level(
-        self, callable_handle: Any, args: TaskArgs, config: CallConfig | None = None, *, worker: int
+        self, callable_handle: Any, args: TaskArgs, config: CallConfig | None = None, *, worker: int, ccu_bindings=None
     ) -> TaskHandle:
         """Submit a NEXT_LEVEL task by registered callable handle.
 
         ``callable_handle`` must be returned by ``Worker.register``. Tags inside ``args`` drive deps.
         ``worker`` is the exact stable NEXT_LEVEL worker id that runs the
         task. For L3 chip dispatch, these are the existing chip worker ids.
+        ``ccu_bindings`` is a sequence of domain registration handles used by this rank.
+        Bindings are explicit; scalar arguments do not select a communication domain.
         Returns an opaque ``TaskHandle`` accepted by ``TaskArgs.add_dep`` or
         ``TaskArgs.add_dep_wait`` during the same orchestration run.
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level")
         cfg = config if config is not None else CallConfig()
         cpp_worker_id = _require_next_level_worker_id(worker, argument="worker")
         expected_namespace = (
@@ -332,6 +353,8 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
         )
+        if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
+            raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
@@ -345,6 +368,12 @@ class Orchestrator:
             remote_sidecar = None
         _validate_remote_sidecar_access(c_args, remote_sidecar)
         worker = self._worker
+        if worker is not None and target_namespace == "LOCAL_CHIP":
+            c_args = worker._prepare_ccu_submission(
+                callable_handle, [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
+            )[0]
+        if worker is not None:
+            worker._acquire_child_host_args(c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP")
         # Provenance validation precedes run ownership publication. Once a remote
         # ref is published, only the run fence may release it because the native
         # submit can commit before an exception reaches Python.
@@ -372,6 +401,7 @@ class Orchestrator:
         config: CallConfig | None = None,
         *,
         workers: list,
+        ccu_bindings=None,
     ) -> TaskHandle:
         """Submit a group of NEXT_LEVEL tasks (N TaskArgs → N worker selections, 1 DAG node).
 
@@ -381,8 +411,12 @@ class Orchestrator:
         ``args_list`` becomes one per-rank mailbox request: MPI rank
         ``workers[i]`` executes only ``args_list[i]``. A single worker id remains
         directed and is never silently widened to the whole group.
+        ``ccu_bindings`` is either a common sequence of domain registration handles or
+        a mapping from every submitted worker id to its own sequence (possibly empty).
+        Only listed missions launch; algorithm participation is the caller's responsibility.
         Returns one opaque ``TaskHandle`` for the group DAG node.
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
         worker_ids = [_require_next_level_worker_id(value, argument="workers entries") for value in workers]
         if len(worker_ids) != len(args_list):
@@ -416,6 +450,8 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
         )
+        if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
+            raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             for worker_id in worker_ids:
                 self._worker._require_local_next_level_target(worker_id, api="submit_next_level_group")
@@ -453,9 +489,14 @@ class Orchestrator:
         # must be live on that member's exact submitted target.
         # Run this fallible analysis before publishing remote-ref ownership.
         worker = self._worker
+        if worker is not None and target_namespace == "LOCAL_CHIP":
+            c_args_list = worker._prepare_ccu_submission(
+                callable_handle, worker_ids, c_args_list, ccu_bindings=ccu_bindings
+            )
         member_checks: list[tuple[int, TaskArgs]] = []
         if worker is not None:
             for g, c_args in enumerate(c_args_list):
+                worker._acquire_child_host_args(c_args, worker_ids[g], device_target=target_namespace == "LOCAL_CHIP")
                 if worker._names_device_allocation(c_args):
                     member_checks.append((g, c_args))
         prov_guard: Any = (
@@ -486,6 +527,7 @@ class Orchestrator:
 
         ``args`` may be omitted for a tag-less task (no dependencies, no outputs).
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub")
         if args is None:
             args = TaskArgs()
         digest, kind, target_namespace, _eligible_worker_ids = _require_handle(
@@ -503,6 +545,7 @@ class Orchestrator:
 
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
+        _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub_group")
         digest, kind, target_namespace, _eligible_worker_ids = _require_handle(
             callable_handle,
             kind="orch.submit_sub_group",
@@ -535,7 +578,9 @@ class Orchestrator:
         buffers: Sequence[CommBufferSpec] = (),
         retain_after_run: bool = False,
         workers: Sequence[int] | None = None,
-        workspace_engines: Sequence[str] = (),
+        workspace_engines: WorkspaceEngines = (),
+        memory_source: AddressSpace = AddressSpace.DEVICE,
+        initializer: Callable[[CommDomainHandle], None] | None = None,
     ) -> CommDomainHandle:
         """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
 
@@ -546,9 +591,22 @@ class Orchestrator:
         ``workers`` is the legacy L3 spelling; it cannot be combined with ``members``.
         Retained domains survive successful runs until explicit release or Worker.close().
         Domains provide synchronous mapped-window communication by default.
-        On A5, workspace_engines adds asynchronous resources from sdma/urma/rdma.
-        SDMA and URMA may share a domain. RDMA requires a separate domain with
-        its own low-address window. Explicit selection is limited to L3 A5.
+        On A5, workspace_engines accepts names from sdma/urma/rdma/ccu, or a mapping
+        from those names to SdmaConfig/UrmaConfig/RdmaConfig/CcuConfig. Name sequences use
+        default settings. Configuration is immutable for the domain's lifetime.
+        URMA requires a dedicated domain. Peer access uses registered memory
+        through the URMA workspace. RDMA requires a separate domain with
+        its own low-address window.
+        ``memory_source=AddressSpace.HOST`` creates independent Host windows on
+        onboard L3 A2/A3 and A5 TMR. Local device access uses MTE. For A5 peer
+        access, request ``workspace_engines=("urma",)``. For A2/A3 peer access,
+        enable SDMA on the Worker and request ``workspace_engines=("sdma",)``.
+        L3 CPU access uses ``Buffer.shm.buf`` and ``domain.buffer_range(name)``.
+        ``initializer(domain)`` optionally fills all Host rank windows synchronously
+        on the L3 CPU after mapping/registration and before this call returns.
+        Only L3 Host-source domains support it. It must return None and may not
+        submit tasks, issue Worker/control operations, or release the domain.
+        Failure rolls back creation; live CPU exports can defer physical cleanup.
         """
         if (members is None) == (workers is None):
             raise TypeError("provide exactly one of members or legacy workers")
@@ -561,10 +619,12 @@ class Orchestrator:
             buffers,
             retain_after_run,
             workspace_engines=workspace_engines,
+            memory_source=memory_source,
+            initializer=initializer,
             reuse=False,
         )
 
-    def get_or_allocate_domain(
+    def get_or_allocate_domain(  # noqa: PLR0913 -- same configuration contract as allocate_domain
         self,
         *,
         name: str,
@@ -572,18 +632,43 @@ class Orchestrator:
         window_size: int,
         buffers: Sequence[CommBufferSpec] = (),
         retain_after_run: bool = False,
-        workspace_engines: Sequence[str] = (),
+        workspace_engines: WorkspaceEngines = (),
+        memory_source: AddressSpace = AddressSpace.DEVICE,
+        initializer: Callable[[CommDomainHandle], None] | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
 
         Member order, full buffer definitions, window request, retention and topology must match.
-        A hit neither allocates nor initializes the existing window.
+        A hit neither allocates nor initializes the existing window, even if a
+        different ``initializer`` is supplied. The callback is not retained or
+        compared as configuration. Recreating a released domain initializes again.
+        See ``allocate_domain`` for the synchronous Host initializer contract.
         """
         return self._domain(
-            name, members, window_size, buffers, retain_after_run, workspace_engines=workspace_engines, reuse=True
+            name,
+            members,
+            window_size,
+            buffers,
+            retain_after_run,
+            workspace_engines=workspace_engines,
+            memory_source=memory_source,
+            initializer=initializer,
+            reuse=True,
         )
 
-    def _domain(self, name, members, window_size, buffers, retain_after_run, *, workspace_engines=(), reuse):
+    def _domain(
+        self,
+        name,
+        members,
+        window_size,
+        buffers,
+        retain_after_run,
+        *,
+        workspace_engines=(),
+        memory_source=AddressSpace.DEVICE,
+        initializer=None,
+        reuse,
+    ):
         if self._worker is None:
             raise RuntimeError("domain allocation requires an Orchestrator bound to a Worker")
         return self._worker._comm_domain(
@@ -594,6 +679,8 @@ class Orchestrator:
             retain_after_run=retain_after_run,
             reuse=reuse,
             workspace_engines=workspace_engines,
+            memory_source=memory_source,
+            initializer=initializer,
         )
 
     def get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
@@ -660,10 +747,10 @@ class Orchestrator:
         buffer: str | None = None,
         offset: int = 0,
     ) -> None:
-        """Synchronously stage bytes; does not wait for queued tasks.
+        """Synchronously stage bytes into a Device-source domain.
 
         L3 staging precedes task submission and stays within declared buffer slices.
-        L4 keeps its existing window copy path.
+        Use `Buffer.shm.buf` and `domain.buffer_range(name)` for Host-source domains.
         """
         self._copy_domain(handle, domain_rank, bytes(data), buffer, offset, writing=True)
 
@@ -676,7 +763,7 @@ class Orchestrator:
         buffer: str | None = None,
         offset: int = 0,
     ) -> bytes:
-        """Synchronously read bytes with the same range and ordering rules as copy_to_domain."""
+        """Synchronously read Device-source bytes with the same rules as copy_to_domain."""
         return cast(bytes, self._copy_domain(handle, domain_rank, int(nbytes), buffer, offset, writing=False))
 
     copy_to_global_domain = copy_to_domain
@@ -785,10 +872,12 @@ class Orchestrator:
         Prefer the ``scope()`` context manager, which pairs the end for you. Every
         ``scope_begin()`` must be matched by a ``scope_end()``.
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.scope_begin")
         self._o.scope_begin()
 
     def scope_end(self) -> None:
         """Close the scope opened by the matching ``scope_begin()``."""
+        _check_domain_initializer_context(self._worker, "Orchestrator.scope_end")
         self._o.scope_end()
 
     @contextlib.contextmanager
@@ -799,6 +888,7 @@ class Orchestrator:
         reclaim independently of the outer scope (see Strict-1 in
         ``.claude/plans/HIERARCHICAL_RUNTIME_REFACTOR.md``).
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.scope")
         self._o.scope_begin()
         try:
             yield self
@@ -895,26 +985,15 @@ class Orchestrator:
         ``worker.alloc_shared_tensor``, additionally registered as an L3-L2 orch-comm host buffer so it
         may back an L3-L2 message-queue payload.
         """
+        _check_domain_initializer_context(self._worker, "Orchestrator.alloc")
         assert self._worker is not None, "orch.alloc requires an L3+ orchestration context"
         shape_t = tuple(int(s) for s in shape)
-        nbytes = get_element_size(dtype)
-        for s in shape_t:
-            nbytes *= s
         identity = self._worker._burn_buffer_identity()
         # alloc keys the synthetic producer slot by the ref's canonical identity (not a raw VA), so a
         # consumer named via handle.tensor(...) dependency-wires to it. Same managed backing as
         # worker.alloc_shared_tensor; additionally registered as an L3-L2 orch-comm host buffer.
-        va = int(self._o.alloc(list(shape_t), dtype, identity))
-        handle = wrap_fork_inherited(
-            va,
-            int(nbytes),
-            bytes(identity.owner_instance_id),
-            int(identity.buffer_id),
-            f"L{self._worker.level}",
-            generation=int(identity.generation),
-            access=AccessMode.READWRITE,
-            backend_kind=BackendKind.FORK_SHM,
-        )
+        va, descriptor = self._o._alloc_shared_buffer(list(shape_t), dtype, identity)
+        handle = _wrap_heap_allocation(int(va), descriptor, identity, f"L{self._worker.level}")
         self._worker._register_worker_chip_orch_comm_host_buffer(handle)
         return handle
 

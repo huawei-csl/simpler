@@ -45,12 +45,11 @@ struct EntryPoints {
     void (*entry)(const ChipTaskArgs &);
     void (*bind)(OrchContext *);
     void (*finish)();
-} entry_points{entry, bind, nullptr}, other_entry_points{other_entry, other_bind, nullptr};
+} entry_points{entry, bind, []() {}}, other_entry_points{other_entry, other_bind, []() {}};
 }  // namespace
 
 void *primary_entry_points() { return &entry_points; }
 void *alternate_entry_points() { return &other_entry_points; }
-void set_dep_gen_capture(bool enabled) { dep_gen_host_graph_set_enabled(enabled); }
-uint32_t arena_bank(uint32_t slot) { return slot; }
+uint32_t arena_bank(uint32_t slot) { return pipeline_resource_banks_for_slot(*get_pipeline_contract(), slot).image; }
 
 }  // namespace native_admission_test

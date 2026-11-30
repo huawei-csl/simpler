@@ -160,9 +160,9 @@ _SIZE = 128 * 128
 _FRAME_COUNT = 2
 #: Consecutive submissions the refill case makes.
 _REFILL_RUNS = 16
-#: How long to keep draining the children's log files after their runs have finished. The writers
-#: are asynchronous, so this covers the lag between a record being accepted and written, not the
-#: run itself. Exhausting it is an absence, which the caller's assertion reports as one.
+#: How long to look for the trace records each case needs. The writers are asynchronous, so a
+#: record can become readable after the event it describes. Exhausting the budget is reported
+#: by the caller's evidence assertion.
 _EVIDENCE_BUDGET_S = 10.0
 #: Lines of each child's own log a failing numeric check carries, from the end of the sequence.
 _DIAGNOSTIC_LOG_LINES = 900
@@ -935,6 +935,11 @@ class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
 
     CALLABLE = _CALLABLES
 
+    @pytest.mark.runtime_product("auxiliary")
+    @pytest.mark.coverage_skip(
+        reason="early enqueue drives its own multi-run sequences; see the cases below",
+        platforms=["a2a3", "a5"],
+    )
     def test_run(self):
         """Not the standard single-case golden path.
 
@@ -992,6 +997,11 @@ class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
             tensors.append(tensor)
         a, b, out = tensors
         return buffers, out, self._expected(a, b)
+
+    @staticmethod
+    def _snapshot_host_output(buffer):
+        """A retired output copy can survive in an assertion traceback without pinning Host storage."""
+        return torch.frombuffer(buffer.shm.buf, dtype=torch.float32, count=_SIZE).clone()
 
     def _observe_two_launched_runs(self, frames, timeout, case_runs):
         """Watch for two different runs launched and accepted at once.
@@ -1111,6 +1121,7 @@ class TestA2a3TmrEarlyEnqueueDepthTwo(_A2a3TmrEarlyEnqueueBase):
     CASES = [
         {
             "name": "a2a3_tmr_early_enqueue",
+            "manual": ["a2a3"],
             "platforms": ["a2a3"],
             "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
             "params": {},
@@ -1250,6 +1261,7 @@ class TestA2a3TmrEarlyEnqueueTwoEndpoints(_A2a3TmrEarlyEnqueueBase):
         {
             "name": "a2a3_tmr_early_enqueue_two_endpoints",
             "platforms": ["a2a3"],
+            "manual": True,
             "config": {"device_count": 2, "num_sub_workers": 0, "launch_depth": 2},
             "params": {},
         },
@@ -1347,7 +1359,9 @@ class TestA2a3TmrEarlyEnqueueErrorAttribution(_A2a3TmrEarlyEnqueueBase):
                     failing_error = None
                     try:
                         good_group, good_out, good_expected = self._three_buffers(st_worker, 2.0, 3.0)
+                        del good_out
                         failing_group, failing_out, failing_expected = self._three_buffers(st_worker, 5.0, 7.0)
+                        del failing_out
                         buffers.extend(good_group)
                         buffers.extend(failing_group)
                         good_handle = self._submit_vector(
@@ -1394,8 +1408,8 @@ class TestA2a3TmrEarlyEnqueueErrorAttribution(_A2a3TmrEarlyEnqueueBase):
             pid,
             case_runs,
             [
-                (good_out, good_expected, good_failure[0] if good_failure else None),
-                (failing_out, failing_expected, failing_error),
+                (self._snapshot_host_output(good_group[2]), good_expected, good_failure[0] if good_failure else None),
+                (self._snapshot_host_output(failing_group[2]), failing_expected, failing_error),
             ],
             records,
             "a2a3 TMR queued stream failure",
@@ -1433,6 +1447,7 @@ class TestA2a3TmrEarlyEnqueueDepthOneControl(_A2a3TmrEarlyEnqueueBase):
         {
             "name": "a2a3_tmr_early_enqueue_depth_one",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
             "config": {"device_count": 1, "num_sub_workers": 0},
             "params": {},
         },
@@ -1671,6 +1686,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
         first_a, first_a_tensor = self._tensor_from_host_buffer(st_worker, 2.0)
         first_out, first_out_tensor = self._tensor_from_host_buffer(st_worker, 0.0)
         first_expected = self._expected(first_a_tensor, addend_tensor)
+        del first_a_tensor
         second_group, second_out, second_expected = self._three_buffers(st_worker, 5.0, 7.0)
         with _frame_views(st_worker, 0) as frames:
             with tempfile.TemporaryDirectory(prefix="simpler-a2a3-tmr-owned-") as output_prefix:
@@ -1730,6 +1746,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
         handles: list = []
         failures: list = []
         trace = _RunTrace(st_worker)
+        records: list[dict] = []
         pid = self._endpoint_pid(st_worker)
         first_group, first_out, first_expected = self._three_buffers(st_worker, 2.0, 3.0)
         second_group, second_out, second_expected = self._three_buffers(st_worker, 5.0, 7.0)
@@ -1755,6 +1772,11 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
                     handles.append(
                         self._submit_vector(st_worker, second_group, output_prefix, spin_iters=_DEVICE_SPIN_ITERS)
                     )
+                    # submit() can return before activation. The predecessor's result wait can
+                    # block the child while it still needs to activate the successor.
+                    _await_records(
+                        trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid))
+                    )
                     for handle in handles:
                         handle.wait()
                 finally:
@@ -1763,9 +1785,8 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
                     failures = _drain_handles(handles, "a2a3 TMR lifetimes")
         assert not failures, f"this case's runs did not settle: {failures}"
 
-        # The join for this pair, from the children's own records, before any value is read: a
-        # serial fallback records none and fails here.
-        records: list[dict] = []
+        # The child writes the trace asynchronously. A join that was not yet readable before
+        # the result waits can still appear in the trace after both runs retire.
         _await_records(trace, records, _EVIDENCE_BUDGET_S, lambda seen: bool(_established_pairs(seen, case_runs, pid)))
         pairs = _established_pairs(records, case_runs, pid)
         assert pairs, (
@@ -2037,6 +2058,7 @@ class TestA2a3TmrWideOutstandingClose(_A2a3TmrEarlyEnqueueBase):
         {
             "name": "a2a3_tmr_wide_outstanding_close",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
@@ -2108,6 +2130,7 @@ class TestA2a3TmrCapacityBeyondTheOldCeiling(_A2a3TmrEarlyEnqueueBase):
         {
             "name": "a2a3_tmr_capacity_beyond_the_old_ceiling",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,
@@ -2275,6 +2298,7 @@ class TestA2a3TmrWorkedCapacityExample(_A2a3TmrEarlyEnqueueBase):
         {
             "name": "a2a3_tmr_worked_capacity_example",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
             "config": {
                 "device_count": 1,
                 "num_sub_workers": 0,

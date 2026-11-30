@@ -1,0 +1,208 @@
+# WSE simulation
+
+`wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
+`host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
+There is no AICPU component or WSE-specific Python binding. Applications use the
+ordinary `Worker`, `Buffer`, `TaskArgs`, `CallConfig` and `RunHandle` interfaces.
+
+## Build and test
+
+From the repository root, use a project-local virtual environment and the same
+build tools as the other simulator targets. Host/PE runtimes use the ordinary
+Host C++ compiler with C++17. User simulation kernels use the existing GCC 15
+toolchain shared by all simulator platforms.
+
+```sh
+python3 -m venv --system-site-packages .venv
+. .venv/bin/activate
+pip install 'scikit-build-core>=0.10.0' 'nanobind>=2.0.0,<3' 'cmake>=3.20'
+pip install --no-build-isolation --config-settings=build.targets=build_package_wsesim -e '.[test]'
+python -m pytest examples tests/st --platform wsesim --device 0 --max-parallel 1 \
+  --pto-session-timeout 1200 --require-pto-isa --manual exclude
+```
+
+Default installation discovers WSE alongside A3/A5 when the Host compilers are available.
+`build_package_sim` explicitly builds all supported simulators, including WSE. Individual
+platform jobs use their own `build_package_<platform>` target. The WSE job needs
+only WSE runtime binaries; foreign kernel images used for rejection tests do not
+require loading the foreign runtime.
+A5-only changes do not select the WSE scene job. Shared unit-test and lint jobs
+retain coverage across platforms.
+
+The installed wheel includes WSE sources, configuration and headers under
+`simpler_setup/_assets`, as it does for the other platforms. The platform compiler
+uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
+
+WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
+AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
+The kernel ELF declares `wsesim` as its simulator family and uses A5 CPU
+instruction semantics. The cache key includes the compiler inputs and the
+headers included by each kernel.
+
+## Device configuration and memory
+
+The device model is defined by
+[`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
+The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, including
+a 256 KiB runtime reservation. Change this build input and rebuild to use another
+fixed device model. Configuration is not changed through Python during execution.
+
+Worker initialization maps local SRAM, chip-global memory and the two chip-shared
+synchronization regions. The host gets data addresses with
+`worker.get_base_addr(coreid=...)` or `worker.get_base_addr(memory="global")`.
+A kernel obtains its synchronization region from its execution context with
+`get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).
+
+## Execution
+
+SS (SuperScalar) is WSE's single-Core unit of computation. Each Block runs
+one SS kernel entry, which can perform matrix operations, vector operations,
+or both. An SPMD launch runs the same SS program with a distinct `block_id`
+for each Block. A Graph expresses dependencies between these launches.
+
+Every run uses all configured Cores. A task's logical Block count comes from
+`CoreTaskArgs.launch_spec.block_num()`, independently of the device width.
+Host submission supplies a Core ID for every Block. Cores with no work are
+idle. Each PE runs its assigned Blocks in calendar order. A task completes
+once every participating PE in every Block has finished.
+
+A Block runs on one to four distinct local PEs. Each PE reads its physical
+coordinates with `get_core_id()` and `get_pe_id()`. WSE
+orchestration specifies Block placement and may provide per-Block arguments. The
+Python caller still uses ordinary `worker.submit(...)` or `worker.run(...)`.
+See [Block deployment](deployment.md).
+
+At bind, the Host builds a calendar for each Core from ordinary tasks and the
+bound Graph invocations. Each kernel Block occupies one row on its assigned
+Core. Among Blocks with the same earliest start, the Host favors the longest
+remaining dependency path, then the lower task and Block IDs. The functional
+simulator assigns each row a unit cost. Graph enter and exit nodes carry
+dependencies and occupy zero rows. All Blocks of a producer must retire before
+a dependent task can start, even when their Cores differ.
+
+The WSE planner adapts the Host scheduling policy from
+[A5 HBG #3262](https://github.com/hw-native-sys/simpler/pull/3262).
+The Host binds Graph instances and publishes each participating PE's rows
+in the order selected for its Core. During admission, the runtime resolves
+each Block's arguments into Core SRAM. Each PE advances its own calendar
+cursor and checks the producer signals for its current row. Independent
+Blocks placed on disjoint PEs can overlap on the same Core.
+
+Tensor access sets from all Blocks participate in dependency construction,
+including native Graph recording, rebinding and replay. Application Tensor
+storage is predeclared; no dynamic `TensorCreateInfo` output allocation is
+needed. The vector example demonstrates a four-task DAG with fixed intermediate
+views. Tests cover predicates, cross-Core access, counter publication and Graph replay.
+
+## Operations and diagnostics
+
+The temporary operation backend lives in `platform/sim/operations`, with public
+WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations. Kernel synchronization uses ordinary loads, stores and atomics on application sync SRAM.
+
+The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
+compatible PTO kernels. The temporary WSE operations are not a complete native
+Linx backend. PTO-ISA #418 is an operation-level integration reference, not a
+replacement for WSE scheduling, SRAM ownership or Worker lifetime management.
+
+With `CallConfig.output_prefix`, WSE emits `calendar.json`, `wse_events.jsonl`
+and `wse_sram.json`. Read `pes[core][pe]` in `calendar.json` to see the ordered
+work for a physical PE. Each row gives the physical `core_id` and `pe_id`,
+the task and Block, its planned tick, and `waits` (direct producer task IDs).
+Idle PEs have an empty list. A Block placed on Core 2 using PEs 3 and 2
+appears in both `pes[2][3]` and `pes[2][2]`. Both inherit the Block's planned
+tick and the task's producers. The `cores` and top-level `waits` tables give
+the planned Block schedule and task dependency graph. Ticks use the unit-cost
+model. Compare the kernel starts on each physical PE with its rows in `pes`
+to check the actual execution order. Dependency capture also emits `deps.json`.
+`wse_prepare_error.txt` records a PE run-admission failure, including runtime SRAM
+capacity exhaustion, before the execution start gate opens. Device PMU, scope
+statistics and argument dumping are unsupported.
+
+See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
+for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
+for application synchronization, calendar words and the corresponding PE swimlane.
+
+### PE swimlane
+
+Set `CallConfig.enable_chip_swimlane` to the desired collection level and give
+`output_prefix` a separate directory for each run. The level controls the
+samples taken by the simulator. Use the integer `1` for execution only. The
+Python boolean `True` selects level 4.
+
+| Level | Observation | Question it answers |
+| ----- | ----------- | ------------------- |
+| 1 | Entry and return of each executed PE kernel | Which SS or Group Block ran on this physical PE, and when? |
+| 2 | Level 1 plus first calendar-row read, input readiness for a synchronized Group, Group start condition satisfied, per-PE readiness and row retirement, task completion and predicate skips | What gated this PE, when did its kernel run, and when did it finish its row? |
+| 3 | Level 2 plus measured row reads, predecessor checks, blocked waits, argument preparation and row retirement | Where did the PE spend its scheduling time? |
+| 4 | Same samples as level 3 in wsesim | Use the common four-level configuration. |
+
+Convert the raw file offline and open the resulting `merged_swimlane.json` in Perfetto.
+
+```bash
+python -m simpler_setup.tools.swimlane_converter path/to/chip_swimlane_records.json
+```
+
+Perfetto displays each level in its own process group. L1 contains kernel
+execution, L2 shows each calendar row from scheduling through completion,
+and L3 contains the measured scheduler phases. Within each group the tracks are flat, ordered
+from `Core 0 / PE 0` through `Core 0 / PE 3`, then `Core 1 / PE 0`. Select a kernel
+to see its task, Block, `core_id` and `pe_id`. A skipped Block has a marker at level 2. The timeline
+uses the simulator monotonic clock and includes Host scheduling. For captures
+using version 2 of the WSE records, `--wse-level 1` can render the execution
+intervals from an existing higher-level capture.
+
+On the L2 PE track, `Kernel running` uses the same entry and return timestamps
+as L1. `Completion` measures the elapsed time from kernel return until that PE
+has retired its calendar row, including reacquiring the simulator lock.
+A dependency arrow starts at the actual publication inside the final PE's
+`Completion` interval. A producer with consumers but no enclosing interval
+(for example, a control task) supplies a point for its outgoing arrows.
+Older captures without a row-retirement timestamp omit the completion interval.
+
+At level 2 a predecessor completion flows to each participating PE when it
+observes its inputs are ready. With independent start, that PE can proceed
+immediately. With synchronized start, the PE also waits for the Group. The
+last participant satisfies the Group start condition. Each PE then observes
+release and prepares to enter its kernel. The view separates time waiting
+for the last participant from time taken to resume after release. At level 3,
+the additional PE detail track shows individual checks and blocking waits.
+
+Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
+
+## Implementation boundary
+
+WSE implements the existing runtime C ABI in its own Host sources. The explicit
+`host_runner`, `runtime_api`, `run_context` and
+`launch_transaction` files own WSE execution and memory lifetime. The WSE
+Graph submit units retain complete Block access sets while reusing unchanged
+common HBG declarations and other graph algorithms.
+
+WSE compiles the A5 PMU, profiling-copy and compiler-info sources into its own
+runtime. Its headers also reference shared argument and mailbox definitions.
+Include dependencies and the runtime source stamp invalidate caches when shared
+inputs change.
+
+WSE predicate scenes reuse four A5 kernel fixtures. The WSE orchestration supplies
+the execution Core for each task.
+A5-only changes deliberately do not select the independent WSE scene job,
+including changes to reused sources. For changes to A5 product sources,
+`packaging-matrix` and `ut` build WSE through their default installation, covering
+compilation and interface coupling. These build checks cannot detect behavior-only
+changes in reused sources or validate WSE use of A5 predicate fixtures.
+Such changes still need targeted WSE scene validation; test-only fixture changes do
+not select those product-build jobs.
+
+The WSE backend exports `requires_aicpu_executor()` with a zero result. A backend
+without this optional query retains the existing mandatory AICPU path.
+
+Shared platform integration is limited to registering `wsesim`, selecting its
+compiler inputs, and accepting a runtime without an AICPU binary. Other platform
+Worker paths, public data layouts, allocation error handling and cache-input
+scope remain unchanged.
+
+## Limits
+
+This is CPU functional simulation, not instruction timing, physical register
+allocation or hardware execution. Communication engines, execution-fault
+recovery and forced kernel interruption are outside this backend. The supported
+user path is direct L2 WSE execution with `host_build_graph`. Supply local device Tensor views from the owning Worker for kernel arguments.

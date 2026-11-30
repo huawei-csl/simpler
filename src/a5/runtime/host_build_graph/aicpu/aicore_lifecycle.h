@@ -15,21 +15,19 @@
 #include <cstdint>
 
 #include "common/core_type.h"
+#include "common/device_phase.h"
 #include "common/platform_config.h"
 
 class Runtime;
-struct AicpuThreadLifecycleTrace;
 class AicoreLifecycleTestPeer;
 
 class AicoreLifecycle {
 public:
     int32_t pre_handshake_init(Runtime *runtime, int32_t aicpu_thread_num, uint64_t regs_base);
     void handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads);
-    int32_t post_handshake_init(Runtime *runtime);
-    void publish_context_partition(Runtime *runtime, int32_t thread_idx);
-    void begin_bootstrap_wait(int32_t thread_idx);
-    void end_bootstrap_wait(int32_t thread_idx);
-    int32_t wait_bootstrap_complete(Runtime *runtime);
+    int32_t validate_discovery();
+    int32_t initialize_pmu(Runtime *runtime);
+    void publish_lifecycle_start() const;
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
     void signal_shutdown_partition(int32_t thread_idx);
     int32_t finish_shutdown_partition(int32_t thread_idx, Runtime *runtime);
@@ -59,6 +57,17 @@ public:
     bool cores_retired() const {
         return core_count_ > 0 && retired_core_count_.load(std::memory_order_acquire) == core_count_;
     }
+    // Called after all shutdown partitions arrive; consumes their saved reports.
+    bool retired_work_window(AicoreWorkWindow &out, bool allow_idle) const;
+    // This run's discovered cores, for a scheduler mode that configures them
+    // itself. Valid once every thread has finished handshake_partition.
+    int32_t core_count() const { return core_count_; }
+    CoreType core_type(int32_t worker) const { return cores_[worker].core_type; }
+    // Whether `worker` reported to this run: only an accepted report fills its
+    // register address, so a silent worker must not be told READY.
+    bool core_reported(int32_t worker) const { return cores_[worker].reg_addr != 0; }
+    uint64_t core_reg_base(int32_t worker) const { return cores_[worker].reg_addr; }
+    void retain_peer_dmb_group() { peer_dmb_group_ = true; }
     void deinit();
 
 private:
@@ -71,24 +80,23 @@ private:
         CoreType core_type;
     };
 
-    struct ThreadHandshakeTiming {
-        uint64_t start_cycles;
-        uint64_t end_cycles;
+    struct alignas(64) ThreadWorkWindow {
+        AicoreWorkWindowAccumulator summary;
     };
-
-    AicpuThreadLifecycleTrace *thread_lifecycle_trace(int32_t thread_idx);
-    bool collect_run_pmu_records(Runtime *runtime, uint64_t *missing_out);
 
     CoreState cores_[kMaxWorkers]{};
     uint32_t physical_core_ids_[kMaxWorkers]{};
-    ThreadHandshakeTiming thread_handshake_timing_[PLATFORM_MAX_AICPU_THREADS]{};
+    ThreadWorkWindow thread_work_windows_[PLATFORM_MAX_AICPU_THREADS]{};
     std::atomic<bool> handshake_failed_{false};
-    // Cores this run proved are no longer executing: one per core that
-    // acknowledged exit, plus one per core no window was ever opened on. Read
-    // against `core_count_` before anything reads what a core wrote.
+    // Cores this run proved are no longer executing, counted only after their
+    // acknowledged release. A missing startup report supplies no such proof.
     std::atomic<int32_t> retired_core_count_{0};
-    AicpuThreadLifecycleTrace *lifecycle_traces_{nullptr};
+    bool pmu_initialized_{false};
+    bool peer_dmb_group_{false};
     int32_t core_count_{0};
     int32_t aicpu_thread_num_{0};
     uint64_t regs_base_{0};
+    volatile uint32_t *lifecycle_notify_{nullptr};
+    uint32_t lifecycle_start_{0};
+    uint32_t *rejected_exit_{nullptr};
 };

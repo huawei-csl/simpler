@@ -6,28 +6,30 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Immutable configuration used by both domain allocation backends."""
+"""Communication-domain configuration and borrowed Host buffer mappings."""
 
 from __future__ import annotations
 
 import operator
 from dataclasses import dataclass, fields
+from multiprocessing import resource_tracker
 from typing import TYPE_CHECKING
+
+from _task_interface import AddressSpace
+
+from ._host_exports import HostSharedMemory, seal_host_mappings  # noqa: F401 -- shared public cleanup helper
+from .workspace_config import (
+    CcuConfig,
+    UrmaConfig,
+    WorkspaceEngineConfig,
+    normalize_workspace_configs,
+)
+from .workspace_config import (
+    normalize_workspace_engines as normalize_workspace_engines,  # noqa: PLC0414 -- preserve this module's export
+)
 
 if TYPE_CHECKING:
     from .task_interface import CommBufferSpec
-
-
-def normalize_workspace_engines(workspace_engines) -> tuple[str, ...]:
-    if isinstance(workspace_engines, str) or workspace_engines is None:
-        raise TypeError("workspace_engines must be a sequence of engine names")
-    names = tuple(workspace_engines)
-    if any(name not in ("sdma", "urma", "rdma") for name in names) or len(set(names)) != len(names):
-        raise ValueError("workspace_engines requires distinct names from sdma, urma, rdma")
-    workspace_engines = tuple(sorted(names))
-    if "rdma" in workspace_engines and len(workspace_engines) > 1:
-        raise ValueError("RDMA domains do not map peer windows; use separate domains for other engines")
-    return workspace_engines
 
 
 @dataclass(frozen=True)
@@ -53,9 +55,20 @@ class DomainConfig:
     retain_after_run: bool
     topology: tuple
     workspace_engines: tuple[str, ...] = ()
+    memory_source: AddressSpace = AddressSpace.DEVICE
+    workspace_configs: tuple[tuple[str, WorkspaceEngineConfig], ...] = ()
 
     @classmethod
-    def capture(cls, members, window_size, buffers, retain_after_run, topology, workspace_engines=()):
+    def capture(
+        cls,
+        members,
+        window_size,
+        buffers,
+        retain_after_run,
+        topology,
+        workspace_engines=(),
+        memory_source=AddressSpace.DEVICE,
+    ):
         snapshot = tuple(
             (
                 str(b.name),
@@ -85,11 +98,28 @@ class DomainConfig:
                 )
         if sum(b[3] for b in snapshot) > window_size:
             raise ValueError("domain buffers exceed window_size")
-        workspace_engines = normalize_workspace_engines(workspace_engines)
-        return cls(members, window_size, snapshot, bool(retain_after_run), tuple(topology), workspace_engines)
+        if memory_source not in (AddressSpace.HOST, AddressSpace.DEVICE):
+            raise ValueError("domain memory_source must be AddressSpace.HOST or AddressSpace.DEVICE")
+        configs = normalize_workspace_configs(workspace_engines)
+        names = tuple(name for name, _ in configs)
+        return cls(
+            members, window_size, snapshot, bool(retain_after_run), tuple(topology), names, memory_source, configs
+        )
+
+    def urma_config(self) -> UrmaConfig:
+        for _, config in self.workspace_configs:
+            if isinstance(config, UrmaConfig):
+                return config
+        return UrmaConfig()
+
+    def ccu_config(self) -> CcuConfig:
+        for _, config in self.workspace_configs:
+            if isinstance(config, CcuConfig):
+                return config
+        return CcuConfig()
 
     def workspace_mask(self) -> int:
-        return sum(1 << ("sdma", "urma", "rdma").index(name) for name in self.workspace_engines)
+        return sum(1 << ("sdma", "urma", "rdma", "ccu").index(name) for name in self.workspace_engines)
 
     def specs(self) -> list[CommBufferSpec]:
         from .task_interface import CommBufferSpec  # noqa: PLC0415
@@ -102,3 +132,26 @@ class DomainConfig:
             if before != after:
                 return f"{item.name}: {before!r} != {after!r}"
         return ""
+
+
+class HostBufferMapping(HostSharedMemory):
+    """Borrow an L2-owned POSIX window through the standard SharedMemory API.
+
+    L3 only closes its mapping. Creation and unlink belong to the native L2
+    domain, so Python's resource tracker must not claim the backing.
+    """
+
+    def __init__(self, name: str, size: int):
+        if not name or len(name) > 31 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in name):
+            raise ValueError("invalid Host domain shared memory name")
+        try:
+            super().__init__(name=name, create=False, track=False)
+        except TypeError:  # Python < 3.13 has no per-instance tracking switch.
+            super().__init__(name=name, create=False)
+            resource_tracker.unregister(self._name, "shared_memory")
+        if size <= 0 or self.size < size:
+            self.close()
+            raise ValueError("Host domain shared memory is smaller than the mapped window")
+
+    def unlink(self) -> None:
+        raise RuntimeError("Host domain shared memory belongs to L2; use domain.release()")

@@ -24,6 +24,8 @@
  * real implementations, a5 has stubs.
  */
 
+#include "host/host_dependency_capture_scope.h"
+#include <optional>
 #include "callable.h"
 #include "callable_protocol.h"
 #include "call_config.h"
@@ -32,6 +34,7 @@
 #include "host/dep_gen_collector.h"  // make_deps_json_path
 #include "host/kernel_entry_validation.h"
 #include "host/kernel_pipeline_contract.h"
+#include "host/platform_compile_info.h"
 #include "worker/pipeline_contract.h"
 #include "prepare_callable_common.h"
 #include "run_retention_probe.h"
@@ -72,6 +75,13 @@ extern "C" int dlog_setlevel(int moduleId, int level, int enableEvent);
 // in the host_build_graph runtime .so, and its header pulls in that runtime's own
 // types. Each platform .so carries weak `false` / `-1` fallbacks for the runtimes
 // that capture on the device instead — see each arch's device_runner.cpp.
+// Runtimes without host graph capture own no capture session.
+extern "C" __attribute__((weak, visibility("hidden"))) void *dep_gen_host_graph_create_capture_session() {
+    return nullptr;
+}
+extern "C" __attribute__((weak, visibility("hidden"))) void
+dep_gen_host_graph_destroy_capture_session(void *) noexcept {}
+
 extern "C" bool dep_gen_host_graph_active();
 extern "C" int dep_gen_host_graph_emit(const char *deps_json_path);
 
@@ -166,11 +176,14 @@ int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
  * that a failing prepare does not have to mutate what it was about to publish.
  */
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
+bool runtime_has_completion_feedback_impl(const Runtime *runtime) __attribute__((weak));
+void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) __attribute__((weak));
 /**
  * End the tensor bindings the bind recorded, releasing each the way its
  * provenance requires.
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
+extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
 /**
  * Whether this runtime publishes a device-teardown report.
@@ -364,6 +377,20 @@ static int acquire_scheduler_state_storage(
     }
 }
 
+static int acquire_scheduler_notifications(
+    void *runner_ctx, uint32_t slot, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
+) {
+    if (runner_ctx == nullptr) return -1;
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_scheduler_notifications(slot, purpose, count, out);
+    } catch (const std::exception &error) {
+        LOG_ERROR("scheduler notification acquire failed: %s", error.what());
+        return -1;
+    } catch (...) {
+        return -1;
+    }
+}
+
 static void record_scheduler_runtime_mode(void *runner_ctx, uint32_t pipeline_slot, uint32_t mode) {
     (void)pipeline_slot;
     if (runner_ctx == nullptr) return;
@@ -418,6 +445,11 @@ static std::shared_ptr<void> get_prepare_plan(void *runner_ctx, uint32_t slot) {
 }
 static void set_prepare_plan(void *runner_ctx, uint32_t slot, uint64_t epoch, std::shared_ptr<void> plan) {
     static_cast<DeviceRunnerBase *>(runner_ctx)->set_prepare_plan(slot, epoch, std::move(plan));
+}
+
+static std::shared_ptr<void>
+acquire_callable_calendar_cache(void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory) {
+    return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_callable_calendar_cache(callable_id, factory);
 }
 
 static int
@@ -483,21 +515,31 @@ host_phase_pool_finish(void *runner_ctx, uint32_t pipeline_slot, uint64_t submit
 }
 
 static int setup_static_arena_wrapper(
-    void *runner_ctx, uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size
+    void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
+    size_t runtime_arena_size
 ) {
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->setup_static_arena(arena_bank, gm_heap_size, gm_sm_size, runtime_arena_size);
+        auto *runner = static_cast<DeviceRunnerBase *>(runner_ctx);
+        const PipelineContract *contract = get_pipeline_contract();
+        const PipelineResource *heap =
+            contract != nullptr ? find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP) : nullptr;
+        const bool pooled_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
+        const PipelineResource *image =
+            contract != nullptr ? find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE) : nullptr;
+        const bool shared_runtime_arena = image != nullptr && image->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
+        return runner->setup_static_arena(
+            pipeline_slot, banks, pooled_heap, gm_heap_size, gm_sm_size, runtime_arena_size, shared_runtime_arena
+        );
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
-static void *acquire_pooled_gm_heap_wrapper(void *runner_ctx, uint32_t arena_bank) {
+static void *acquire_pooled_gm_heap_wrapper(void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank) {
     if (runner_ctx == nullptr) return nullptr;
     try {
-        return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_pooled_gm_heap(arena_bank);
+        return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_pooled_gm_heap(pipeline_slot, arena_bank);
     } catch (...) {
         return nullptr;
     }
@@ -626,6 +668,17 @@ stage_launch_metadata(void *runner_ctx, uint32_t pipeline_slot, const HostMetada
     }
 }
 
+static int stage_owned_references(
+    void *ctx, uint32_t slot, const HostMetadataRegion *regions, size_t count, std::vector<HbgImageReference> *owner
+) {
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->stage_launch_metadata(slot, regions, count, owner);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 static const HostApiOps g_host_api_ops = {
     .device_malloc = device_malloc,
     .device_free = device_free,
@@ -665,6 +718,10 @@ static const HostApiOps g_host_api_ops = {
     .get_prepare_plan = get_prepare_plan,
     .set_prepare_plan = set_prepare_plan,
     .stage_launch_metadata = stage_launch_metadata,
+    .acquire_scheduler_notifications = acquire_scheduler_notifications,
+    .launch_owns_execution_image = true,
+    .stage_owned_references = stage_owned_references,
+    .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
 };
 
 /* ===========================================================================
@@ -677,16 +734,20 @@ static const HostApiOps g_host_api_ops = {
 
 void destroy_device_context(DeviceContextHandle ctx) {
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
+    if (runner != nullptr && runner->external_buffer_borrows_live()) {
+        LOG_ERROR("destroy_device_context: external buffer consumers still hold this context");
+        return;
+    }
+    if (runner != nullptr && runner->prepared_storage_in_use()) {
+        LOG_ERROR("destroy_device_context: prepared resources still reference this context");
+        return;
+    }
     if (runner != nullptr && runner->native_runs_outstanding()) {
         LOG_ERROR("destroy_device_context: refusing to destroy a context with an unfinalized native run");
         return;
     }
-    // An unclosed kernel context still owns stream, event and argument handles
-    // a captured ACLGraph may reference. Destroying it would free them under
-    // the graph, so the context is deliberately leaked instead: the caller
-    // closes it explicitly, or the process ends. The condition covers every
-    // owner — a close whose stream and event destruction succeeded while an
-    // argument release failed has not closed the context.
+    // A failed close can leave any subset of the stream, event, and argument
+    // handles live. Keep their owner until the caller finishes closing it.
     if (runner != nullptr && runner->kernel_resources_live()) {
         LOG_ERROR("destroy_device_context: refusing to destroy an unclosed kernel context; leaving it alive");
         return;
@@ -708,6 +769,21 @@ void *device_malloc_ctx(DeviceContextHandle ctx, size_t size) {
         return static_cast<DeviceRunnerBase *>(ctx)->allocate_caller_buffer(size);
     } catch (...) {
         return NULL;
+    }
+}
+
+int device_adopt_caller_buffer_ctx(
+    DeviceContextHandle ctx, void *base, size_t logical_bytes, size_t physical_bytes,
+    CallerStorageReleaseFn release_storage, void *storage
+) {
+    if (std::strcmp(get_platform(), "a2a3") != 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->adopt_caller_buffer(
+            base, logical_bytes, physical_bytes, release_storage, storage
+        );
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
@@ -805,6 +881,8 @@ int finalize_device(DeviceContextHandle ctx) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (runner->execution_mode_latch().is_kernel() && runner->native_runs_outstanding())
+        return PTO_RUNTIME_ERR_INVALID_STATE;
     runner->set_program_initialized(false);
     if (runner->native_runs_outstanding() && runner->execution_mode_latch().latched_mode() == SIMPLER_MODE_PROGRAM &&
         (!runner->can_accept_run() || runner->terminal_reset_confirmed())) {
@@ -1001,6 +1079,10 @@ int simpler_init(
     // sizing is read.
     if (prewarm_config != NULL) {
         try {
+            // Prewarm allocates the context's arena regions before any run
+            // exists; give it the context epoch so those blocks are owned by
+            // the context rather than a run.
+            DeviceRunnerBase::PrepareWorkspaceScope prewarm_workspace(0, WorkspaceManager::kContextEpoch);
             const HostApi prewarm_api(runner, 0, 0, 0, &g_host_api_ops);
             rc = prewarm_config_impl(
                 &prewarm_api, prewarm_config->runtime_env.ring_task_window, prewarm_config->runtime_env.ring_heap,
@@ -1125,7 +1207,7 @@ static int prepare_kernel_callable_on_runner(
 static int
 prepare_kernel_callable_locked(DeviceRunnerBase *runner, int32_t callable_id, const void *callable, const char *entry) {
     try {
-        if (runner->native_runs_outstanding()) {
+        if (!runner->fresh_callable_addition_allowed()) {
             LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1146,7 +1228,7 @@ static int
 register_callable_locked(DeviceContextHandle ctx, int32_t callable_id, const void *callable, const char *entry) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
-    if (runner->native_runs_outstanding()) {
+    if (!runner->fresh_callable_addition_allowed()) {
         LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1190,7 +1272,7 @@ static int register_callable_auto_id(
     const bool kernel = runner->execution_mode_latch().is_kernel();
     try {
         std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
-        if (runner->native_runs_outstanding()) {
+        if (!runner->fresh_callable_addition_allowed()) {
             LOG_ERROR("%s: native run must be finalized before mutating the callable registry", entry);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1246,6 +1328,18 @@ static void emit_device_phase_markers(DeviceRunnerBase *runner, uint32_t pipelin
     // One read of this run's own record: every field below belongs to the run
     // that owned `pipeline_slot`, not to whatever the runner is doing now.
     const DeviceRunnerBase::DeviceRunTiming &timing = runner->device_run_timing(pipeline_slot);
+    if (timing.aicore_wall_ns != 0) {
+        char attrs[192];
+        std::snprintf(
+            attrs, sizeof(attrs),
+            "clk=dev clock_source=aicore aicore_start_cycle=%llu aicore_end_cycle=%llu aicore_cnt_hz=%llu",
+            static_cast<unsigned long long>(timing.aicore_start_cycle),
+            static_cast<unsigned long long>(timing.aicore_end_cycle), static_cast<unsigned long long>(timing.sys_cnt_hz)
+        );
+        STRACE_DEV_SPAN_AT_A(
+            "chip.run.runner_run.aicore_wall", 0, static_cast<long long>(timing.aicore_wall_ns), 2, attrs
+        );
+    }
     const uint64_t run_wall_ns = timing.phase_ns[static_cast<int>(AicpuPhase::RunWall)];
     if (run_wall_ns != 0) {
         // `ts` stays 0: it is this run's device-clock origin, and the sub-phases
@@ -1467,7 +1561,7 @@ static void report_terminal_disagreement(const OnboardNativeRunContext *state, i
  */
 static void note_workspace_fact(OnboardNativeRunContext *state, WorkspaceManager::RunFact fact) {
     if (state == nullptr || state->runner == nullptr) return;
-    state->runner->note_workspace_run_fact(state->descriptor.pipeline_slot, state->descriptor.run_epoch, fact);
+    state->runner->note_workspace_run_fact(state->identity(), fact);
 }
 
 static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept {
@@ -1479,7 +1573,7 @@ static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept 
 /**
  * Whether the loaded runtime declares its pooled arena regions per run.
  *
- * The declaration is what makes a per-slot bank meaningful: a `HOST_PER_RUN`
+ * The declaration is what makes a per-slot bank meaningful: a `DELIVERED`
  * arena at a depth above one has one copy per run and every slot selects its
  * own, while a shared one has a single copy every slot selects. So this is the
  * statement a selected bank must agree with, read from the contract the loaded
@@ -1487,7 +1581,14 @@ static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept 
  */
 static const PipelineResource *declared_arena_resource(const PipelineContract *contract) {
     if (contract == nullptr) return nullptr;
+    // The pooled heap has its own lease. Check the bank selected for the
+    // remaining arena storage when the heap is supplied by that pool.
     const PipelineResource *arena = find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP);
+    if (arena != nullptr && arena->resource_class == PTO_PIPELINE_POOLED_SCRATCH) arena = nullptr;
+    if (arena == nullptr) {
+        arena = find_pipeline_resource(*contract, PTO_PIPELINE_GM_SM);
+        if (arena != nullptr && arena->resource_class == PTO_PIPELINE_POOLED_SCRATCH) arena = nullptr;
+    }
     if (arena == nullptr) arena = find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE);
     return arena;
 }
@@ -1500,26 +1601,18 @@ static bool declares_per_run_arena() {
 }
 
 /**
- * The arena bank this run's pipeline slot selects, derived from the contract the
- * loaded runtime publishes.
+ * The contract that governs this preparation.
  *
- * The bank decides which copy of the pooled regions a bind writes and a run
- * executes out of, and those regions belong to this runtime — so the selection
- * is resolved here, from the declaration that governs them, rather than taken
- * from the descriptor a caller filled in. The two agree in every configuration
- * the contract describes: a per-run arena gives each slot its own bank whatever
- * depth a worker was granted, and a shared one gives every slot bank 0. They
- * can only disagree where the value did not survive the caller's own selection
- * or its transfer across this boundary, and a run prepared into the wrong bank
- * rewrites regions another run is executing from — which produces a wrong
- * result rather than a failure, so it must not be reachable through a
- * descriptor field.
+ * Kernel mode has its own declaration for resource-set capacity and layout;
+ * shared heap lifetime is carried by each preparation's lease in either mode.
  */
-static uint32_t resolved_arena_bank_for_slot(uint32_t pipeline_slot) {
-    const PipelineContract *contract = get_pipeline_contract();
-    const PipelineResource *arena = declared_arena_resource(contract);
-    if (arena == nullptr) return 0;
-    return pipeline_resource_slot(*contract, *arena, PipelineSlotLease{pipeline_slot, 0, 0});
+static PipelineContract active_pipeline_contract(DeviceRunnerBase &runner, const CallConfig &config) {
+    if (runner.execution_mode_latch().is_kernel()) {
+        PipelineContract kernel{};
+        if (build_kernel_pipeline_contract_impl(&config, &kernel) == 0) return kernel;
+    }
+    const PipelineContract *program = get_pipeline_contract();
+    return program != nullptr ? *program : PipelineContract{};
 }
 
 /**
@@ -1561,7 +1654,9 @@ static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shar
         image == nullptr ? -1 : static_cast<int>(image->resource_class), live
     );
     for (size_t i = 0; i < live && at > 0 && static_cast<size_t>(at) < sizeof(attrs); ++i) {
-        const void *heap_base = runner->acquire_pooled_gm_heap(rows[i].arena_bank);
+        const bool pooled_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
+        const void *heap_base = pooled_heap ? runner->prepared_heap_base(rows[i].pipeline_slot, rows[i].run_epoch) :
+                                              runner->acquire_pooled_gm_heap(rows[i].arena_bank);
         const void *image_base = runner->acquire_pooled_runtime_arena(rows[i].arena_bank);
         const int written = std::snprintf(
             attrs + at, sizeof(attrs) - static_cast<size_t>(at),
@@ -1577,6 +1672,10 @@ static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shar
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
     STRACE_HOST_SPAN_AT_A("chip.run.bind.overlap", STRACE_NOW_NS(), 0, 1, attrs);
 }
+
+static int cleanup_failed_prepare(
+    OnboardNativeRunContext *state, int execution_rc, bool thread_attached, int result_release_rc = 0
+);
 
 /**
  * Stand a prepare down without ending its run, because the resources it still
@@ -1594,6 +1693,9 @@ static void emit_overlap_storage_marks(OnboardNativeRunContext *state, bool shar
  * waiting plan, since it is still the context's one outstanding grower.
  */
 static int park_prepare(OnboardNativeRunContext *state, int wait_rc) {
+    const int result_rc =
+        state->runner->release_device_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch, true);
+    if (result_rc != 0) return cleanup_failed_prepare(state, result_rc, true, result_rc);
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
     const long long trace_start_ns = state->trace_start_ns;
@@ -1625,7 +1727,6 @@ static int park_prepare(OnboardNativeRunContext *state, int wait_rc) {
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
-    state->runner->release_device_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch, true);
     state->runner->release_native_run_observation(state);
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
@@ -1635,7 +1736,9 @@ static int park_prepare(OnboardNativeRunContext *state, int wait_rc) {
 /** Whether this code asks the caller to keep the run and try again later. */
 static bool is_resource_wait(int rc) { return rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT; }
 
-static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc) {
+static int
+cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_rc, bool thread_attached, int result_release_rc) {
+    DeviceRunnerBase *const runner = state->runner;
     const uint64_t run_epoch = state->descriptor.run_epoch;
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
@@ -1678,9 +1781,10 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
     // Before the slot becomes reusable, for the same reason as in
     // simpler_finalize_run: a successor claiming this slot records against it,
     // and this run's terminal fact must land while the slot is still its own.
-    // This path frees nothing — whatever it leaves unreferenced is released at
-    // the next boundary that can prove the calling thread is attached, which
-    // this one cannot (it is reached from the attach failure itself).
+    // Failed attachment leaves unreferenced backing for a later attached
+    // boundary. Only this call's successful thread attachment and checked
+    // cleanup permit reclamation below; unconfirmed frees remain owned and
+    // are not retried by ordinary reclamation.
     //
     // A prepare that failed ends its run, so it ends that run's plan too: the
     // wait set it captured and the growth permission it holds belong to this
@@ -1703,19 +1807,29 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
-    state->runner->release_device_run_result(state->descriptor.pipeline_slot, state->descriptor.run_epoch, true);
+    if (result_release_rc == 0)
+        result_release_rc = runner->release_device_run_result(state->descriptor.pipeline_slot, run_epoch, true);
+    if (resources_rc == 0) resources_rc = result_release_rc;
     state->runner->release_native_run_observation(state);
     destroy_native_run_context(state);
+    int reclaim_rc = 0;
+    if (thread_attached && validation_rc == 0 && resources_rc == 0) {
+        try {
+            reclaim_rc = runner->reclaim_workspace_obsolete();
+        } catch (...) {
+            reclaim_rc = PTO_RUNTIME_ERR_INTERNAL;
+        }
+    }
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
     publish_released_preparation(state, run_epoch);
-    return execution_rc;
+    return execution_rc != 0 ? execution_rc : reclaim_rc;
 }
 
-int simpler_prepare_run(
+static int prepare_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
-    const NativeRunDescriptor *descriptor
+    const NativeRunDescriptor *descriptor, bool independent_preparation
 ) {
     // One prepare owns this module's thread-local workspace and diagnostic
     // transaction until its cleanup returns, including across host callbacks.
@@ -1768,6 +1882,11 @@ int simpler_prepare_run(
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (independent_preparation) {
+        if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        const int rc = runner->validate_caller_submission_args(callable_id, args);
+        if (rc != 0) return rc;
+    }
     if (!runner->accepts_new_run()) {
         LOG_ERROR("simpler_prepare_run: runner is unusable after a prior device failure");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1787,17 +1906,24 @@ int simpler_prepare_run(
     // preparation whose release result has not been consumed by a raw caller.
     if (magic == kNativeRunPrepareReleasedMagic) std::memset(runtime, 0, kNativeRunPrepareReleaseBytes);
 
+    std::optional<DeviceRunnerBase::PrepareWorkspaceScope> workspace_scope;
+    std::optional<HostDependencyCaptureScope> capture_scope;
     OnboardNativeRunContext *state = nullptr;
+    bool thread_attached = false;
     const uint64_t trace_hid = runner->callable_hash(callable_id);
     const uint64_t trace_inv = STRACE_ALLOC_INV();
     const long long trace_start_ns = STRACE_NOW_NS();
     try {
+        workspace_scope.emplace();
+        capture_scope.emplace(config->enable_dep_gen != 0);
         // The bank is resolved from this runtime's own declaration before the
         // context is built, so every consumer of it — the reservation, the
         // HostApi the bind receives, `setup_static_arena` — reads one value with
         // one provenance. A descriptor that disagreed is reported and not used.
         NativeRunDescriptor resolved = *descriptor;
-        resolved.arena_bank = resolved_arena_bank_for_slot(resolved.pipeline_slot);
+        const PipelineContract contract = active_pipeline_contract(*runner, *config);
+        const RegionBanks region_banks = pipeline_resource_banks_for_slot(contract, resolved.pipeline_slot);
+        resolved.arena_bank = region_banks.image;
         if (resolved.arena_bank != descriptor->arena_bank) {
             LOG_ERROR(
                 "simpler_prepare_run: slot %u was given arena bank %u, but this runtime's declaration selects bank "
@@ -1805,7 +1931,20 @@ int simpler_prepare_run(
                 resolved.pipeline_slot, descriptor->arena_bank, resolved.arena_bank
             );
         }
-        state = new (runtime) OnboardNativeRunContext(runner, *config, trace_hid, resolved, &g_host_api_ops);
+        state =
+            new (runtime) OnboardNativeRunContext(runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks);
+        state->caller_prepared = independent_preparation;
+        state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
+                                             !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
+        if (state->framework_transfer_eligible) {
+            const auto &call_args = *static_cast<const ChipStorageTaskArgs *>(args);
+            for (int i = 0; state->framework_transfer_eligible && i < call_args.tensor_count(); ++i) {
+                const auto &tensor = call_args.tensor(i);
+                state->framework_transfer_eligible =
+                    tensor.address_space == AddressSpace::DEVICE && tensor.transfer == TensorTransfer::NONE;
+            }
+        }
+
         std::snprintf(
             state->trace_attrs, sizeof(state->trace_attrs),
             "run_id=%llu dispatch_id=%llu slot_id=%u generation=%llu run_epoch=%llu",
@@ -1816,7 +1955,8 @@ int simpler_prepare_run(
         );
         const bool allow_prepared_successor = concurrent_native_prepare_supported_impl() != 0;
         if (!runner->try_reserve_native_run(
-                state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor
+                state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor,
+                independent_preparation, state->identity()
             )) {
             LOG_ERROR("simpler_prepare_run: native-run admission is occupied (%s)", state->trace_attrs);
             state->runner->release_native_run_observation(state);
@@ -1831,9 +1971,7 @@ int simpler_prepare_run(
         // Names the run every workspace request inside this prepare belongs to:
         // the arena commits below and the retained-temp grow record their
         // references against this identity.
-        DeviceRunnerBase::WorkspacePlanScope workspace_plan(
-            state->descriptor.pipeline_slot, state->descriptor.run_epoch
-        );
+        workspace_scope->set_run_identity(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
         const bool overlaps_active_run = allow_prepared_successor && runner->native_run_active();
         state->trace_inv = trace_inv;
         state->trace_start_ns = trace_start_ns;
@@ -1849,11 +1987,12 @@ int simpler_prepare_run(
                 "(enable_dump_args=%d) is unavailable rather than empty; nothing was prepared",
                 config->enable_dump_args
             );
-            return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED);
+            return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_UNSUPPORTED, thread_attached);
         }
 
         int rc = runner->enter_run_thread();
-        if (rc != 0) return cleanup_failed_prepare(state, rc);
+        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        thread_attached = true;
         // This thread is now proven attached, which is what a device release
         // needs. Obsolete generations left by earlier runs — including a
         // staging a failed prepare abandoned — are released here rather than
@@ -1866,7 +2005,9 @@ int simpler_prepare_run(
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
         const int reclaim_rc = runner->reclaim_workspace_obsolete();
-        if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc);
+        if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
+        const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
+        if (storage_rc != 0) return cleanup_failed_prepare(state, storage_rc, thread_attached);
 
         if (overlaps_active_run) {
             // The probe exists to protect a *shared* arena bank, so require it
@@ -1891,11 +2032,12 @@ int simpler_prepare_run(
             // the successor prepares after its predecessor's fence.
             if (shares_arena_bank && declares_per_run_arena()) {
                 LOG_ERROR(
-                    "simpler_prepare_run: slot %u selected arena bank %u, which a live run already holds, while this "
+                    "simpler_prepare_run: slot %u selected arena bank %u, which a live run already holds, while "
+                    "this "
                     "runtime declares its arena per run; preparing at depth one after that run's fence (%s)",
                     state->descriptor.pipeline_slot, state->descriptor.arena_bank, state->trace_attrs
                 );
-                return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE);
+                return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE, thread_attached);
             }
             int compatibility_rc = shares_arena_bank ? 0 : 1;
             if (shares_arena_bank) {
@@ -1914,7 +2056,8 @@ int simpler_prepare_run(
                 // the runtime_env disagrees or the feature is broken.
                 if (compatibility_rc == 0) {
                     LOG_INFO(
-                        "simpler_prepare_run: shared-arena layout differs from the active run; preparing at depth one "
+                        "simpler_prepare_run: shared-arena layout differs from the active run; preparing at depth "
+                        "one "
                         "after its fence (%s)",
                         state->trace_attrs
                     );
@@ -1925,31 +2068,24 @@ int simpler_prepare_run(
                         state->trace_attrs
                     );
                 }
-                return cleanup_failed_prepare(state, compatibility_rc);
+                return cleanup_failed_prepare(state, compatibility_rc, thread_attached);
             }
         }
 
         state->runner_resources_owned = true;
         rc = runner->provision_native_run_resources(state->descriptor.pipeline_slot);
-        if (rc != 0) return cleanup_failed_prepare(state, rc);
+        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
 
         rc = runner->prepare_launch_shape(*state->runtime, state->config);
-        if (rc != 0) return cleanup_failed_prepare(state, rc);
+        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
 
         // Latches what a device-context query answers from. Skipped for a
         // successor prepared against an active predecessor, whose configuration
         // is the one that query must keep reporting until it retires.
         if (!overlaps_active_run) runner->apply_call_config(state->config);
 
-        // Unconditional, and from this run's own config: a host-orchestrating
-        // runtime holds the captured graph in thread-local state between
-        // orchestration and emit, so the arming has to happen on this thread
-        // ahead of its bind whether or not it overlaps a predecessor. It writes
-        // nothing the two runs share.
-        runner->arm_host_dep_gen_capture(config->enable_dep_gen != 0);
-        // Same reason, different state: a host-orchestrating bind records phase
-        // events that belong to the run doing the binding rather than to
-        // whichever run last held the claim.
+        // Host phase events belong to this bind, including when a predecessor
+        // is still active and apply_call_config was skipped.
         runner->begin_host_phase_run(state->descriptor.pipeline_slot, DfxRunConfig::from(*config));
 
         {
@@ -1964,20 +2100,23 @@ int simpler_prepare_run(
             // its pooled regions — so it is the one step that can ask to be
             // stood down rather than ended.
             if (is_resource_wait(rc)) return park_prepare(state, rc);
-            return cleanup_failed_prepare(state, rc);
+            return cleanup_failed_prepare(state, rc, thread_attached);
         }
-        // The bind prepared this run's device image into staging the slot owns;
-        // this publishes it, before anything else touches the device arena. Two
-        // calls rather than one because the write is orderable on its own: the
-        // bytes are ready when the bind returns, and shipping them is this
-        // caller's decision.
+        if (set_run_ccu_workspace_impl != nullptr) {
+            rc = set_run_ccu_workspace_impl(state->runtime.get(), state->descriptor.ccu_workspace_addr);
+            if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        } else if (state->descriptor.ccu_workspace_addr != 0) {
+            return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_ARGUMENT, thread_attached);
+        }
+        // Bind owns the source image. Snapshot it before the launch transfers
+        // it through RTS host input (HBG Kernel) or pinned metadata (Program).
         {
             STRACE("chip.run.publish_image");
             rc = publish_run_image_impl(state->runtime.get(), &state->host_api);
         }
         if (rc != 0) {
             LOG_ERROR("simpler_prepare_run: publishing this run's image failed: %d (%s)", rc, state->trace_attrs);
-            return cleanup_failed_prepare(state, rc);
+            return cleanup_failed_prepare(state, rc, thread_attached);
         }
         emit_host_dep_gen_graph(runner, state->config, state->descriptor.run_epoch, state->trace_attrs);
         // This run's own input bytes, into the buffers its bind just named.
@@ -1987,7 +2126,7 @@ int simpler_prepare_run(
         }
         if (rc != 0) {
             LOG_ERROR("simpler_prepare_run: staging this run's inputs failed: %d (%s)", rc, state->trace_attrs);
-            return cleanup_failed_prepare(state, rc);
+            return cleanup_failed_prepare(state, rc, thread_attached);
         }
         {
             STRACE("chip.run.prepare_execution");
@@ -1996,7 +2135,9 @@ int simpler_prepare_run(
                 &state->prepared_execution
             );
         }
-        if (rc != 0) return cleanup_failed_prepare(state, rc);
+        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        rc = runner->retain_prepared_run_resources(*state->prepared_execution, state->banks, callable_id);
+        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
         // A launch-time property of the run, carried from the descriptor the
         // caller filled: whether it builds the boundary that makes it joinable.
         // Only honoured where the runtime supports being joined at all, so no
@@ -2016,12 +2157,31 @@ int simpler_prepare_run(
         // allocated. The grower's permission goes back here, after the last
         // request this prepare can make.
         runner->note_run_resources_proven(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        if (independent_preparation) {
+            rc = runner->prepare_caller_diagnostics(*state->prepared_execution);
+            if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        }
+        runner->mark_native_run_prepared(state);
         return 0;
     } catch (...) {
-        if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL);
+        if (state != nullptr) return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INTERNAL, thread_attached);
         publish_released_preparation(runtime, descriptor->run_epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, false);
+}
+
+int simpler_prepare_caller_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    return prepare_native_run(ctx, runtime, callable_id, args, config, descriptor, true);
 }
 
 static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join);
@@ -2030,8 +2190,9 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_launch_run");
     if (state == nullptr || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared)
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (state->caller_prepared) return PTO_RUNTIME_ERR_UNSUPPORTED;
     // TEMPORARY (host_build_graph dsv4 bring-up): stop after prepare so the host
-    // side — orchestration, graph construction, image relocation and H2D — can be
+    // side — orchestration, graph construction and image staging — can be
     // measured while the device execution of that graph still stalls. Sitting in
     // launch (not simpler_run) covers the split prepare/launch/wait entry points
     // the chip subprocess uses, which never call simpler_run. Outputs are never
@@ -2042,6 +2203,13 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         // measure, so they are written here as well as in the device-run
         // teardown. Skipping the device must not skip the artifact.
         state->runner->write_host_phase_records_artifact(state->config.output_prefix, state->descriptor.pipeline_slot);
+        state->launch_not_started_proven = true;
+        // This timing-only run produces no device outputs. End the copy-back
+        // obligation without reading them; finalization still releases bindings
+        // and abandons the owned preparation through the ordinary cleanup path.
+        state->copyback_rc = 0;
+        state->copyback_returned = true;
+        note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
         state->completion_rc = 0;
         state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
         return 0;
@@ -2076,9 +2244,33 @@ int simpler_launch_run_on_stream(
         return PTO_RUNTIME_ERR_INVALID_STATE;
     const int rc = state->runner->validate_caller_stream(caller_stream);
     if (rc != 0) return rc;
+    if (state->caller_prepared) return PTO_RUNTIME_ERR_UNSUPPORTED;
     state->prepared_execution->caller_stream = caller_stream;
     return predecessor == nullptr ? launch_prepared_run(state, nullptr) :
                                     simpler_launch_run_joined(ctx, runtime, predecessor);
+}
+
+int simpler_submit_run_on_stream(DeviceContextHandle ctx, RuntimeHandle runtime, void *caller_stream) {
+    auto *state = native_run_context(ctx, runtime, "simpler_submit_run_on_stream");
+    if (state == nullptr || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
+        !state->caller_prepared || !state->prepared_execution || state->caller_owns_submission)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    try {
+        int rc = state->runner->validate_caller_stream(caller_stream);
+        if (rc != 0) return rc;
+        rc = state->runner->prepare_caller_submission(state, *state->prepared_execution);
+        if (rc != 0) return rc;
+        state->caller_owns_submission = true;
+        state->prepared_execution->caller_stream = caller_stream;
+        rc = launch_prepared_run(state, nullptr);
+        if (rc == 0) {
+            state->runner->yield_caller_submission(state, state->identity());
+            state->runner_reserved = state->runner_claimed = false;
+        }
+        return rc;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 }
 
 int supports_joined_native_launch_ctx(DeviceContextHandle ctx) {
@@ -2150,6 +2342,7 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_launch_run_joined");
     if (state == nullptr || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared)
         return PTO_RUNTIME_ERR_INTERNAL;
+    if (state->caller_prepared) return PTO_RUNTIME_ERR_UNSUPPORTED;
     OnboardNativeRunContext *ahead = native_run_context(ctx, predecessor, "simpler_launch_run_joined");
     if (ahead == nullptr || ahead == state) return PTO_RUNTIME_ERR_INTERNAL;
 
@@ -2228,8 +2421,8 @@ static void emit_joined_launch_span(const DeviceRunnerBase::JoinedLaunchRecord &
  */
 static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJoin *join) {
     state->launch_not_started_proven = true;
-    if (state->runner->execution_mode_latch().is_kernel() &&
-        (state->prepared_execution == nullptr || state->prepared_execution->caller_stream == nullptr)) {
+    const bool kernel_mode = state->runner->execution_mode_latch().is_kernel();
+    if (kernel_mode && (state->prepared_execution == nullptr || state->prepared_execution->caller_stream == nullptr)) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
 
@@ -2244,10 +2437,11 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     // The active predecessor may poison the device after this successor was
     // prepared but before the execution claim becomes available, and the fault
     // channel may have matched a notice to this device in the same window.
-    if (!state->runner->accepts_new_run()) {
+    const bool kernel_ready = !kernel_mode || state->runner->kernel_execution_state().accepts_dispatch();
+    if (!kernel_ready || !state->runner->accepts_new_run()) {
         state->runner->release_native_run(state);
         state->runner_claimed = false;
-        return PTO_RUNTIME_ERR_INTERNAL;
+        return kernel_ready ? PTO_RUNTIME_ERR_INTERNAL : PTO_RUNTIME_ERR_INVALID_STATE;
     }
 
     // launch_execution emits point-in-time markers from the DeviceRunner
@@ -2335,12 +2529,27 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     return 0;
 }
 
+static void collect_completion_feedback(OnboardNativeRunContext *state) {
+    if (state->completion_feedback_attempted || state->runtime == nullptr ||
+        runtime_has_completion_feedback_impl == nullptr || runtime_collect_completion_feedback_impl == nullptr ||
+        !runtime_has_completion_feedback_impl(state->runtime.get()))
+        return;
+    state->completion_feedback_attempted = true;
+    const auto slot = state->descriptor.pipeline_slot;
+    const auto epoch = state->descriptor.run_epoch;
+    if (state->runner->read_device_run_result(slot, epoch) != 0 ||
+        state->runner->device_run_terminal(slot, epoch).state != DeviceRunTerminalState::Succeeded)
+        return;
+    runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
+}
+
 static int retire_completed_native_run(OnboardNativeRunContext *state) {
     if (state->execution_retired) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     const int rc = state->runner->retire_completed_execution(*state->active_execution);
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
+    if (state->completion_rc == 0) collect_completion_feedback(state);
     const bool pending_outputs =
         state->runtime != nullptr && std::any_of(
                                          state->runtime->tensor_leases().begin(), state->runtime->tensor_leases().end(),
@@ -2358,6 +2567,8 @@ static int retire_completed_native_run(OnboardNativeRunContext *state) {
     if (!pending_outputs && state->runtime != nullptr) {
         const int release_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
         if (release_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        state->copyback_returned = true;
+        state->bindings_released = true;
         note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
         note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
         state->active_execution->prepared->runtime = nullptr;
@@ -2370,6 +2581,8 @@ static int retire_completed_native_run(OnboardNativeRunContext *state) {
     state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
     state->clock_alignment_log_required =
         state->runner->host_clock_alignment_log_required(state->descriptor.pipeline_slot);
+    // Transfer any caller facts owned by this reservation before yielding the slot.
+    if (!state->runner->retire_caller_buffer_carrier(state, state->identity())) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     if (state->runner_claimed) {
         STRACE("chip.run.claim_release");
         state->runner->release_native_run(state);
@@ -2385,10 +2598,44 @@ static int retire_completed_native_run(OnboardNativeRunContext *state) {
     return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
 }
 
+int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    try {
+        OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_query_run_completion");
+        if (state == nullptr || state->caller_owns_submission) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
+        if (state->physical_complete || (state->active_execution == nullptr && state->launch_not_started_proven))
+            return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+        if (phase == NativeRunPhase::Prepared || state->active_execution == nullptr)
+            return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        const auto &prepared = state->active_execution->prepared;
+        // A failed drain also retires the progress slot. Once its boundaries
+        // are gone, only the carrier's recorded physical evidence is usable.
+        if (!prepared || !prepared->resources_owned)
+            return prepared && prepared->physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
+                                                             SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (state->runner->enter_run_thread() != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        return state->runner->poll_execution(*state->active_execution);
+    } catch (...) {
+        return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    }
+}
+
+extern "C" __attribute__((weak)) int peer_cancel_supported_impl(void) { return 0; }
+
+int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, const int32_t *request) {
+    try {
+        if (!peer_cancel_supported_impl()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_bind_peer_cancel");
+        return state != nullptr && state->bind_peer_cancel(request) ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     try {
         OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_poll_run");
-        if (state == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (state == nullptr || state->caller_owns_submission) return SIMPLER_NATIVE_RUN_POLL_ERROR;
         const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
         if (phase == NativeRunPhase::Prepared) return SIMPLER_NATIVE_RUN_POLL_ERROR;
         if (state->execution_retired || (phase == NativeRunPhase::Complete && state->launch_not_started_proven)) {
@@ -2396,6 +2643,7 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         }
         const int attach_rc = state->runner->enter_run_thread();
         if (attach_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (state->poll_peer_cancel() != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
         return retire_completed_native_run(state);
     } catch (...) {
         return SIMPLER_NATIVE_RUN_POLL_ERROR;
@@ -2406,10 +2654,13 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
     try {
         OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run_completion");
         if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
         if (state->execution_retired) return 0;
         const int context_rc = state->runner->enter_run_thread();
         if (context_rc != 0) return context_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int progress_rc = state->await_peer_cancel_progress();
+        if (progress_rc != 0) return progress_rc;
         const int rc = state->runner->wait_execution_completion(*state->active_execution);
         if (rc != 0) return rc;
         return retire_completed_native_run(state) == SIMPLER_NATIVE_RUN_POLL_COMPLETE ? 0 : PTO_RUNTIME_ERR_INTERNAL;
@@ -2421,6 +2672,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (state->phase.load(std::memory_order_acquire) == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
     if (state->result_observed) return state->completion_rc;
     // Context refusal precedes observation and remains retryable.
@@ -2430,7 +2682,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainAttempted);
     try {
         if (state->active_execution != nullptr) {
-            drain = state->runner->drain_execution(*state->active_execution);
+            drain = state->drain_with_peer_cancel();
         } else if (state->launch_not_started_proven) {
             drain = DrainOutcome::device_complete(0);
         } else {
@@ -2441,6 +2693,11 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         LOG_ERROR("simpler_wait_run: drain threw (%s)", state->trace_attrs);
         return drain.device_rc;
     }
+    // A bounded progress wait has not observed a stream verdict. Keep the
+    // carrier retryable so a later wait/finalize can still deliver cancellation.
+    if (drain.device_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !drain.physical_complete)
+        return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
     if (state->completion_rc == 0) state->completion_rc = drain.combined();
     state->result_observed = true;
     state->physical_complete = state->physical_complete || drain.physical_complete;
@@ -2545,6 +2802,7 @@ int simpler_probe_run_retention(
             // a zero: a context starts at -1 so a run that never completed cannot
             // read as success, and the fixture performed this run's launch and
             // drain, so it is what decides.
+            successor->physical_complete = successor_drain.physical_complete;
             successor->completion_rc = report->successor_drain_rc;
             successor->phase.store(NativeRunPhase::Complete, std::memory_order_release);
             emit_native_run_runner_wall(successor);
@@ -2555,12 +2813,27 @@ int simpler_probe_run_retention(
     return rc;
 }
 
-static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs) try {
+enum class NativeFinalizeMode { StrongObserve, FrameworkTransfer };
+
+static int finalize_native_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs,
+    NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve
+) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     // A refused environment leaves the run owned for a retry on its context.
     const int context_rc = state->runner->validate_current_context();
     if (context_rc != 0) return context_rc;
+    const bool transfer = mode == NativeFinalizeMode::FrameworkTransfer;
+    if (transfer) {
+        if (!state->framework_transfer_eligible || state->caller_owns_submission || state->result_observed ||
+            !state->execution_retired || !state->physical_complete || !state->copyback_returned ||
+            !state->bindings_released || state->completion_rc != 0 || state->active_execution == nullptr ||
+            state->active_execution->prepared == nullptr)
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        // Allocate the owed pair before the first destructive cleanup step.
+        state->runner->retain_framework_observation(state->active_execution->prepared->streams);
+    }
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     const uint64_t trace_inv = state->trace_inv;
     const uint64_t trace_hid = state->trace_hid;
@@ -2575,14 +2848,13 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
 
     int execution_rc = state->completion_rc;
+    const bool caller_owned = state->caller_owns_submission;
     // The launch owner covers both submitted and potentially submitted work:
     // a backend exception is Partial and keeps its ActiveExecution. Only an
     // explicit NotStarted result hands back PreparedExecution for rollback.
-    // Every active owner owes a drain; an error or absent receipt does not
-    // establish that the device saw no submission.
-    const bool launched = state->active_execution != nullptr;
-    // An ownership fact, not a code. A live ActiveExecution proves this run
-    // reached the device, so reporting a launch from it is sound; the converse
+    // Caller-owned submissions reach this point after the caller ends all uses.
+    const bool launched = !caller_owned && state->active_execution != nullptr;
+    // A live eager ActiveExecution proves this run reached the device; the converse
     // is not, which is why the launch transaction reports its own progress
     // where it happens. The ledger keeps that earlier report, so the branch
     // below can only ever add "never submitted" to a run no launch claimed.
@@ -2597,16 +2869,34 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     if (attach_rc != 0) {
         // Completion does not authorize cleanup on a thread whose binding was
         // refused. Keep this call's observation and IO owners unchanged for retry.
-        if (state->physical_complete) return attach_rc;
         if (phase == NativeRunPhase::Running && launched) quarantine_undrained_run(*state->runner, attach_rc);
+        // No cleanup obligation has ended on a refused binding. Keep the carrier
+        // for retry, including an unlaunched preparation, and prevent relaunch
+        // once its owner has requested finalization.
+        if (!launched) state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
         LOG_ERROR("simpler_finalize_run: attach_current_thread failed: %d (%s)", attach_rc, state->trace_attrs);
-        if (execution_rc == 0) execution_rc = attach_rc;
+        return attach_rc;
+    }
+    auto *prepared =
+        state->active_execution ? state->active_execution->prepared.get() : state->prepared_execution.get();
+    const bool caller_submitted = state->caller_owns_submission && state->active_execution != nullptr;
+    if (caller_submitted && !state->physical_complete) {
+        const int rc = state->runner->finish_caller_submission(*state->active_execution);
+        if (rc != 0) return rc;
+        state->physical_complete = true;
+        note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
+    }
+    if (prepared && prepared->diagnostic_window_open) {
+        const int rc = state->runner->close_caller_diagnostics(*prepared);
+        if (rc != 0) return rc;
     }
     note_workspace_fact(
-        state, launched ? WorkspaceManager::RunFact::Launched : WorkspaceManager::RunFact::NoDeviceSubmission
+        state, launched || caller_submitted ? WorkspaceManager::RunFact::Launched :
+                                              WorkspaceManager::RunFact::NoDeviceSubmission
     );
-    if (!state->result_observed && launched && attach_rc == 0) {
+    if (!transfer && !state->result_observed && launched && attach_rc == 0) {
         execution_rc = simpler_wait_run(ctx, runtime);
+        if (execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !state->physical_complete) return execution_rc;
     }
     state->completion_rc = execution_rc;
     if (launched && !state->physical_complete) {
@@ -2614,13 +2904,20 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.
         return execution_rc != 0 ? execution_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
+    // Cleanup has begun, including for an unlaunched preparation. A failed
+    // cleanup may be retried, but must never make the carrier launchable again.
+    state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
     emit_native_run_runner_wall(state);
 
-    int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+    int validation_rc = transfer ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    if (transfer && launched) (void)state->runner->consume_device_fault_notices();
     try {
-        if (attach_rc == 0) {
-            // Error detail comes from the original call-owned record. A
-            // successful qualified observer performs no private-result copy.
+        if (transfer) {
+            // Physical retirement already ended DEVICE/NONE IO and bindings.
+            // No result observation or successful verdict is manufactured here.
+        } else if (attach_rc == 0) {
+            if (launched && execution_rc == 0) collect_completion_feedback(state);
+            // Error detail comes from the original call-owned record.
             if (launched && execution_rc != 0) {
                 (void)state->runner->read_device_run_result(
                     state->descriptor.pipeline_slot, state->descriptor.run_epoch
@@ -2653,24 +2950,40 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
                         terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
                     );
                 }
-                validation_rc =
-                    (deliver_outputs || execution_rc != 0) && (state->runtime != nullptr || execution_rc != 0) ?
-                        copy_back_run_outputs_impl(
-                            state->runtime.get(), &state->host_api, launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL,
-                            launched ? 1 : 0
-                        ) :
-                        0;
+                // Device-only calls may have retired their Runtime before the
+                // explicit observer reports an error. Their cached run record
+                // remains call-owned; report it without visiting tensor bindings.
+                if (state->copyback_returned && launched && execution_rc != 0 && !state->failure_reported) {
+                    (void)copy_back_run_outputs_impl(nullptr, &state->host_api, execution_rc, 1);
+                    state->failure_reported = true;
+                }
+                if (!state->copyback_returned) {
+                    state->copyback_rc = !caller_owned && (deliver_outputs || execution_rc != 0) &&
+                                                 (state->runtime != nullptr || execution_rc != 0) ?
+                                             copy_back_run_outputs_impl(
+                                                 state->runtime.get(), &state->host_api,
+                                                 launched ? execution_rc : PTO_RUNTIME_ERR_INTERNAL, launched ? 1 : 0
+                                             ) :
+                                             0;
+                    state->copyback_returned = true;
+                    state->failure_reported = launched && execution_rc != 0;
+                    note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
+                }
+                validation_rc = state->copyback_rc;
                 // This run is the only user of its bindings, so they end here,
                 // after output delivery or its refusal has ended that reader.
                 // Returning at all is what ends the copy-back reader, whether
                 // it read outputs or withheld them for a failed/rejected result;
                 // the bindings are only proven released when their own code is
                 // zero, because a failed release may leave a borrower behind.
-                note_workspace_fact(state, WorkspaceManager::RunFact::CopybackReturned);
-                const int release_rc =
-                    state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
-                if (release_rc == 0) note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
-                if (validation_rc == 0) validation_rc = release_rc;
+                if (!state->bindings_released) {
+                    const int release_rc = state->runtime != nullptr ?
+                                               release_run_bindings_impl(state->runtime.get(), &state->host_api) :
+                                               0;
+                    if (release_rc != 0) return validation_rc != 0 ? validation_rc : release_rc;
+                    state->bindings_released = true;
+                    note_workspace_fact(state, WorkspaceManager::RunFact::BindingsReleased);
+                }
             }
             if (launched && execution_rc == 0 && !state->execution_retired) {
                 emit_device_phase_markers(state->runner, state->descriptor.pipeline_slot);
@@ -2685,13 +2998,21 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         validation_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    if (state->copyback_returned && !state->bindings_released) return validation_rc;
     // Unconditional: this run is over, so its slot's device-timing storage is
     // reusable whether or not the result was emitted above. A run that never
     // launched, failed, lost its attach, or threw has no result to read — but it
     // still owns the slot, so skipping this on those paths would leave the slot
     // armed forever and cost every later run on it its capture.
-    if (!state->execution_retired) state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
+    if (!state->execution_retired && state->runner_reserved)
+        state->runner->release_device_run_timing(state->descriptor.pipeline_slot);
 
+    if (state->caller_owns_submission) {
+        // The caller-stream drain retired this run's own event waits.
+        if (state->prepared_execution) state->prepared_execution->resources_owned = false;
+        if (state->active_execution && state->active_execution->prepared)
+            state->active_execution->prepared->resources_owned = false;
+    }
     int resources_rc = 0;
     if (state->prepared_execution != nullptr) {
         try {
@@ -2707,8 +3028,9 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         } catch (...) {
             resources_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
-        state->runner_resources_owned = false;
+        if (resources_rc == 0) state->runner_resources_owned = false;
     }
+    if (resources_rc != 0) return validation_rc != 0 ? validation_rc : resources_rc;
 
     const bool export_clock_log =
         launched && execution_rc == 0 && validation_rc == 0 &&
@@ -2725,13 +3047,16 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     // It is folded into the return precedence last, so it is reported exactly
     // when nothing that outranks it went wrong.
     int reclaim_rc = 0;
-    if (attach_rc == 0) {
+    if (attach_rc == 0 && !caller_owned) {
         reclaim_rc = state->runner->reclaim_workspace_obsolete();
     }
 
     // The epoch selects this call's retained workspace facts when execution
     // retirement has already released the slot to a successor. Destruction
     // ends this call's IO ownership without changing that successor's record.
+    if (state->runner_reserved && !state->execution_retired &&
+        !state->runner->retire_caller_buffer_carrier(state, state->identity()))
+        return PTO_RUNTIME_ERR_INVALID_STATE;
     note_workspace_fact(state, WorkspaceManager::RunFact::ContextDestroyed);
     if (state->runner_claimed) {
         // The point a successor's launch becomes admissible. Ordering a
@@ -2745,9 +3070,17 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
-    state->runner->release_device_run_result(
+    const int result_release_rc = state->runner->release_device_run_result(
         state->descriptor.pipeline_slot, state->descriptor.run_epoch, !launched || state->physical_complete
     );
+    if (caller_owned || state->caller_prepared) {
+        if (result_release_rc != 0) return result_release_rc;
+        if (prepared) {
+            const int backing_rc = state->runner->reclaim_caller_backing(*prepared);
+            if (backing_rc != 0) return backing_rc;
+        }
+        if (caller_owned) state->runner->release_caller_submission(state);
+    }
     if (state->retired_host_staging != nullptr && state->runner->accepts_new_run()) {
         state->runner->free_tensor(state->retired_host_staging);
         state->retired_host_staging = nullptr;
@@ -2760,14 +3093,36 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     }
     if (validation_rc != 0) return validation_rc;
     if (resources_rc != 0) return resources_rc;
-    if (launched && execution_rc != 0) return execution_rc;
-    // Last: a standalone workspace-reclamation failure is still a failure, and
-    // with nothing above it to report this is where the caller learns of it.
+    if ((launched || caller_owned) && execution_rc != 0) return execution_rc;
+    // Last: a standalone workspace-reclamation or result-release failure is
+    // still a failure, and with nothing above it to report this is where the
+    // caller learns of it.
     if (reclaim_rc != 0) return reclaim_rc;
+    if (result_release_rc != 0) return result_release_rc;
     if (no_submission && !launched) publish_released_preparation(state, run_epoch);
-    return launched ? execution_rc : 0;
+    return (launched || caller_owned) ? execution_rc : 0;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
+}
+
+int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    const int rc = finalize_native_run(ctx, runtime, false, NativeFinalizeMode::FrameworkTransfer);
+    if (rc != 0 && ctx != nullptr) {
+        auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+        if (runner->execution_mode_latch().is_kernel()) runner->kernel_execution_state().poison(rc);
+    }
+    return rc;
+}
+
+int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_observed) {
+    if (all_observed == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *all_observed = 0;
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        return static_cast<DeviceRunnerBase *>(ctx)->observe_framework_submissions(all_observed);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 }
 
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs) {
@@ -2814,7 +3169,7 @@ int simpler_unregister_callable(DeviceContextHandle ctx, int32_t callable_id) {
     try {
         DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
         std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
-        if (runner->native_runs_outstanding()) {
+        if (runner->native_runs_outstanding(/*include_caller_owners=*/false)) {
             LOG_ERROR(
                 "simpler_unregister_callable: native run must be finalized before mutating the callable registry"
             );

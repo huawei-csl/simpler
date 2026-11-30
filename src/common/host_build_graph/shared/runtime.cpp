@@ -25,15 +25,19 @@
 
 Runtime::Runtime() {
     // Initialize the device-copied descriptor (`dev`).
-    std::memset(dev.workers, 0, sizeof(dev.workers));
+    std::memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
+    dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
     dev.scheduler_bootstrap.runtime_mode = 0;
     dev.scheduler_bootstrap.reserved_ = 0;
     dev.scheduler_bootstrap.worker_context_base = 0;
+    dev.scheduler_bootstrap.lifecycle_notify_address = 0;
+    dev.scheduler_bootstrap.rejected_exit_address = 0;
     dev.worker_count = 0;
     dev.chip_swimlane_level = 0;
     dev.pmu_event_type = 0;
     dev.dump_args_level = 0;
     dev.aicpu_thread_num = 1;
+    dev.ccu_workspace_addr = 0;
     std::memset(dev.aicpu_allowed_cpus, 0, sizeof(dev.aicpu_allowed_cpus));
     dev.aicpu_allowed_cpu_count = 0;
     dev.aicpu_launch_count = 0;
@@ -86,7 +90,10 @@ size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtim
 // The callable this runtime is stamped with. The orchestration .so and its entry
 // symbols stay in the platform's `CallableArtifacts`, because host_build_graph
 // resolves and runs them on the host.
-void Runtime::set_active_callable_id(int32_t callable_id) { host_.active_callable_id_ = callable_id; }
+void Runtime::set_active_callable_id(int32_t callable_id) {
+    if (host_.active_callable_id_ != callable_id) host_.callable_input_cache_proofs_ = nullptr;
+    host_.active_callable_id_ = callable_id;
+}
 
 int32_t Runtime::get_active_callable_id() const { return host_.active_callable_id_; }
 
@@ -98,6 +105,17 @@ uint64_t Runtime::get_function_bin_addr(int func_id) const {
     return host_.callable_table_host_[func_id];
 }
 
+void bind_registered_input_cache_proofs(Runtime &runtime, const std::vector<CoreInputCacheProof> &proofs) {
+    runtime.host_.callable_input_cache_proofs_ =
+        !proofs.empty() && proofs.size() == runtime.callable_table_len() ? proofs.data() : nullptr;
+}
+
+const CoreInputCacheProof *Runtime::get_function_input_cache_proof(int func_id) const {
+    if (host_.callable_input_cache_proofs_ == nullptr || get_function_bin_addr(func_id) == 0) return nullptr;
+    const auto &proof = host_.callable_input_cache_proofs_[func_id];
+    return proof.mode == CoreInputCacheMode::UNKNOWN ? nullptr : &proof;
+}
+
 void Runtime::set_callable_tables(
     const uint64_t *host_view, uint64_t object_table_addr, uint64_t entry_table_addr, uint32_t len
 ) {
@@ -106,6 +124,7 @@ void Runtime::set_callable_tables(
         return;
     }
     host_.callable_table_host_ = host_view;
+    host_.callable_input_cache_proofs_ = nullptr;
     host_.callable_entry_table_addr_ = entry_table_addr;
     dev.callable_table_addr_ = object_table_addr;
     dev.callable_table_len_ = len;
@@ -113,6 +132,7 @@ void Runtime::set_callable_tables(
 
 void Runtime::clear_callable_tables() {
     host_.callable_table_host_ = nullptr;
+    host_.callable_input_cache_proofs_ = nullptr;
     host_.callable_entry_table_addr_ = 0;
     dev.callable_table_addr_ = 0;
     dev.callable_table_len_ = 0;
@@ -122,18 +142,10 @@ uint64_t Runtime::callable_entry_table_addr() const { return host_.callable_entr
 
 uint32_t Runtime::callable_table_len() const { return dev.callable_table_len_; }
 
-// A steady-state host_build_graph run uploads the device descriptor before the
-// handshake region: neither that region nor the gate tail carries a host value
-// the device consumes. On a2a3 the AICPU zeroes the active gates and executes
-// wmb() before publishing hs_setup_done_, with no register window open before
-// that, and a5 neither reads nor initializes them; the handshake words are
-// written by the AICore's report and the AICPU's reply.
+// HBG publishes its fixed descriptor; worker state is a separate allocation.
 size_t runtime_device_copy_size(const Runtime &) { return Runtime::device_image_bytes(); }
 
-// The first publication onto an allocation adds the handshake region, so it
-// starts from the ctor-zeroed host copy rather than from whatever rtMalloc
-// left. It stops before the gates, whose host storage `Runtime()` never
-// initializes.
+// Shared worker state is initialized independently of the descriptor.
 size_t runtime_device_initialized_prefix_size(const Runtime &) { return Runtime::device_initialized_prefix_bytes(); }
 
 size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_extent_bytes(); }
@@ -143,3 +155,5 @@ size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_exte
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) { return LaunchEntryArgsPlan{}; }
 
 uint32_t runtime_graph_section_bytes(const Runtime &rt) { return rt.get_graph_section_bytes(); }
+
+size_t runtime_device_launch_size(const Runtime &) { return RUNTIME_LAUNCH_DESCRIPTOR_BYTES; }

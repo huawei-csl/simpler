@@ -699,6 +699,11 @@ public:
         ProgressCall call(*this);
         std::lock_guard<std::mutex> lk(mu_);
         ++activation_attempts_[run_id];
+        if (std::any_of(outstanding_.begin(), outstanding_.end(), [run_id](const auto &entry) {
+                return entry.second.run_id != INVALID_RUN_ID && entry.second.run_id < run_id;
+            })) {
+            activation_while_older_run_outstanding_.insert(run_id);
+        }
         for (const auto &[dispatch_id, outstanding] : outstanding_) {
             (void)dispatch_id;
             if (outstanding.dispatch.prepare_only && outstanding.run_id == run_id) {
@@ -752,6 +757,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         auto found = activation_attempts_.find(run_id);
         return found == activation_attempts_.end() ? 0 : found->second;
+    }
+
+    bool activation_while_older_run_outstanding(RunId run_id) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return activation_while_older_run_outstanding_.count(run_id) != 0;
     }
 
     void decline_next_activation_attempts(size_t attempts) {
@@ -926,6 +936,7 @@ private:
     std::deque<WorkerEndpointProgress> events_;
     std::set<RunId> activated_runs_;
     std::map<RunId, size_t> activation_attempts_;
+    std::set<RunId> activation_while_older_run_outstanding_;
     size_t declined_activation_attempts_{0};
     bool stop_requested_{false};
     bool stop_terminalized_{false};
@@ -3521,11 +3532,14 @@ TEST_F(ProgressSchedulerFixture, SuccessorStagesButActivatesOnlyAfterFifoPromoti
     EXPECT_TRUE(second_dispatch->prepare_only);
     EXPECT_EQ(orchestrator.active_run_id(), first_run);
     EXPECT_EQ(orchestrator.preparable_run_id(), second_run);
-    EXPECT_FALSE(endpoint0->wait_activated(second_run, std::chrono::milliseconds(20)));
 
+    // Deliver staging before the predecessor's completion. Endpoint progress
+    // services requested activations before polling the next event.
+    endpoint0->emit_staged(*second_dispatch, MailboxPreparationDisposition::NATIVE_PREPARED);
     endpoint0->emit(WorkerProgressKind::ACCEPTED, *first_dispatch);
     endpoint0->emit(WorkerProgressKind::COMPLETED, *first_dispatch);
     EXPECT_TRUE(endpoint0->wait_activated(second_run));
+    EXPECT_FALSE(endpoint0->activation_while_older_run_outstanding(second_run));
     EXPECT_EQ(orchestrator.active_run_id(), second_run);
 
     endpoint0->emit(WorkerProgressKind::ACCEPTED, *second_dispatch);
@@ -5262,6 +5276,26 @@ TEST_F(GroupSchedulerFixture, GroupFailureWaitsForRunningMembersThenConsumes) {
     worker_b.complete();
     wait_consumed(slot);
     EXPECT_EQ(S(slot).state.load(), TaskState::CONSUMED);
+}
+
+TEST_F(GroupSchedulerFixture, FailureRequestsCancellationOfSeparatelySubmittedRanks) {
+    const auto first = orch.submit_next_level(C(42), single_tensor_args(0xC0, TensorArgType::OUTPUT), cfg, 0);
+    const auto second = orch.submit_next_level(C(43), single_tensor_args(0xC1, TensorArgType::OUTPUT), cfg, 1);
+    worker_a.wait_running();
+    worker_b.wait_running();
+    const auto entry_index = worker_b.current_entry.load(std::memory_order_acquire);
+    ASSERT_LT(entry_index, mailbox_run_entry_count(worker_b.granted_sets));
+    auto *peer = mailbox_run_entry(worker_b.mailbox.data(), entry_index);
+    worker_a.complete_with_error("original rank failure 106");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (__atomic_load_n(&peer->peer_cancel_requested, __ATOMIC_ACQUIRE) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {}
+    EXPECT_EQ(__atomic_load_n(&peer->peer_cancel_requested, __ATOMIC_ACQUIRE), 1);
+    EXPECT_EQ(S(second.task_slot).state.load(), TaskState::RUNNING);
+    EXPECT_TRUE(orch.run_failed(run_id));
+    worker_b.complete_with_error("peer cancellation 108");
+    wait_consumed(first.task_slot);
+    wait_consumed(second.task_slot);
 }
 
 TEST_F(GroupSchedulerFixture, CompletionRepairPreservesRunningPeersWhenOutcomesAreMissing) {

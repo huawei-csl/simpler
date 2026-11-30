@@ -14,8 +14,8 @@ would pass even if the exporter emitted a different shape, which is the exact
 drift this pair of layers is prone to: the identity is a trailing positional
 column on one side and an index on the other.
 
-The cpput binary is built by the "Build and run C++ unit tests" CI step. The
-"Check swimlane exporter roundtrip" step runs this file after that build. In the
+The cpput binary is built by the "Build and run C++ unit tests (sim)" CI step. The
+"Verify swimlane exporter roundtrip (sim)" step runs this file after that build. In the
 earlier whole-suite pyut run the binary does not exist yet and the roundtrip
 skips; the compatibility and error cases below do not need it and always run.
 """
@@ -30,7 +30,7 @@ from pathlib import Path
 import pytest
 from _capture_builder import Capture
 
-from simpler_setup.tools._runtime_dispatch import HBG_RUNTIME, TMR_RUNTIME
+from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
 from simpler_setup.tools.swimlane_converter import (
     generate_chrome_trace_json,
     read_perf_data,
@@ -56,7 +56,7 @@ _PYUT_MANIFEST = _REPO_ROOT / "tests" / "ut" / "cpp" / "build" / "pyut_binaries.
 _COLLECTOR_HANDLE = "chip_swimlane_collector"
 
 
-def _collectors() -> dict[tuple[str, str], Path]:
+def _collectors(handle=_COLLECTOR_HANDLE) -> dict[tuple[str, str], Path]:
     """The exported collector binary for each pair, as the C++ tree recorded it."""
     if not _PYUT_MANIFEST.exists():
         pytest.skip(
@@ -66,13 +66,13 @@ def _collectors() -> dict[tuple[str, str], Path]:
     exported = {
         (entry["arch"], entry["runtime"]): Path(entry["path"])
         for entry in json.loads(_PYUT_MANIFEST.read_text())
-        if entry["handle"] == _COLLECTOR_HANDLE
+        if entry["handle"] == handle
     }
     # The manifest states what configure intended to build, so a pair missing
     # from it is a declaration that lost an axis — not an unbuilt tree, which
     # the existence check below is for.
     assert set(exported) == set(_COLLECTOR_BUILDS), (
-        f"the C++ tree exports {sorted(exported)} for handle {_COLLECTOR_HANDLE!r}, "
+        f"the C++ tree exports {sorted(exported)} for handle {handle!r}, "
         f"but the roundtrip covers {sorted(_COLLECTOR_BUILDS)}. Its declaration in "
         "tests/ut/cpp/common/platform/CMakeLists.txt has lost a combination."
     )
@@ -141,10 +141,15 @@ def test_every_exported_row_carries_an_epoch(tmp_path, arch, runtime):
     path = _export_two_runs(tmp_path, arch, runtime)
     data = json.loads(path.read_text())
     assert data["metadata"]["runtime"] == runtime, "the exporter must name the runtime it was built for"
+    calendar = arch == "a5" and runtime == HBG_RUNTIME
+    columns = 9 if calendar else 7
+    assert data["metadata"].get("scheduler_model") == (CALENDAR_MODEL if calendar else None)
     assert len(data["aicore_tasks"]) == 6
     for row in data["aicore_tasks"]:
-        assert len(row) == 7, f"aicore_tasks row is not seven columns: {row}"
+        assert len(row) == columns, f"aicore_tasks row must have {columns} columns: {row}"
         assert row[6] in (7, 8), f"row carries an unexpected epoch: {row}"
+        if calendar:
+            assert row[7:] == [0, 1]
     for row in data["scheduler_tasks"]["records"]:
         assert len(row) == 5, f"scheduler_tasks row is not five columns: {row}"
         assert row[4] in (7, 8)
@@ -298,3 +303,57 @@ def test_two_runs_do_not_report_a_happens_before_violation(tmp_path):
     events = json.loads(out.read_text())["traceEvents"]
     violations = [e for e in events if e.get("name") == "hb_violation"]
     assert not violations, f"cross-run pairing produced {len(violations)} bogus happens-before violation(s)"
+
+
+@pytest.mark.parametrize(("arch", "runtime"), _COLLECTOR_BUILDS)
+def test_recorded_window_real_producer_export_keeps_duplicate_rows(tmp_path, monkeypatch, arch, runtime):
+    from simpler_setup.tools import swimlane_converter as sc  # noqa: PLC0415
+
+    exported = _collectors("chip_swimlane_retained_runs")
+    if not any(path.exists() for path in exported.values()):
+        pytest.skip("the exporter roundtrip follows the C++ build")
+    binary = exported[(arch, runtime)]
+    assert binary.exists(), f"the C++ tree is built but {binary} is absent"
+    completed = subprocess.run(
+        [str(binary), "--gtest_filter=*RecordedWindowKeepsRepeatedProducerRowsAndOnePreparation"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    path = tmp_path / "chip_swimlane_recorded_window" / arch / runtime / "records.json"
+    before = path.read_bytes()
+    raw = json.loads(before)
+    assert raw["metadata"]["runtime"] == runtime
+    collection = raw["metadata"]["collection"]
+    assert collection["recorded_window"] is True and collection["counts_unknown"] is True
+    assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
+    for population in ("aicore_tasks", "scheduler_tasks"):
+        assert collection["host_receipts"][population]["received_records"] == 5
+        assert collection["host_receipts"][population]["retained_records"] == 5
+    assert len(raw["aicore_tasks"]) == len(raw["scheduler_tasks"]["records"]) == 5
+    assert [row[2] for row in raw["aicore_tasks"]] == [1, 2, 1, 2, 3]
+    assert raw["scheduler_records"]["streams"][0]["capture"] == {
+        "committed": 2,
+        "dropped": None,
+        "truncated": None,
+    }
+    output = tmp_path / "window.perfetto.json"
+    monkeypatch.setattr(sc.sys, "argv", ["swimlane_converter", str(path), "--output", str(output)])
+    assert sc.main() == 0
+    device = json.loads(output.read_text())
+    host = json.loads(output.with_name(device["metadata"]["host_preparation_file"]).read_text())
+    assert device["metadata"]["clock_domain"] == "device_syscnt_cycles"
+    assert device["metadata"]["collection"] == collection
+    intervals = [event for event in device["traceEvents"] if event["ph"] == "X"]
+    assert len(intervals) == 12
+    for population, count in (("aicore_tasks", 5), ("scheduler_tasks", 5), ("scheduler_records", 2)):
+        observed = [event for event in intervals if event["args"]["population"] == population]
+        assert len(observed) == count
+        assert [event["args"]["record_index"] for event in observed] == list(range(count))
+    assert all(event["ph"] in ("M", "X") for event in device["traceEvents"])
+    assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
+    assert len([event for event in host["traceEvents"] if event["ph"] == "X"]) == 1
+    assert path.read_bytes() == before

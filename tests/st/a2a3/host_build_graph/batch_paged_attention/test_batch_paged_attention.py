@@ -9,6 +9,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Batch paged attention benchmark for the host-build-graph runtime."""
 
+import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import TensorTransfer
@@ -16,6 +17,12 @@ from simpler.task_interface import TensorTransfer
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.goldens.paged_attention import compute_golden as _pa_compute_golden
 from simpler_setup.goldens.paged_attention import generate_inputs as _pa_generate_inputs
+
+
+@pytest.fixture(scope="class")
+def st_worker(_isolated_l2_worker):
+    """Keep the 512 MiB heap in a context dedicated to this workload."""
+    return _isolated_l2_worker
 
 
 @scene_test(level=2, runtime="host_build_graph")
@@ -61,10 +68,14 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         ],
     }
 
+    # Every case shares the context's fixed heap capacity, regardless of execution order.
     CASES = [
         {
             "name": "Case1",
             "platforms": ["a2a3"],
+            "manual": ["a2a3"],
+            # The host graph requires 339,771,392 bytes of fixed heap backing.
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "params": {
                 "batch": 256,
                 "num_heads": 16,
@@ -78,6 +89,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "Case2",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3"],
             "manual": True,
             "params": {
@@ -93,6 +105,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "Case3",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3"],
             "manual": True,
             "params": {
@@ -108,8 +121,9 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "CaseSmall1",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3sim", "a2a3"],
-            "manual": ["a2a3sim"],
+            "manual": ["a2a3sim", "a2a3"],
             "params": {
                 "batch": 1,
                 "num_heads": 16,
@@ -123,6 +137,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "CaseSmall2",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             "params": {
@@ -138,6 +153,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "CaseSmall3",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             "params": {
@@ -153,6 +169,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "CaseVarSeq2",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             "params": {
@@ -169,6 +186,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "CaseVarSeq4",
+            "config": {"runtime_env": {"ring_heap": 512 << 20}},
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             "params": {

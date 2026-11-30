@@ -239,6 +239,41 @@ void prime_caller_streams(ChipWorker &worker) {
 
 using Events = std::vector<std::string>;
 
+TEST(ChipRunLaneJoinedLaunchTest, PendingCancelRetiresSuccessorBeforeJoinedSubmission) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    auto first = submit(lane, 30, 0, true, host_args());
+    auto second = submit(lane, 31, 1, false, host_args());
+    int32_t cancel = 1;
+    second.bind_peer_cancel(&cancel);
+    second.activate();
+    EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_FALSE(second.launched());
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "finalize1"}));
+    first.wait_until(ChipRun::Deadline::max());
+    lane.close();
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, DeferredBindFailureRetiresThePreparedCarrier) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.peer_cancel_fn_ = [](void *, void *, const int32_t *) {
+        return -37;
+    };
+    ChipRunLane lane(worker);
+    auto run = submit(lane, 32, 0, false, host_args());
+    int32_t cancel = 0;
+    run.bind_peer_cancel(&cancel);
+    run.activate();
+    EXPECT_THROW(run.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    EXPECT_EQ(g_events, (Events{"prepare0", "finalize0"}));
+    EXPECT_TRUE(worker.native_runs_.empty());
+    auto next = submit(lane, 33, 0, true, host_args());
+    next.wait_until(ChipRun::Deadline::max());
+    lane.close();
+}
+
 TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitQueuesItsExitBeforeReturning) {
     ChipWorker worker;
     prime_worker(worker);
@@ -821,7 +856,9 @@ TEST(ChipRunLaneJoinedLaunchTest, ADiagnosticSuccessorWithNoTerminalBankStaysPre
     // A run ahead reports and releases its bank. The decline was about this round only, so the
     // same successor — same run, same slot — is asked again.
     g_bank_of.erase(9002);
-    second.activate();
+    // The worker retries through progress, without a second activation.
+    EXPECT_FALSE(second.done());
+    EXPECT_FALSE(g_complete[0]) << "the predecessor must remain incomplete at the successful join";
 
     EXPECT_TRUE(second.launched()) << "a freed bank did not resume the successor that was waiting for one";
     EXPECT_GT(g_diagnostic_queries, asked_once) << "the decline was remembered rather than re-asked";
@@ -927,6 +964,29 @@ TEST(ChipRunLaneJoinedLaunchTest, ALiveExportedDeviceRegionWithholdsEveryJoin) {
     EXPECT_TRUE(second.launched());
     lane.close();
     worker.finalize();
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, HostMappingCacheAndRegistrationDebtWithholdEveryJoin) {
+    for (bool closing : {false, true}) {
+        ChipWorker worker;
+        prime_worker(worker);
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0, true, host_args());
+        // Task-time registration can precede native submission without any
+        // control command publishing the Python resource-store flag.
+        worker.host_ddr_mappings_.emplace(0x1000, ChipWorker::HostDdrMapping{64, closing ? 0U : 0x2000U, 1, closing});
+        EXPECT_TRUE(worker.holds_live_comm_resources());
+        ChipRun second = submit(lane, 102, 1, false, host_args());
+        second.activate();
+        EXPECT_FALSE(second.launched());
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_TRUE(second.launched());
+        lane.close();
+        worker.host_ddr_mappings_.clear();
+        EXPECT_FALSE(worker.holds_live_comm_resources());
+        worker.finalize();
+    }
 }
 
 TEST(ChipRunLaneJoinedLaunchTest, AJoinedSuccessorIsNotReportedFinishedAheadOfItsPredecessor) {
@@ -1110,6 +1170,7 @@ TEST(ChipRunLaneCallerBuffersTest, AFailedBorrowLeavesNoQueuedRunBehind) {
     // error, so the caller sees what actually went wrong rather than a lane-shaped substitute.
     EXPECT_ANY_THROW(second.activate());
     EXPECT_FALSE(second.launched());
+    EXPECT_FALSE(second.owner_recovery_required());
     // A throw here acquired nothing and admitted nothing, so this run's identity never became
     // live in the table and there is nothing to discharge for it.
     EXPECT_EQ(g_borrowed, (std::vector<uint64_t>{1}));

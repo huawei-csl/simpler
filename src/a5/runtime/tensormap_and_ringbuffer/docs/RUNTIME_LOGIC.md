@@ -79,7 +79,7 @@ Two platform implementations exist under `src/platform/`, sharing a common inter
 | --------- | ----------- |
 | `device_runner.cpp` | Uses `std::thread` to simulate AICPU/AICore |
 | `memory_allocator.cpp` | Wraps `malloc`/`free` |
-| `aicore/kernel.cpp` | `aicore_execute_wrapper` sets `g_sim_reg_base` per core |
+| `aicore/kernel.cpp` | `aicore_execute_wrapper_checked` sets the borrowed register-base cell per core |
 | `upload_chip_callable_buffer` | Copy ChipCallable bytes to a host scratch, `dlopen` each child SO, `dlsym` "kernel_entry", patch the scratch's `resolved_addr_` with the function pointer |
 
 ### 2.3 Platform Constants (`platform_config.h`)
@@ -102,7 +102,7 @@ that its runs reuse. This is always on for TRB — an internal allocation
 optimization, not user-facing configuration.
 
 The buffer is owned per pipeline slot, not per runner: TRB's task args are
-`HOST_PER_RUN`, so two runs holding different slot leases stage through
+`DELIVERED`, so two runs holding different slot leases stage through
 different buffers even though they share arena bank 0 for device scratch.
 
 The platform side is deliberately thin: `DeviceRunnerBase` only remembers a

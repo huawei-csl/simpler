@@ -12,7 +12,7 @@
  * host_build_graph runtime maker (host orchestration).
  *
  * The HOST runs the orchestrator to completion, populates shared memory + the
- * prebuilt arena, and H2Ds the image; the device boots scheduler-only.
+ * compact task image, and stages it for device publication.
  *
  * register_callable_impl:
  *   - dlopens the orchestration SO on the host and resolves its entry points,
@@ -34,6 +34,9 @@
  *     outlives the run and is freed once at Worker finalization.
  */
 
+#include "host/scheduler_notification_address.h"
+#include "host/scheduler_notifications.h"
+
 #include <dlfcn.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -52,12 +55,15 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <unordered_map>
 #include <vector>
@@ -65,25 +71,23 @@
 #include "assert_compat.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
-#include "host_build_graph/graph_execution.h"
-#include "native_graph_plan.h"
-#include "ready_pool_plan.h"
+#include "image_pack.h"
+#include "graph_validation.h"
 #include "scheduler/scheduler_graph.h"
+#include "scheduler/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
-#include "scheduler_protocol_export.h"
-#include "scheduler_protocol_graph_source.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/host/host_phase_trace.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/orch_ops.h"
-#include "host_build_graph/host/ready_queue_sizing.h"
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include "host_build_graph/types.h"
 #include "host_build_graph/runtime.h"
+#include "state.h"
 #include "../../../../common/runtime_status/error_log.h"
 #include "../../../../common/task_interface/call_config.h"
 #include "../../../../common/worker/runtime_c_api.h"
@@ -115,13 +119,6 @@ static_assert(
         PTO_RUNTIME_ERR_BASE < -PTO_RUNTIME_LATCHED_CODE_MAX,
     "host-side C API codes must stay below the negation of every latched device code"
 );
-static_assert(
-    SCHEDULER_PROFILING_TASK_TIMING_LEVEL == static_cast<uint64_t>(ChipSwimlaneLevel::TASK_TIMING) &&
-        SCHEDULER_PROFILING_SCHEDULE_TIMING_LEVEL == static_cast<uint64_t>(ChipSwimlaneLevel::SCHEDULE_TIMING) &&
-        SCHEDULER_PROFILING_SCHED_PHASES_LEVEL == static_cast<uint64_t>(ChipSwimlaneLevel::SCHED_PHASES),
-    "AICore Scheduler profiling levels must match the chip-swimlane contract"
-);
-
 /**
  * Run-resource sets a kernel-mode context of this runtime declares.
  *
@@ -132,25 +129,16 @@ static_assert(
 static constexpr uint32_t kKernelPipelineDepth = 2;
 
 extern "C" const PipelineContract *get_pipeline_contract(void) {
-    // Host orchestration materializes this run's own graph into the image it
-    // uploads, so every device-resident region carries per-run content.
-    //
-    // PTO_PIPELINE_GM_SM is absent because hbg has no separate shared-memory
-    // region: the image is the tail of the runtime-image region, so it shares that
-    // region's classification. The arena-topology check skips an absent kind.
-    // `pipeline_depth` is the maximum this runtime supports, not a configured
-    // count: every device-resident region it names carries per-run content and
-    // is selected by the caller's lease, so as many runs can hold one as a
-    // context cares to grant. What a context actually grants is the smaller of
-    // this and the request, and every per-run resource is built to that grant —
-    // so declaring no limit here commits nothing.
+    // Each launch supplies its initial image. Ordered executions share the
+    // device heap and the writable portion of the runtime arena.
+    // pipeline_depth bounds supported resource sets without preallocating them.
     static const PipelineContract contract = {
         PTO_PIPELINE_CONTRACT_ABI_VERSION,
         4,
         UINT32_MAX,
         {
-            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_HOST_PER_RUN, 0},
-            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_HOST_PER_RUN, 0},
+            {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_POOLED_SCRATCH, 0},
+            {PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_POOLED_SCRATCH, 0},
             {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
             {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},
         },
@@ -161,70 +149,49 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
 extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, PipelineContract *out) {
     if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (config == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    // The graph and its heap are sized by each bind's host orchestration.
-    // Init declares their bank topology, without claiming a fixed capacity.
-    //
-    // The bank topology is the program declaration's; the depth is not. A
-    // kernel context's capacity is `kKernelPipelineDepth` whatever the program
-    // path supports, so the two move independently.
+    // Retained preparations keep the shared heap allocation alive. Kernel's
+    // resource-set capacity remains independent of the program path's depth.
     *out = *get_pipeline_contract();
     out->pipeline_depth = kKernelPipelineDepth;
     return 0;
 }
 
 extern "C" int concurrent_native_prepare_supported_impl(void) {
-    // HBG can materialize a complete graph into the lease-selected unpublished
-    // arena bank.
+    // Each prepare assembles its own host image.
     return 1;
 }
 
+extern "C" int
+prepared_run_config_compatible_impl(const HostApi *api, const uint64_t *, const uint64_t *, const uint64_t *) {
+    // Bind writes host staging. The device writes shared scratch only after
+    // launch ordering takes effect, and growth retains the previous backing.
+    return api != nullptr && api->launch_owns_execution_image();
+}
+
+extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
+    runtime->dev.ccu_workspace_addr = address;
+    return 0;
+}
+
 extern "C" int joined_native_launch_supported_impl(void) {
-    // Every per-run device region this runtime names is selected by the run's
-    // own lease — the graph heap and the runtime image are both HOST_PER_RUN
-    // above — so a second launched run reads and writes nothing the first is
-    // still executing against. What orders the two on the device is a queued
-    // event wait, not this answer.
+    // A queued device event wait orders use of the shared heap and scheduler scratch.
     return 1;
 }
 
 extern "C" int joined_diagnostic_launch_supported_impl(void) {
-    // Every device owner this runtime admits can hold two runs open on it —
-    // which is the four other than the argument dump, whose request this
-    // runtime refuses below. Every producer stamps the run epoch its AICPU op
+    // Every diagnostic producer this runtime admits can hold two runs open.
+    // Argument dumping is admitted only on the AICore-scheduler route.
+    // Every producer stamps the run epoch its AICPU op
     // was launched with onto the buffer it publishes, and settles that run's
     // own accounting into the terminal bank its pipeline slot reserves, so the
     // host tells the two apart by identity rather than by arrival order.
     //
-    // Both AICPU routes bring those producers up and settle them: the legacy
-    // scheduler does it across its cold path and its dispatch exits, and the
-    // AICore-scheduler route does it across `AicoreLifecycle`'s own init and
-    // shutdown partitions. A run on either route therefore publishes a
-    // terminal of its own rather than leaving its accounting unreadable.
+    // AicoreLifecycle initializes and settles each run's diagnostics across
+    // its init and shutdown partitions.
     return 1;
 }
 
-extern "C" int args_dump_capture_supported_impl(void) {
-    // No per-task argument capture on this runtime. Its route is the AICore
-    // Scheduler, where the on-core schedulers both dispatch tasks and reap
-    // their completions, so no AICPU thread holds a task's own boundaries and
-    // `dump_args_for_task` has no instant to run at. The two instants an AICPU
-    // thread does own are the run's, and a read there is not that task's data:
-    // a consumer's input would carry the content from before its producer ran,
-    // and a buffer several tasks write in turn would report the last write as
-    // every one of their outputs.
-    //
-    // Zero for the runtime, not for a bind. The AICPU-scheduled fallback this
-    // runtime keeps is selected inside `create_scheduler_state` from the
-    // graph's own task kinds, and from nothing a caller states, so an answer
-    // that followed the selection would make the capture available or not
-    // depending on whether a graph happened to hold a task the resident route
-    // declines.
-    //
-    // `docs/investigations/2026-10-a5-resident-per-task-args-capture.md` is the
-    // design for a task-boundary producer here; the capability is deferred to
-    // its own change.
-    return 0;
-}
+extern "C" int args_dump_capture_supported_impl(void) { return 1; }
 
 // RuntimeEnv (call_config.h) is the cross-runtime ABI for per-ring config and
 // carries RUNTIME_ENV_RING_COUNT slots, shared with tensormap_and_ringbuffer.
@@ -458,27 +425,6 @@ static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64
     return true;
 }
 
-static int32_t read_runtime_status(const Runtime *runtime, const HostApi *api, SharedMemoryHeader *host_header) {
-    if (api == nullptr || host_header == nullptr) return 0;
-    // The shared scheduler header can already belong to a successor.
-    if (const auto observed = api->observed_run_status(); observed.has_value()) return *observed;
-    if (runtime == nullptr) return 0;
-
-    void *device_sm = runtime->get_gm_sm_ptr();
-    if (device_sm == nullptr) {
-        return 0;
-    }
-
-    int hdr_rc = api->copy_from_device(host_header, device_sm, sizeof(SharedMemoryHeader));
-    if (hdr_rc != 0) {
-        LOG_WARN("Failed to copy the shared-memory header from device");
-        return 0;
-    }
-
-    int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
-    return runtime_status_from_error_code(sched_error_code);
-}
-
 static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
     const TensorLeaseReleaseCounts counts = release_tensor_leases(runtime->tensor_leases(), api);
     LOG_DEBUG(
@@ -489,411 +435,9 @@ static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
 
 namespace {
 
-// The swimlane JSON's own schema key. Spelled out here rather than inline so a
-// rename of the C++ identifier cannot reach it: downstream tools parse this
-// name, so it is a wire contract and not a variable.
-constexpr const char *kSchedulerJsonTaskKey = "\"task_id\": ";
-
-// The device storage belongs to the pipeline slot. The frozen Host graph belongs
-// to this run and remains valid after the orchestration mirror is reused.
-struct SchedulerStateOwner {
-    void *state_base;
-    AicoreSchedulerLayout layout;
-    const HostApi *api;
-    std::vector<SchedulerProtocolTaskSpec> protocol_tasks;
-    std::string protocol_source;
-};
-
-std::mutex scheduler_state_owners_mutex;
-std::unordered_map<Runtime *, SchedulerStateOwner> scheduler_state_owners;
-
-struct SchedulerJsonRecord {
-    uint64_t start_cycles;
-    uint64_t end_cycles;
-    uint64_t loop_iter;
-    SchedPhaseKind kind;
-    uint64_t tasks_processed;
-    uint64_t task_ref;
-    bool has_task;
-};
-
-const char *scheduler_core_type_name(int32_t core_type) {
-    return core_type == static_cast<int32_t>(CoreType::AIC) ? "aic" : "aiv";
-}
-
-void append_scheduler_record(
-    std::vector<SchedulerJsonRecord> *records, uint64_t start_cycles, uint64_t end_cycles, uint64_t loop_iter,
-    SchedPhaseKind kind, uint64_t tasks_processed, uint64_t task_ref = 0, bool has_task = true
-) {
-    if (records == nullptr || start_cycles == 0 || end_cycles < start_cycles) return;
-    records->push_back({start_cycles, end_cycles, loop_iter, kind, tasks_processed, task_ref, has_task});
-}
-
-bool publish_aicore_scheduler_profiling(Runtime *runtime, const HostApi *api) {
-    const uint32_t level = runtime->dev.chip_swimlane_level;
-    if (level == 0) return true;
-
-    SchedulerStateOwner owner{};
-    {
-        std::scoped_lock lock(scheduler_state_owners_mutex);
-        auto it = scheduler_state_owners.find(runtime);
-        if (it == scheduler_state_owners.end()) return true;
-        owner = it->second;
-    }
-
-    std::vector<uint8_t> storage(static_cast<size_t>(owner.layout.total_size + SCHEDULER_STATE_ALIGNMENT - 1));
-    const uintptr_t aligned_address = (reinterpret_cast<uintptr_t>(storage.data()) + SCHEDULER_STATE_ALIGNMENT - 1) &
-                                      ~(static_cast<uintptr_t>(SCHEDULER_STATE_ALIGNMENT) - 1);
-    void *host_base = reinterpret_cast<void *>(aligned_address);
-    if (api->copy_from_device(host_base, owner.state_base, static_cast<size_t>(owner.layout.total_size)) != 0) {
-        LOG_WARN("A5 HBG: failed to copy AICore Scheduler profiling state");
-        return false;
-    }
-
-    if (owner.layout.protocol_layout_offset != 0) {
-        try {
-            const auto payload = scheduler_export_protocol(
-                host_base, static_cast<size_t>(owner.layout.total_size), owner.layout, api->run_epoch(),
-                owner.protocol_tasks, owner.protocol_source
-            );
-            if (!api->publish_chip_swimlane_extension(
-                    ChipSwimlaneExtensionSection::AicoreProtocol, payload.c_str(), payload.size()
-                )) {
-                LOG_WARN("A5 HBG: failed to publish native protocol records");
-                return false;
-            }
-        } catch (const std::exception &error) {
-            LOG_WARN("A5 HBG: invalid native protocol image: %s", error.what());
-            return false;
-        }
-    }
-
-    const auto *contexts = scheduler_state_at<SchedulerWorkerContext>(host_base, owner.layout.worker_contexts_offset);
-    std::vector<uint64_t> public_ids(owner.layout.task_count);
-    SchedulerGraphView diagnostic_graph = scheduler_ordinary_graph_view(
-        contexts[0].graph_storage_address, contexts[0].original_task_count, contexts[0].task_window_last_index
-    );
-    diagnostic_graph.task_count = owner.layout.task_count;
-    diagnostic_graph.native_header_offset = contexts[0].native_header_offset;
-    diagnostic_graph.scheduler_state_address = reinterpret_cast<uint64_t>(host_base);
-    diagnostic_graph.scheduler_state_bytes = owner.layout.total_size;
-    for (uint64_t ref = 0; ref < owner.layout.task_count; ++ref) {
-        if (scheduler_node_identity(diagnostic_graph, ref, &public_ids[ref]) != SchedulerGraphResult::OK) {
-            LOG_WARN("A5 HBG: invalid public task identity in profiling snapshot");
-            return false;
-        }
-    }
-    const auto public_id = [&](uint64_t ref) {
-        return ref < public_ids.size() ? public_ids[ref] : UINT64_MAX;
-    };
-    const auto *traces = scheduler_state_at<SchedulerTaskTrace>(host_base, owner.layout.trace_cells_offset);
-    const auto *controls = scheduler_state_at<SchedulerTaskControl>(host_base, owner.layout.task_controls_offset);
-
-    const bool need_scheduler_timing = level >= static_cast<uint32_t>(ChipSwimlaneLevel::SCHEDULE_TIMING);
-
-    // One eligibility pass, before either section is written. The reader requires
-    // Scheduler timing for every AICore task it sees (swimlane_converter.py's
-    // level>=2 join is `set(aicore) - set(scheduler)` and must be empty), so a
-    // task that cannot appear in both sections must appear in neither. Deciding
-    // per-section instead means a single incomplete trace costs this run its
-    // whole Scheduler timing, its AICPU lifecycle records and its Scheduler
-    // activity streams -- every section after the one that gave up -- while
-    // leaving the already-published AicoreTasks in the one shape the reader
-    // rejects.
-    std::vector<uint64_t> emitted_traces;
-    emitted_traces.reserve(static_cast<size_t>(owner.layout.executable_subtask_count));
-    for (uint64_t trace_index = 0; trace_index < owner.layout.executable_subtask_count; ++trace_index) {
-        const SchedulerTaskTrace &trace = traces[trace_index];
-        const uint64_t task_ref = trace.task_ref;
-        if (trace.valid == 0 || trace.kernel_start_cycles == 0 || trace.kernel_end_cycles < trace.kernel_start_cycles ||
-            trace.worker_id >= SCHEDULER_WORKER_CAPACITY)
-            continue;
-        if (need_scheduler_timing &&
-            (trace.dispatch_end_cycles == 0 || trace.complete_start_cycles < trace.kernel_end_cycles)) {
-            LOG_WARN(
-                "A5 HBG: dropping task ref=%" PRIu64 " from this run's swimlane — incomplete Scheduler timing "
-                "(dispatch_end=%" PRIu64 ", complete_start=%" PRIu64 ", kernel_end=%" PRIu64 ")",
-                task_ref, trace.dispatch_end_cycles, trace.complete_start_cycles, trace.kernel_end_cycles
-            );
-            continue;
-        }
-        emitted_traces.push_back(trace_index);
-    }
-
-    std::ostringstream tasks_json;
-    tasks_json << "[";
-    bool first_task = true;
-    const uint64_t swimlane_run_epoch = api->run_epoch();
-    for (uint64_t trace_index : emitted_traces) {
-        const SchedulerTaskTrace &trace = traces[trace_index];
-        const uint64_t task_ref = trace.task_ref;
-        const uint64_t receive_to_start =
-            trace.ready_observe_cycles != 0 && trace.kernel_start_cycles >= trace.ready_observe_cycles ?
-                trace.kernel_start_cycles - trace.ready_observe_cycles :
-                0;
-        if (!first_task) tasks_json << ",";
-        tasks_json << "\n    [" << trace.worker_id << ", " << public_id(task_ref) << ", " << trace_index << ", "
-                   << trace.kernel_start_cycles << ", " << trace.kernel_end_cycles << ", " << receive_to_start << ", "
-                   << swimlane_run_epoch << "]";
-        first_task = false;
-    }
-    if (!first_task) tasks_json << "\n  ";
-    tasks_json << "]";
-    const std::string task_payload = tasks_json.str();
-    if (!api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::AicoreTasks, task_payload.c_str(), task_payload.size()
-        )) {
-        LOG_WARN("A5 HBG: failed to publish AICore task records");
-        return false;
-    }
-
-    std::ostringstream identities_json;
-    identities_json << "{\"schema\":\"hbg-execution-identity-v1\",\"producer\":\"aicore\",\"records\":[";
-    bool first_identity = true;
-    for (uint64_t trace_index : emitted_traces) {
-        const SchedulerTaskTrace &trace = traces[trace_index];
-        const uint32_t flags = trace.execution_identity_flags;
-        if ((flags & SCHEDULER_TRACE_IDENTITY_CAPTURED) == 0 || (flags & ~UINT32_C(15)) != 0 ||
-            trace.execution_run_epoch != swimlane_run_epoch) {
-            LOG_WARN("A5 HBG: missing or stale execution identity at trace=%" PRIu64, trace_index);
-            return false;
-        }
-        if (!first_identity) identities_json << ",";
-        first_identity = false;
-        identities_json << "\n{\"run_epoch\":" << trace.execution_run_epoch << ",\"core_id\":" << trace.worker_id
-                        << ",\"reg_task_id\":" << trace_index << ",\"task_id\":" << public_id(trace.task_ref)
-                        << ",\"block_idx\":" << trace.execution_block_idx
-                        << ",\"block_num\":" << trace.execution_block_num
-                        << ",\"subtask_slot\":" << trace.execution_subtask_slot
-                        << ",\"pending_slot\":" << trace.execution_pending_slot
-                        << ",\"dispatch_generation\":" << trace.execution_generation
-                        << ",\"cluster_index\":" << trace.execution_cluster_index
-                        << ",\"cluster_lane\":" << trace.execution_cluster_lane << ",\"order_key\":";
-        if ((flags & SCHEDULER_TRACE_ORDERED) != 0) identities_json << trace.execution_order_key;
-        else identities_json << "null";
-        identities_json << ",\"group_seq\":";
-        if ((flags & SCHEDULER_TRACE_GROUP) != 0) identities_json << trace.execution_group_seq;
-        else identities_json << "null";
-        identities_json << ",\"executed\":" << ((flags & SCHEDULER_TRACE_EXECUTED) != 0 ? "true" : "false") << "}";
-    }
-    identities_json << "]}";
-    const std::string identities_payload = identities_json.str();
-    if (!api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::AicoreExecutionIdentities, identities_payload.c_str(),
-            identities_payload.size()
-        )) {
-        LOG_WARN("A5 HBG: failed to publish execution identities");
-        return false;
-    }
-
-    if (need_scheduler_timing) {
-        std::ostringstream scheduler_tasks_json;
-        scheduler_tasks_json << "{\n    \"producer\": \"aicore\",\n    \"records\": [";
-        bool first_scheduler_task = true;
-        for (uint64_t trace_index : emitted_traces) {
-            const SchedulerTaskTrace &trace = traces[trace_index];
-            if (!first_scheduler_task) scheduler_tasks_json << ",";
-            scheduler_tasks_json << "\n      [" << trace.worker_id << ", " << trace_index << ", "
-                                 << trace.dispatch_end_cycles << ", " << trace.complete_start_cycles << ", "
-                                 << swimlane_run_epoch << "]";
-            first_scheduler_task = false;
-        }
-        if (!first_scheduler_task) scheduler_tasks_json << "\n    ";
-        scheduler_tasks_json << "]\n  }";
-        const std::string scheduler_tasks_payload = scheduler_tasks_json.str();
-        if (!api->publish_chip_swimlane_extension(
-                ChipSwimlaneExtensionSection::SchedulerTasks, scheduler_tasks_payload.c_str(),
-                scheduler_tasks_payload.size()
-            )) {
-            LOG_WARN("A5 HBG: failed to publish AICore Scheduler task timing");
-            return false;
-        }
-
-        const auto *lifecycle =
-            scheduler_state_at<AicpuThreadLifecycleTrace>(host_base, owner.layout.aicpu_lifecycle_traces_offset);
-        std::ostringstream lifecycle_json;
-        lifecycle_json << "[";
-        bool first = true;
-        for (uint64_t thread = 0; thread < PLATFORM_MAX_AICPU_THREADS; ++thread) {
-            const AicpuThreadLifecycleTrace &trace = lifecycle[thread];
-            if (trace.handshake_start_cycles == 0) continue;
-            if (!first) lifecycle_json << ",";
-            lifecycle_json << "\n    {\"aicpu_thread_id\": " << trace.aicpu_thread_id
-                           << ", \"handshake_start_cycles\": " << trace.handshake_start_cycles
-                           << ", \"handshake_complete_cycles\": " << trace.handshake_complete_cycles
-                           << ", \"config_start_cycles\": " << trace.config_start_cycles
-                           << ", \"topology_complete_cycles\": " << trace.topology_complete_cycles
-                           << ", \"context_publish_start_cycles\": " << trace.context_publish_start_cycles
-                           << ", \"context_publish_complete_cycles\": " << trace.context_publish_complete_cycles
-                           << ", \"bootstrap_wait_start_cycles\": " << trace.bootstrap_wait_start_cycles
-                           << ", \"bootstrap_complete_cycles\": " << trace.bootstrap_complete_cycles
-                           << ", \"register_release_start_cycles\": " << trace.register_release_start_cycles
-                           << ", \"register_release_end_cycles\": " << trace.register_release_end_cycles
-                           << ", \"exit_signal_start_cycles\": " << trace.exit_signal_start_cycles
-                           << ", \"exit_signal_end_cycles\": " << trace.exit_signal_end_cycles
-                           << ", \"exit_wait_start_cycles\": " << trace.exit_wait_start_cycles
-                           << ", \"exit_wait_end_cycles\": " << trace.exit_wait_end_cycles << "}";
-            first = false;
-        }
-        if (!first) lifecycle_json << "\n  ";
-        lifecycle_json << "]";
-        const std::string lifecycle_payload = lifecycle_json.str();
-        if (!api->publish_chip_swimlane_extension(
-                ChipSwimlaneExtensionSection::AicpuLifecycleRecords, lifecycle_payload.c_str(), lifecycle_payload.size()
-            )) {
-            LOG_WARN("A5 HBG: failed to publish AICPU lifecycle records");
-            return false;
-        }
-    }
-
-    if (level < static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES)) return true;
-
-    std::vector<std::vector<SchedulerJsonRecord>> records(SCHEDULER_WORKER_CAPACITY);
-    for (uint64_t worker = 0; worker < SCHEDULER_WORKER_CAPACITY; ++worker) {
-        const SchedulerWorkerContext &context = contexts[worker];
-        if (context.is_scheduler == 0 || context.worker_index >= SCHEDULER_WORKER_CAPACITY) continue;
-        append_scheduler_record(
-            &records[context.worker_index], context.bootstrap_start_cycles, context.target_bootstrap_end_cycles, 0,
-            SchedPhaseKind::Bootstrap, context.bootstrap_task_count, 0, false
-        );
-    }
-    for (uint64_t trace_index = 0; trace_index < owner.layout.executable_subtask_count; ++trace_index) {
-        const SchedulerTaskTrace &trace = traces[trace_index];
-        const uint64_t task_ref = trace.task_ref;
-        if (trace.state_probe_scheduler_worker_id < SCHEDULER_WORKER_CAPACITY) {
-            append_scheduler_record(
-                &records[trace.state_probe_scheduler_worker_id], trace.state_probe_start_cycles,
-                trace.state_probe_end_cycles, trace.dispatch_loop_iter, SchedPhaseKind::StateProbe, 1, task_ref
-            );
-        }
-        const auto ready_source = static_cast<SchedulerReadySource>(trace.ready_source);
-        const auto publication_mode = static_cast<SchedulerPublicationMode>(trace.publication_mode);
-        const bool refill = publication_mode == SchedulerPublicationMode::REFILL;
-        if (trace.dispatch_scheduler_worker_id < SCHEDULER_WORKER_CAPACITY && !refill) {
-            append_scheduler_record(
-                &records[trace.dispatch_scheduler_worker_id], trace.dispatch_start_cycles, trace.dispatch_end_cycles,
-                trace.dispatch_loop_iter,
-                ready_source == SchedulerReadySource::STOLEN ? SchedPhaseKind::Worksteal : SchedPhaseKind::Dispatch, 1,
-                task_ref
-            );
-        }
-        if (trace.complete_scheduler_worker_id < SCHEDULER_WORKER_CAPACITY) {
-            append_scheduler_record(
-                &records[trace.complete_scheduler_worker_id], trace.complete_start_cycles, trace.complete_end_cycles,
-                trace.complete_loop_iter, SchedPhaseKind::Complete, 1, task_ref
-            );
-        }
-        if (trace.refill_scheduler_worker_id < SCHEDULER_WORKER_CAPACITY) {
-            append_scheduler_record(
-                &records[trace.refill_scheduler_worker_id], trace.refill_start_cycles, trace.refill_end_cycles,
-                trace.refill_loop_iter, SchedPhaseKind::Refill, 1, trace.refill_task_ref
-            );
-        }
-    }
-    for (uint64_t task_ref = 0; task_ref < owner.layout.task_count; ++task_ref) {
-        const SchedulerTaskControl &control = controls[task_ref];
-        if (control.scheduler_worker_id < SCHEDULER_WORKER_CAPACITY) {
-            append_scheduler_record(
-                &records[control.scheduler_worker_id], control.completion_resolve_start_cycles,
-                control.completion_resolve_end_cycles, control.completion_resolve_loop_iter, SchedPhaseKind::Resolve, 1,
-                task_ref
-            );
-        }
-    }
-
-    std::vector<uint32_t> dropped_by_worker(SCHEDULER_WORKER_CAPACITY);
-    if (owner.layout.activity_buffers_offset != 0) {
-        const auto *activity =
-            scheduler_state_at<SchedulerActivityBuffer>(host_base, owner.layout.activity_buffers_offset);
-        for (uint64_t worker = 0; worker < SCHEDULER_WORKER_CAPACITY; ++worker) {
-            const SchedulerWorkerContext &context = contexts[worker];
-            if (context.is_scheduler == 0) continue;
-            if (context.scheduler_index >= SCHEDULER_WORKER_CAPACITY) {
-                LOG_WARN(
-                    "A5 HBG: invalid Scheduler activity index for worker=%" PRIu64 ": %" PRIu64, worker,
-                    context.scheduler_index
-                );
-                return false;
-            }
-            const SchedulerActivityBuffer &buffer = activity[context.scheduler_index];
-            const uint32_t committed = buffer.committed;
-            if (!scheduler_activity_record_count_valid(committed)) {
-                LOG_WARN("A5 HBG: invalid Scheduler activity count for worker=%" PRIu64 ": %u", worker, committed);
-                return false;
-            }
-            for (uint32_t index = 0; index < committed; ++index) {
-                const SchedulerIdleRecord &record = buffer.records[index];
-                append_scheduler_record(
-                    &records[worker], record.start_time, record.end_time, record.loop_iter, SchedPhaseKind::Idle, 0, 0,
-                    false
-                );
-            }
-            dropped_by_worker[worker] = buffer.dropped;
-        }
-    }
-
-    std::ostringstream scheduler_json;
-    scheduler_json << "{\n    \"streams\": [";
-    bool first_stream = true;
-    for (uint64_t worker = 0; worker < SCHEDULER_WORKER_CAPACITY; ++worker) {
-        const SchedulerWorkerContext &context = contexts[worker];
-        const uint32_t dropped = dropped_by_worker[worker];
-        if (context.is_scheduler == 0 || (records[worker].empty() && dropped == 0)) continue;
-        std::sort(records[worker].begin(), records[worker].end(), [](const auto &lhs, const auto &rhs) {
-            if (lhs.start_cycles != rhs.start_cycles) return lhs.start_cycles < rhs.start_cycles;
-            if (lhs.end_cycles != rhs.end_cycles) return lhs.end_cycles < rhs.end_cycles;
-            // Ordered by the name a report spells, not by the enumerator value: the
-            // tie-break exists only to make the output deterministic, and the
-            // enumerators are numbered by producer grouping rather than alphabetically.
-            return std::strcmp(sched_phase_kind_name(lhs.kind), sched_phase_kind_name(rhs.kind)) < 0;
-        });
-        if (!first_stream) scheduler_json << ",";
-        scheduler_json << "\n      {\"platform\": \"a5\", \"producer\": \"aicore\", "
-                          "\"scheduler_id\": "
-                       << context.scheduler_index << ", \"worker_id\": " << worker << ", \"core_type\": \""
-                       << scheduler_core_type_name(context.core_type)
-                       << "\", \"physical_core_id\": " << context.physical_core_id
-                       << ", \"capture\": {\"committed\": " << records[worker].size() << ", \"dropped\": " << dropped
-                       << ", \"truncated\": " << (dropped == 0 ? "false" : "true") << "}, \"records\": [";
-        for (size_t index = 0; index < records[worker].size(); ++index) {
-            const SchedulerJsonRecord &record = records[worker][index];
-            if (index != 0) scheduler_json << ",";
-            scheduler_json << "\n        {\"start_cycles\": " << record.start_cycles
-                           << ", \"end_cycles\": " << record.end_cycles << ", \"run_epoch\": " << api->run_epoch()
-                           << ", \"loop_iter\": " << record.loop_iter << ", \"kind\": \""
-                           << sched_phase_kind_name(record.kind)
-                           << "\", \"tasks_processed\": " << record.tasks_processed << ", " << kSchedulerJsonTaskKey;
-            if (record.has_task) scheduler_json << public_id(record.task_ref);
-            else scheduler_json << "null";
-            scheduler_json << "}";
-        }
-        if (!records[worker].empty()) scheduler_json << "\n      ";
-        scheduler_json << "], \"metrics\": []}";
-        first_stream = false;
-    }
-    if (!first_stream) scheduler_json << "\n    ";
-    scheduler_json << "]\n  }";
-    const std::string scheduler_payload = scheduler_json.str();
-    if (!api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::SchedulerRecords, scheduler_payload.c_str(), scheduler_payload.size()
-        )) {
-        LOG_WARN("A5 HBG: failed to publish AICore Scheduler records");
-        return false;
-    }
-    return true;
-}
-
 extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime) noexcept {
     try {
-        if (runtime == nullptr) return true;
-        const HostApi *api = nullptr;
-        {
-            std::scoped_lock lock(scheduler_state_owners_mutex);
-            auto it = scheduler_state_owners.find(runtime);
-            if (it == scheduler_state_owners.end()) return true;
-            api = it->second.api;
-        }
-        return api != nullptr && publish_aicore_scheduler_profiling(runtime, api);
+        return runtime == nullptr || simpler::percounter::publish_calendar_profiling(runtime);
     } catch (...) {
         return false;
     }
@@ -920,14 +464,14 @@ bool write_all_bytes(int fd, const uint8_t *data, size_t size) {
 // Materialize the orchestration .so bytes to a temp file so it can be dlopen'd
 // on the host (dlopen needs a real path + the exec bit).
 bool create_orch_so_tempfile(const uint8_t *data, size_t size, std::string *out_path) {
-    char tmpl[] = "/tmp/orch_so_XXXXXX";
-    int fd = mkstemp(tmpl);
+    std::string tmpl = (std::filesystem::temp_directory_path() / "orch_so_XXXXXX").string();
+    int fd = mkstemp(tmpl.data());
     if (fd < 0) {
         return false;
     }
     if (fchmod(fd, 0755) != 0) {
         close(fd);
-        unlink(tmpl);
+        unlink(tmpl.c_str());
         return false;
     }
     bool ok = write_all_bytes(fd, data, size);
@@ -935,7 +479,7 @@ bool create_orch_so_tempfile(const uint8_t *data, size_t size, std::string *out_
         ok = false;
     }
     if (!ok) {
-        unlink(tmpl);
+        unlink(tmpl.c_str());
         return false;
     }
     *out_path = tmpl;
@@ -955,8 +499,7 @@ typedef void (*OrchestrationFinishFunc)();
 struct HostOrchEntryPoints {
     OrchestrationEntryFunc entry{nullptr};
     OrchestrationBindFunc bind{nullptr};
-    // Lets the .so release what it holds for a bind, once that bind's entry has returned.
-    // Optional: a .so built before this entry point existed holds nothing per bind.
+    // Releases the per-bind registry before its orchestration context is unbound.
     OrchestrationFinishFunc finish{nullptr};
 };
 
@@ -965,35 +508,21 @@ struct HostOrchEntryPoints {
 // an index from its own block. The bytes the host wrote are therefore the bytes
 // the device schedules, with no on-device or pre-copy pointer fixup.
 
-// What the Definition pass copied to the device: the distinct objects, the bytes
-// of the one block holding them (inter-object alignment padding included), and how
-// many of them the recorders could not build in the block, so that this pass had to
-// copy them in. The object count is smaller than the run's Graph task count, which exceeds it
-// by the replay factor — one Definition serves every task with its key.
-struct DefinitionUploads {
-    size_t count;
-    uint64_t bytes;
-    size_t spilled;
-};
-
 // Prepare the run's Definition objects and bind every outer Graph task to the one
 // with its key. The recorders built most or all of them in place in the block's
-// host staging, each as [GraphDefinitionHeader][Definition image] at the offset it
+// host staging, each as [GraphImageHeader][Definition image] at the offset it
 // claimed, so this pass writes the headers, copies in whatever did not fit, and
-// records the used prefix for synchronous publication. Device initial classify
-// replaces each task's graph_context with an execution constructed in its own heap.
+// records the used prefix for synchronous publication.
+using GraphCalendarHints = std::map<int32_t, simpler::hbg::GraphCalendarHint>;
+
 bool bind_graph_definitions(
-    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, DefinitionUploads *uploads,
-    ReadyQueuePopulations *ready_queue_populations, NativeGraphHostPlan *native_plan, int32_t total_tasks
+    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks,
+    GraphCalendarHints &calendar_hints
 ) {
-    *uploads = DefinitionUploads{};
-    *native_plan = NativeGraphHostPlan{};
-    std::unordered_map<uint64_t, uint32_t> native_definition_indices;
-    std::vector<uint32_t> invocation_definitions;
-    if (graph_host_upload_count(graph_state) != 0)
-        invocation_definitions.resize(static_cast<size_t>(total_tasks), SCHEDULER_NATIVE_NO_INSTANCE);
+    std::vector<bool> bound_invocations;
+    if (graph_host_upload_count(graph_state) != 0) bound_invocations.resize(static_cast<size_t>(total_tasks), false);
     const size_t count = graph_host_upload_count(graph_state);
-    GraphHostDefinitionList definitions = graph_host_definitions(graph_state);
+    std::vector<GraphHostImage> definitions = graph_host_definitions(graph_state);
     const auto align_up = [](size_t value) {
         return (value + GRAPH_DEFINITION_OBJECT_ALIGN - 1) & ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1);
     };
@@ -1001,24 +530,24 @@ bool bind_graph_definitions(
         size_t object_offset;   // of the object's header, from the block base
         size_t image_bytes;     // the Definition image alone
         const std::byte *copy;  // the image to copy in, or nullptr when built in place
-        ReadyQueuePopulations ready_queue_populations;
-        bool populations_ready{false};
+        uint64_t execution_bytes{0};
     };
     std::unordered_map<uint64_t, PackedDefinition> packed;
     // Objects the recorders built already occupy the arena's used prefix at the
     // offsets they claimed, so the block starts out that long and the rest are
     // appended past them.
     size_t block_bytes = graph_host_arena_used(graph_state);
-    for (const GraphHostDefinition &entry : definitions.entries) {
-        if (entry.bytes < sizeof(GraphDefinition)) continue;
+    size_t spilled = 0;
+    for (const GraphHostImage &entry : definitions) {
+        if (entry.bytes < sizeof(Graph)) continue;
         if (entry.spill == nullptr) {
-            packed.emplace(entry.graph_key, PackedDefinition{entry.object_offset, entry.bytes, nullptr, {}, false});
+            packed.emplace(entry.graph_key, PackedDefinition{entry.object_offset, entry.bytes, nullptr});
             continue;
         }
         const size_t object_offset = block_bytes;
-        block_bytes += align_up(sizeof(GraphDefinitionHeader) + entry.bytes);
-        packed.emplace(entry.graph_key, PackedDefinition{object_offset, entry.bytes, entry.spill, {}, false});
-        uploads->spilled++;
+        block_bytes += align_up(sizeof(GraphImageHeader) + entry.bytes);
+        packed.emplace(entry.graph_key, PackedDefinition{object_offset, entry.bytes, entry.spill});
+        ++spilled;
     }
 
     // Named before anything is packed, so a run with no Graph task leaves the
@@ -1042,43 +571,53 @@ bool bind_graph_definitions(
         staging = static_cast<std::byte *>(staging_addr);
         for (const auto &[key, object] : packed) {
             std::byte *base = staging + object.object_offset;
-            std::byte *image = base + sizeof(GraphDefinitionHeader);
+            std::byte *image = base + sizeof(GraphImageHeader);
             if (object.copy != nullptr) std::memcpy(image, object.copy, object.image_bytes);
             // Built value-initialized and copied over the whole header, so every byte
             // of the object's framing — padding included — is defined by this write
             // rather than by what the retained staging held before it.
-            const auto *definition = reinterpret_cast<const GraphDefinition *>(image);
-            GraphDefinitionHeader framing{};
+            const auto *definition = reinterpret_cast<const Graph *>(image);
+            GraphImageHeader framing{};
             framing.magic = GRAPH_DEFINITION_OBJECT_MAGIC;
             framing.graph_key = definition->graph_key;
             framing.definition_bytes = definition->total_bytes;
             std::memcpy(base, &framing, sizeof(framing));
-            const size_t object_bytes = sizeof(GraphDefinitionHeader) + object.image_bytes;
+            const size_t object_bytes = sizeof(GraphImageHeader) + object.image_bytes;
             const size_t padded = align_up(object_bytes);
             std::memset(base + object_bytes, 0, padded - object_bytes);
         }
-        uploads->count = packed.size();
-        uploads->bytes = block_bytes;
         char attrs[kBindAttrsCapacity];
         snprintf(
-            attrs, sizeof(attrs), "defs=%zu bytes=%zu submissions=%zu spilled=%zu", uploads->count, block_bytes, count,
-            uploads->spilled
+            attrs, sizeof(attrs), "defs=%zu bytes=%zu submissions=%zu spilled=%zu", packed.size(), block_bytes, count,
+            spilled
         );
-        // Packing retains a host section. The selected scheduler determines
-        // whether commit copies Definitions to GM or the AICPU launch package.
+        // The host section is the original Definition source for protocol
+        // validation; commit copies native plans into scheduler GM.
         record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, block_bytes);
     }
 
-    for (const auto &[key, object] : packed) {
-        NativeGraphDefinitionPlan definition;
+    for (auto &[key, object] : packed) {
+        const auto *image = staging + object.object_offset + sizeof(GraphImageHeader);
         std::string error;
-        const auto *image = staging + object.object_offset + sizeof(GraphDefinitionHeader);
-        if (!native_graph_plan_definition(image, object.image_bytes, key, &definition, &error)) {
-            LOG_ERROR("host-orch: invalid native Graph Definition key=%" PRIu64 ": %s", key, error.c_str());
+        if (!validate_graph_image(image, object.image_bytes, key, &error)) {
+            LOG_ERROR("host-orch: invalid Graph Definition: %s", error.c_str());
             return false;
         }
-        native_definition_indices.emplace(key, static_cast<uint32_t>(native_plan->definitions.size()));
-        native_plan->definitions.push_back(std::move(definition));
+        const auto &definition = *reinterpret_cast<const Graph *>(image);
+        if (!task_image::graph_storage_bytes(definition, &object.execution_bytes)) return false;
+        for (int32_t task = 0; task < definition.task_count; ++task) {
+            SubTaskDefinition child{};
+            std::memcpy(
+                &child, image + definition.off_sub_tasks + static_cast<size_t>(task) * sizeof(child), sizeof(child)
+            );
+            for (uint8_t lane = 0; lane < SUBTASK_SLOT_COUNT; ++lane) {
+                if (child.active_mask.has(static_cast<SubtaskSlot>(lane)) &&
+                    runtime->get_function_bin_addr(child.kernel_id[lane]) == 0) {
+                    LOG_ERROR("A5 HBG: Graph child has an unregistered callable");
+                    return false;
+                }
+            }
+        }
     }
 
     for (size_t index = 0; index < count; ++index) {
@@ -1093,21 +632,15 @@ bool bind_graph_definitions(
             return false;
         }
         // Validate the prepared bytes that publication will copy to the device.
-        const auto *definition = reinterpret_cast<const GraphDefinition *>(
-            staging + object_it->second.object_offset + sizeof(GraphDefinitionHeader)
-        );
+        const auto *definition =
+            reinterpret_cast<const Graph *>(staging + object_it->second.object_offset + sizeof(GraphImageHeader));
         if (definition->total_bytes != object_it->second.image_bytes) {
             LOG_ERROR("host-orch: Graph task has no matching prepared Definition object");
             return false;
         }
-        GraphExecutionStorageLayout storage_layout{};
+        const uint64_t storage_bytes = object_it->second.execution_bytes;
         if (definition->task_count <= 0 || definition->task_count > SUB_TASK_MAX_NUM ||
             definition->graph_key != upload->graph_key ||
-            !graph_execution_storage_layout(
-                definition->task_count, definition->tensor_arg_count, definition->scalar_arg_count,
-                definition->edge_count, &storage_layout
-            ) ||
-            storage_layout.total_bytes != definition->execution_storage_bytes ||
             upload->outer_slot->to_payload().tensor_count != definition->boundary_tensor_count ||
             upload->outer_slot->to_payload().scalar_count != definition->boundary_scalar_count) {
             LOG_ERROR("host-orch: invalid Graph Definition for task");
@@ -1117,62 +650,30 @@ bool bind_graph_definitions(
             reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const uintptr_t outer_end = reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_end);
         if (outer_end < outer_base || definition->required_heap > UINTPTR_MAX - outer_base ||
-            storage_layout.total_bytes > outer_end - outer_base ||
-            definition->required_heap > outer_end - outer_base - storage_layout.total_bytes) {
+            storage_bytes > outer_end - outer_base ||
+            definition->required_heap > outer_end - outer_base - storage_bytes) {
             LOG_ERROR("host-orch: Graph runtime storage does not fit its outer task heap");
             return false;
         }
         const uintptr_t storage_addr = outer_base + definition->required_heap;
-        if (storage_addr % alignof(ChipTaskStorage) != 0) {
+        if (storage_addr % 64 != 0) {
             LOG_ERROR("host-orch: Graph runtime storage address is misaligned");
             return false;
         }
-        PackedDefinition &packed_definition = object_it->second;
-        if (!packed_definition.populations_ready) {
-            const SubTaskDefinition *tasks = graph_definition_array<SubTaskDefinition>(
-                *definition, definition->off_sub_tasks, definition->task_count
-            );
-            if (tasks == nullptr) {
-                LOG_ERROR("host-orch: invalid Graph Definition sub-task array");
-                return false;
-            }
-            for (int32_t i = 0; i < definition->task_count; ++i) {
-                // Sizing takes the kind materialize will give this task. add_task
-                // singles out GRAPH and routes everything else by shape, and a Graph
-                // body member is never the shell, so the shape decides. Derived here
-                // the same way the device derives it, so the two cannot drift.
-                const LaneMask mask(tasks[i].active_mask);
-                packed_definition.ready_queue_populations.add_task(
-                    mask, TaskAttrs(tasks[i].task_attrs), mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL
-                );
-            }
-            packed_definition.populations_ready = true;
-        }
-        ready_queue_populations->add(packed_definition.ready_queue_populations);
-        // The Definition is named by its position in this run's section, not by an
-        // address: the bytes reach the device as the tail of each AICPU thread's
-        // own launch arguments, so no address in them is shared. graph_context
-        // stays null until the device installs this task's execution.
+        // Protocol source capture names the original Definition by its section
+        // offset. The device uses the native node map and instance bindings.
         upload->outer_slot->to_descriptor().graph_definition_offset =
-            static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphDefinitionHeader));
+            static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphImageHeader));
         upload->outer_slot->graph_context = nullptr;
         const TaskId shell_id = upload->outer_slot->to_descriptor().task_id;
         if (!shell_id.is_global() || shell_id.local_id() < 0 || shell_id.local_id() >= total_tasks ||
-            invocation_definitions[static_cast<size_t>(shell_id.local_id())] != SCHEDULER_NATIVE_NO_INSTANCE) {
+            bound_invocations[static_cast<size_t>(shell_id.local_id())]) {
             LOG_ERROR("host-orch: invalid or duplicate Graph shell identity");
             return false;
         }
-        invocation_definitions[static_cast<size_t>(shell_id.local_id())] =
-            native_definition_indices.at(upload->graph_key);
+        bound_invocations[static_cast<size_t>(shell_id.local_id())] = true;
+        if (upload->calendar_hint) calendar_hints.emplace(shell_id.local_id(), *upload->calendar_hint);
     }
-    if (!invocation_definitions.empty()) {
-        std::string error;
-        if (!native_graph_plan_nodes(invocation_definitions, native_plan, &error)) {
-            LOG_ERROR("host-orch: invalid native Graph node map: %s", error.c_str());
-            return false;
-        }
-    }
-    if (block_bytes != 0) native_plan->legacy_section.assign(staging, staging + block_bytes);
     return true;
 }
 
@@ -1186,44 +687,26 @@ struct GraphHostStateBinding {
     OrchestratorState &orchestrator;
 };
 
-// The two bootstrap words move together: a resident base surviving a legacy
-// selection would name storage this run no longer describes, and a mode without
-// its base would send the AICore to a null context. Every selection path goes
+// The two bootstrap words move together: a released run must not name resident
+// storage, and a selected run requires a context base. Both words are published
 // through publish_scheduler_bootstrap.
 //
-// The storage that base named belongs to the pipeline slot. What ends here is
-// this run's claim on it — the record, the bootstrap words and the handshake
-// words — and the slot's next run re-initializes and re-ships the whole range
-// before naming it again. Nothing is freed here; the slot cannot be re-entered
-// before this run has released its bindings, which is where this runs from.
+// Prepared resources retain the device target. Releasing the binding drops
+// the profiling lookup and the descriptor's references to that target.
 void release_scheduler_state(Runtime *runtime) {
     if (runtime == nullptr) return;
-    {
-        std::scoped_lock lock(scheduler_state_owners_mutex);
-        scheduler_state_owners.erase(runtime);
-    }
+    simpler::percounter::release_calendar_profiling(runtime);
     runtime->publish_scheduler_bootstrap(0, 0);
     for (int32_t i = 0; i < runtime->get_worker_count(); ++i) {
-        runtime->dev.workers[i].aicpu_ready = 0;
-        runtime->dev.workers[i].task = 0;
-    }
-}
-
-void select_legacy_scheduler(Runtime *runtime, const HostApi *api, uint32_t mode) {
-    always_assert(
-        mode == SCHEDULER_RUNTIME_MODE_LEGACY_GRAPH || mode == SCHEDULER_RUNTIME_MODE_LEGACY_UNSUPPORTED_SHAPE
-    );
-    runtime->publish_scheduler_bootstrap(mode, 0);
-    if (api != nullptr) api->record_scheduler_runtime_mode(mode);
-    for (int32_t i = 0; i < runtime->get_worker_count(); ++i) {
-        runtime->dev.workers[i].aicpu_ready = 0;
-        runtime->dev.workers[i].task = 0;
+        runtime->get_workers()[i].aicpu_ready = 0;
+        runtime->get_workers()[i].task = 0;
     }
 }
 
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
-    uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan
+    uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
+    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm
 ) {
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
@@ -1232,53 +715,15 @@ bool create_scheduler_state(
         );
         return false;
     }
-    const SchedulerGraphView host_graph = scheduler_ordinary_graph_view(
-        reinterpret_cast<uint64_t>(host_sm_handle.header->tasks.task_storage), static_cast<uint32_t>(total_tasks),
-        task_window_size - 1
-    );
-    const bool native_graph = !native_plan.instances.empty();
-    const uint64_t node_count = native_graph ? native_plan.bindings.size() : static_cast<uint64_t>(total_tasks);
-    bool legacy_graph_required = false;
-    for (const auto &definition : native_plan.definitions) {
-        legacy_graph_required = legacy_graph_required || !definition.resident_supported;
-        for (const auto &child : definition.children) {
-            for (uint32_t lane = 0; lane < SUBTASK_SLOT_COUNT; ++lane) {
-                if (child.metadata.active_mask.has(static_cast<SubtaskSlot>(lane)) &&
-                    runtime->get_function_bin_addr(child.metadata.kernel_ids[lane]) == 0) {
-                    LOG_ERROR("A5 HBG: Graph child has an unregistered callable");
-                    return false;
-                }
-            }
-        }
-    }
     const int32_t worker_count = runtime->get_worker_count();
     if (worker_count <= 0 || worker_count > static_cast<int32_t>(SCHEDULER_WORKER_CAPACITY) ||
         worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0) {
         LOG_ERROR("A5 HBG AICore scheduler: invalid worker count %d for complete clusters", worker_count);
         return false;
     }
-    if (native_graph) {
-        std::string error;
-        if (!native_graph_plan_worker_capacity(native_plan, worker_count, &error)) {
-            LOG_ERROR("A5 HBG: %s", error.c_str());
-            return false;
-        }
-    }
     std::vector<int64_t> inline_completed_task_refs;
     std::vector<SchedulerTaskMetadata> task_metadata(static_cast<size_t>(total_tasks));
-    uint64_t control_task_count = 0;
-    uint64_t graph_shell_count = 0;
-    uint64_t aic_task_count = 0;
-    bool sampled_task_timing_enabled = false;
-    uint64_t aiv_task_count = 0;
-    uint64_t executable_task_count = 0;
-    uint64_t executable_subtask_count = 0;
-    uint64_t cooperative_task_count = 0;
-    uint64_t mix_task_count = 0;
-    uint64_t aic_worker_demand = 0;
-    uint64_t aiv_worker_demand = 0;
-    int64_t legacy_shape_task_ref = -1;
-    int64_t trace_overflow_task_ref = -1;
+    uint64_t classified = 0;
     // The progress byte is PENDING or COMPLETED throughout this walk, never
     // PUBLISHED: that value is stored only by the device dispatch path, which
     // has not run yet, and orch::prepare_task resets every claimed slot this
@@ -1287,44 +732,40 @@ bool create_scheduler_state(
     for (int64_t task_ref = 0; task_ref < total_tasks; ++task_ref) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_ref);
         if (slot.task_kind == TaskKind::GRAPH) {
-            ++graph_shell_count;
+            ++classified;
             continue;
         }
-        SchedulerTaskShape shape{};
-        SchedulerGraphResult status = scheduler_classify_task_shape(host_graph, task_ref, &shape);
+        const auto &packed = task_image::task_at(uploaded_sm, device_segments, task_ref);
+        const auto &payload = packed.payload;
         bool inline_dispatch_task = false;
-        if (status != SchedulerGraphResult::OK) {
-            bool inline_completed_task =
-                status == SchedulerGraphResult::UNSUPPORTED_SHAPE && slot.active_mask.is_empty() &&
-                slot.logical_block_num == 1 && slot.total_required_subtasks == 0 &&
-                host_sm_handle.header->tasks.is_completed(task_ref) && slot.task_attrs.allow_early_resolve() &&
-                !slot.task_attrs.requires_sync_start() && !slot.task_attrs.has_predicate();
-            if (inline_completed_task) {
+        if (packed.task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
+            payload.fanin_count > CHIP_MAX_FANIN || (payload.fanin_count > 0 && payload.fanin_data() == nullptr)) {
+            LOG_ERROR("A5 HBG calendar: invalid task or fanin count at ref=%" PRId64, task_ref);
+            return false;
+        }
+        const auto *fanins = payload.fanin_data();
+        for (int32_t i = 0; i < payload.fanin_count; ++i) {
+            if (fanins[i] < 0 || fanins[i] >= task_ref || std::find(fanins, fanins + i, fanins[i]) != fanins + i) {
+                LOG_ERROR("A5 HBG calendar: invalid fanin at task ref=%" PRId64, task_ref);
+                return false;
+            }
+        }
+        LaneMask active_mask = slot.active_mask;
+        if (slot.active_mask.is_empty()) {
+            const bool control_shape = slot.logical_block_num == 1 && slot.total_required_subtasks == 0 &&
+                                       !slot.task_attrs.requires_sync_start() && !slot.task_attrs.has_predicate();
+            const bool completed = host_sm_handle.header->tasks.is_completed(task_ref);
+            if (control_shape && completed && slot.task_attrs.allow_early_resolve()) {
                 inline_completed_task_refs.push_back(task_ref);
                 continue;
             }
-            inline_dispatch_task = status == SchedulerGraphResult::UNSUPPORTED_SHAPE && slot.active_mask.is_empty() &&
-                                   slot.logical_block_num == 1 && slot.total_required_subtasks == 0 &&
-                                   !host_sm_handle.header->tasks.is_completed(task_ref) &&
-                                   !slot.task_attrs.requires_sync_start() && !slot.task_attrs.has_predicate();
-            if (!inline_dispatch_task) {
-                LOG_ERROR(
-                    "A5 HBG AICore scheduler: invalid task ref=%" PRId64 " status=%" PRIu64, task_ref,
-                    static_cast<uint64_t>(status)
-                );
+            if (!control_shape || completed) {
+                LOG_ERROR("A5 HBG calendar: invalid no-kernel task ref=%" PRId64, task_ref);
                 return false;
             }
-            shape.task_ref = task_ref;
-            shape.active_mask = LaneMask::aiv0();
+            inline_dispatch_task = true;
+            active_mask = LaneMask::aiv0();
         }
-        // Ordinary tasks retain the existing ChipTaskSlotState scheduling
-        // semantics. Only the legacy inline-dispatch fallback synthesizes its
-        // AIV0 execution shape because it has no active subtask in the slot;
-        // such a node routes as AIV but owns no trace cell, so it is excluded
-        // from the subtask count the trace and PMU arrays are sized by.
-        const LaneMask classified_active_mask = shape.active_mask;
-        const LaneMask metadata_active_mask = inline_dispatch_task ? classified_active_mask : slot.active_mask;
-        const LaneMask active_mask = metadata_active_mask;
         const uint32_t active_subtasks = static_cast<uint32_t>(active_mask.count());
         if (slot.logical_block_num <= 0) {
             LOG_ERROR(
@@ -1343,7 +784,7 @@ bool create_scheduler_state(
             );
             return false;
         }
-        if ((!inline_dispatch_task && (slot.active_mask != classified_active_mask ||
+        if ((!inline_dispatch_task && (!slot.active_mask.is_valid() ||
                                        static_cast<uint32_t>(slot.total_required_subtasks) != expected_subtasks)) ||
             host_sm_handle.header->tasks.is_completed(task_ref) ||
             (slot.task_attrs.has_predicate() && (active_subtasks != 1 || logical_block_num != 1))) {
@@ -1355,9 +796,11 @@ bool create_scheduler_state(
             return false;
         }
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
-            if (!active_mask.has(static_cast<SubtaskSlot>(subtask_slot)) || inline_dispatch_task) continue;
-            const int32_t kernel_id = shape.kernel_ids[subtask_slot];
-            if (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID || runtime->get_function_bin_addr(kernel_id) == 0) {
+            const bool enabled = slot.active_mask.has(static_cast<SubtaskSlot>(subtask_slot));
+            const int32_t kernel_id = packed.task.kernel_id[subtask_slot];
+            if ((!enabled && kernel_id != INVALID_KERNEL_ID) ||
+                (enabled &&
+                 (kernel_id < 0 || kernel_id >= CHIP_MAX_FUNC_ID || runtime->get_function_bin_addr(kernel_id) == 0))) {
                 LOG_ERROR(
                     "A5 HBG AICore scheduler: task ref=%" PRId64 " kernel id %d has no registered callable", task_ref,
                     kernel_id
@@ -1365,414 +808,60 @@ bool create_scheduler_state(
                 return false;
             }
         }
-        const auto *predicate = scheduler_node_predicate(host_graph, task_ref);
-        if (predicate == nullptr ||
-            !scheduler_dispatch_predicate_metadata_valid(predicate->addr, predicate->elem_size, predicate->op)) {
+        const auto &predicate = payload.predicate;
+        if (!scheduler_dispatch_predicate_metadata_valid(
+                predicate.addr, predicate.elem_size, static_cast<uint8_t>(predicate.op)
+            )) {
             LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has malformed predicate metadata", task_ref);
-            return false;
-        }
-        uint32_t fanin_count = 0;
-        if (scheduler_node_fanin_count(host_graph, task_ref, &fanin_count) != SchedulerGraphResult::OK) {
-            LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has invalid fanin row", task_ref);
             return false;
         }
         if (slot.task_attrs.requires_sync_start() && logical_block_num == 1) {
             LOG_ERROR("A5 HBG AICore scheduler: sync-start task ref=%" PRId64 " must have block_num > 1", task_ref);
             return false;
         }
-        if (!scheduler_resident_task_shape_supported(
-                active_subtasks, logical_block_num, slot.task_attrs.requires_sync_start()
-            )) {
-            if (legacy_shape_task_ref < 0) legacy_shape_task_ref = task_ref;
-        }
-        uint64_t next_subtask_count = executable_subtask_count;
-        if (!inline_dispatch_task &&
-            !scheduler_trace_count_checked(executable_subtask_count, expected_subtasks, &next_subtask_count)) {
-            if (trace_overflow_task_ref < 0) trace_overflow_task_ref = task_ref;
-            if (!scheduler_layout_checked_add(executable_subtask_count, expected_subtasks, &next_subtask_count)) {
-                LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " overflows the subtask count", task_ref);
-                return false;
-            }
-        }
         SchedulerTaskMetadata &metadata = task_metadata[static_cast<size_t>(task_ref)];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
-            metadata.kernel_ids[subtask_slot] = active_mask.has(static_cast<SubtaskSlot>(subtask_slot)) ?
-                                                    static_cast<uint16_t>(shape.kernel_ids[subtask_slot]) :
-                                                    UINT16_MAX;
+            metadata.kernel_ids[subtask_slot] = static_cast<uint16_t>(packed.task.kernel_id[subtask_slot]);
         }
         metadata.active_mask = active_mask;
-        metadata.flags = scheduler_task_metadata_flags_from_submit_state(
-            metadata_active_mask, slot.task_attrs, slot.logical_block_num, fanin_count != 0, inline_dispatch_task
-        );
-        metadata.trace_index_base =
-            executable_subtask_count <= UINT32_MAX ? static_cast<uint32_t>(executable_subtask_count) : 0;
-        metadata.timing_slot = inline_dispatch_task ? -1 : static_cast<int16_t>(slot.task_attrs.timing_slot());
+        metadata.inline_task = inline_dispatch_task;
         metadata.logical_block_num = static_cast<uint16_t>(logical_block_num);
-        sampled_task_timing_enabled =
-            sampled_task_timing_enabled ||
-            (metadata.timing_slot >= 0 && metadata.timing_slot < SCHEDULER_TASK_TIMING_SLOT_COUNT);
-        if (active_mask.has_aic()) {
-            ++aic_task_count;
-        }
-        const uint32_t active_aiv_subtasks = active_subtasks - (active_mask.has_aic() ? 1U : 0U);
-        if (active_aiv_subtasks != 0) {
-            ++aiv_task_count;
-        }
-        auto demand = scheduler_minimum_worker_demand(active_mask);
-        if (slot.task_attrs.requires_sync_start() &&
-            !scheduler_resident_worker_demand_checked(active_mask, logical_block_num, true, worker_count, &demand)) {
-            LOG_ERROR(
-                "A5 HBG AICore scheduler: sync-start task ref=%" PRId64
-                " block_num=%u lanes=aic%d/aiv0%d/aiv1%d exceeds distinct execution positions in %d workers",
-                task_ref, logical_block_num, active_mask.has_aic(), active_mask.has_aiv0(), active_mask.has_aiv1(),
-                worker_count
-            );
-            return false;
-        }
-        aic_worker_demand = std::max<uint64_t>(aic_worker_demand, demand.aic);
-        aiv_worker_demand = std::max<uint64_t>(aiv_worker_demand, demand.aiv);
-        if (!inline_dispatch_task) {
-            if (scheduler_task_is_mix(metadata.flags)) ++mix_task_count;
-            if (logical_block_num > 1 || active_subtasks > 1 || slot.task_attrs.requires_sync_start())
-                ++cooperative_task_count;
-        }
-        executable_subtask_count = next_subtask_count;
-        ++executable_task_count;
+        ++classified;
     }
 
-    if (executable_task_count + inline_completed_task_refs.size() + graph_shell_count !=
-            static_cast<uint64_t>(total_tasks) ||
-        graph_shell_count != native_plan.instances.size()) {
-        LOG_ERROR("A5 HBG AICore scheduler: task metadata does not cover the graph");
-        return false;
-    }
-    if (legacy_graph_required) {
-        select_legacy_scheduler(runtime, api, SCHEDULER_RUNTIME_MODE_LEGACY_GRAPH);
-        return true;
-    }
-    if (native_graph) {
-        std::vector<SchedulerTaskMetadata> expanded(node_count);
-        for (uint64_t ref = 0; ref < node_count; ++ref) {
-            auto &binding = native_plan.bindings[ref];
-            auto &metadata = expanded[ref];
-            if (binding.instance_index == SCHEDULER_NATIVE_NO_INSTANCE) {
-                const uint32_t original = binding.source_index;
-                metadata = task_metadata[original];
-                if (host_sm_handle.header->tasks.is_completed(original)) {
-                    binding.kind = SchedulerNodeKind::HOST_DONE;
-                } else if (scheduler_task_is_inline(metadata.flags)) {
-                    binding.kind = SchedulerNodeKind::CONTROL_DUMMY;
-                    metadata.active_mask = LaneMask::none();
-                    metadata.flags &= SCHEDULER_TASK_HAS_FANIN;
-                    --executable_task_count;
-                    --aiv_task_count;
-                    ++control_task_count;
-                }
-                continue;
-            }
-            const auto &instance = native_plan.instances[binding.instance_index];
-            const auto &definition = native_plan.definitions[instance.definition_index];
-            if (binding.kind != SchedulerNodeKind::CHILD_KERNEL) {
-                metadata.active_mask = LaneMask::none();
-                metadata.logical_block_num = 1;
-                metadata.flags = SCHEDULER_TASK_HAS_FANIN;
-                metadata.timing_slot = -1;
-                for (auto &kernel : metadata.kernel_ids)
-                    kernel = UINT16_MAX;
-                ++control_task_count;
-                continue;
-            }
-            metadata = definition.children[binding.source_index].metadata;
-            metadata.flags |= SCHEDULER_TASK_HAS_FANIN;
-            metadata.trace_index_base = static_cast<uint32_t>(executable_subtask_count);
-            const uint32_t lanes = static_cast<uint32_t>(metadata.active_mask.count());
-            uint32_t executions = 0;
-            uint64_t next_count = 0;
-            if (!scheduler_subtask_count_checked(metadata.logical_block_num, lanes, &executions) ||
-                !scheduler_trace_count_checked(executable_subtask_count, executions, &next_count)) {
-                LOG_ERROR("A5 HBG: native child trace count overflow ref=%" PRIu64, ref);
-                return false;
-            }
-            executable_subtask_count = next_count;
-            sampled_task_timing_enabled = sampled_task_timing_enabled || metadata.timing_slot >= 0;
-            if (metadata.active_mask.has_aic()) ++aic_task_count;
-            if (metadata.active_mask.has_aiv0() || metadata.active_mask.has_aiv1()) ++aiv_task_count;
-            auto demand = scheduler_minimum_worker_demand(metadata.active_mask);
-            if (scheduler_task_requires_sync_start(metadata.flags) &&
-                !scheduler_resident_worker_demand_checked(
-                    metadata.active_mask, metadata.logical_block_num, true, worker_count, &demand
-                )) {
-                LOG_ERROR("A5 HBG: native child exceeds sync-start worker capacity ref=%" PRIu64, ref);
-                return false;
-            }
-            aic_worker_demand = std::max<uint64_t>(aic_worker_demand, demand.aic);
-            aiv_worker_demand = std::max<uint64_t>(aiv_worker_demand, demand.aiv);
-            if (scheduler_task_is_mix(metadata.flags)) ++mix_task_count;
-            if (metadata.logical_block_num > 1 || lanes > 1 || scheduler_task_requires_sync_start(metadata.flags))
-                ++cooperative_task_count;
-            ++executable_task_count;
-        }
-        for (auto &ref : inline_completed_task_refs)
-            ref = native_plan.completion_refs[ref];
-        task_metadata = std::move(expanded);
-        if (executable_task_count + control_task_count + inline_completed_task_refs.size() != node_count) {
-            LOG_ERROR("A5 HBG: native metadata does not cover all nodes");
-            return false;
-        }
-    }
-    if (legacy_shape_task_ref >= 0) {
-        select_legacy_scheduler(runtime, api, SCHEDULER_RUNTIME_MODE_LEGACY_UNSUPPORTED_SHAPE);
-        LOG_INFO(
-            "A5 HBG: retaining AICPU scheduling for task ref=%" PRId64 " with unsupported task shape",
-            legacy_shape_task_ref
-        );
-        return true;
-    }
-    if (trace_overflow_task_ref >= 0) {
-        LOG_ERROR(
-            "A5 HBG AICore scheduler: task ref=%" PRId64 " exceeds the uint32 trace index capacity",
-            trace_overflow_task_ref
-        );
-        return false;
-    }
-
-    const SchedulerSpmdRequirements spmd{
-        static_cast<uint64_t>(worker_count),
-        static_cast<uint64_t>(worker_count / PLATFORM_CORES_PER_BLOCKDIM),
-        cooperative_task_count,
-        mix_task_count,
-    };
-    const bool protocol_profiling = api->chip_swimlane_level() >= static_cast<uint32_t>(ChipSwimlaneLevel::ORCH_PHASES);
-    NativeGraphReadonlyImage native_image;
-    if (native_graph) {
-        std::string error;
-        if (!native_graph_plan_readonly_image(native_plan, &native_image, &error)) {
-            LOG_ERROR("A5 HBG: native readonly image failed: %s", error.c_str());
-            return false;
-        }
-    }
-    std::vector<SchedulerProtocolTaskSpec> protocol_tasks;
-    std::string protocol_source;
-    AicoreSchedulerLayout layout{};
-    if (!scheduler_plan_layout(
-            node_count, aic_task_count, aiv_task_count, &layout,
-            runtime->dev.chip_swimlane_level >= static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES),
-            executable_subtask_count, spmd, protocol_profiling, api->pmu_enabled(), native_image.bytes.size()
-        ) ||
-        layout.total_size > std::numeric_limits<uint64_t>::max() - (SCHEDULER_STATE_ALIGNMENT - 1)) {
-        LOG_ERROR("A5 HBG AICore scheduler: scheduler state layout overflow");
-        return false;
-    }
-    // Zero gives one queue per type; four and eight bound the preferred
-    // consumer group while retaining global visibility of all ready tasks.
-    constexpr uint32_t kReadyPoolGroupWidth = 8;
-    constexpr auto kReadyPoolKind = SchedulerReadyPoolKind::TICKET;
-    constexpr uint32_t kReadyChunkWindow = 0;
-    SchedulerReadyPoolPlan ready_pool_plan;
-    if (!scheduler_plan_ready_pool(
-            task_metadata, static_cast<uint32_t>(spmd.cluster_count), kReadyPoolGroupWidth, layout.total_size,
-            &ready_pool_plan, kReadyPoolKind, kReadyChunkWindow
-        )) {
-        LOG_ERROR("A5 HBG: ready pool layout overflow or invalid topology");
-        return false;
-    }
-    layout.total_size = ready_pool_plan.total_size;
-    layout.executable_task_count = executable_task_count;
-    layout.executable_subtask_count = executable_subtask_count;
-    layout.aic_worker_demand = aic_worker_demand;
-    layout.aiv_worker_demand = aiv_worker_demand;
-
-    const uint64_t allocation_size = layout.total_size + SCHEDULER_STATE_ALIGNMENT - 1;
-    // The slot's retained pair, each side aligned with at least total_size
-    // behind it. Handed over uninitialized and never carrying anything between
-    // runs: the initialization below writes this run's whole length, and the
-    // publication ships it.
-    void *device_state = nullptr;
-    void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(
-            static_cast<size_t>(layout.total_size), static_cast<size_t>(SCHEDULER_STATE_ALIGNMENT), &device_state,
-            &host_base
-        ) != 0 ||
-        device_state == nullptr || host_base == nullptr) {
-        LOG_ERROR(
-            "A5 HBG AICore scheduler: failed to obtain %" PRIu64 " scheduler state bytes (%" PRIu64 " with alignment)",
-            layout.total_size, allocation_size
-        );
-        return false;
-    }
-    const uintptr_t aligned_address = reinterpret_cast<uintptr_t>(device_state);
-
-    // The only pass over this run's total_size: it zeroes and fills the whole
-    // length, which is what makes a retained block's previous contents
-    // unreachable.
-    if (!scheduler_init_data_from_layout(host_base, layout, aligned_address)) {
-        LOG_ERROR("A5 HBG AICore scheduler: failed to initialize scheduler state");
-        return false;
-    }
-
-    if (native_graph) {
-        std::memcpy(
-            static_cast<std::byte *>(host_base) + sizeof(SchedulerRunControl),
-            native_image.bytes.data() + sizeof(SchedulerRunControl),
-            native_image.bytes.size() - sizeof(SchedulerRunControl)
-        );
-        auto *header = scheduler_state_at<SchedulerNativeGraphHeader>(host_base, native_image.header_offset);
-        header->image_bytes = layout.total_size;
-        header->control_inboxes_offset = layout.control_inboxes_offset;
-        header->control_inbox_count = worker_count;
-        header->run_epoch = api->run_epoch();
-    }
-    if (protocol_profiling) {
-        try {
-            SchedulerGraphView snapshot = host_graph;
-            if (native_graph) {
-                snapshot.task_count = node_count;
-                snapshot.scheduler_state_address = reinterpret_cast<uint64_t>(host_base);
-                snapshot.scheduler_state_bytes = layout.total_size;
-                snapshot.native_header_offset = native_image.header_offset;
-                std::vector<SchedulerProtocolSourceTask> sources;
-                sources.reserve(total_tasks);
-                for (int64_t ref = 0; ref < total_tasks; ++ref) {
-                    const auto &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(ref);
-                    const uint32_t kind = slot.task_kind == TaskKind::GRAPH              ? 1 :
-                                          host_sm_handle.header->tasks.is_completed(ref) ? 3 :
-                                          slot.active_mask.is_empty()                    ? 2 :
-                                                                                           0;
-                    sources.push_back({kind, slot.to_descriptor().graph_definition_offset});
-                }
-                protocol_source = scheduler_protocol_freeze_source(host_graph, sources, native_plan.legacy_section);
-            }
-            protocol_tasks = scheduler_protocol_freeze_graph(snapshot, task_metadata);
-        } catch (const std::exception &error) {
-            LOG_ERROR("A5 HBG: failed to freeze protocol graph: %s", error.what());
-            return false;
-        }
-    }
-    scheduler_init_ready_pool(host_base, ready_pool_plan);
-    scheduler_state_at<SchedulerGraphSummary>(host_base, layout.graph_summary_offset)->ready_pool_offset =
-        ready_pool_plan.header_offset;
-    auto *task_controls = scheduler_state_at<SchedulerTaskControl>(host_base, layout.task_controls_offset);
-    for (int64_t task_ref : inline_completed_task_refs) {
-        task_controls[task_ref].state = static_cast<int64_t>(SchedulerTaskState::DONE);
-        task_controls[task_ref].wake_list_head = SCHEDULER_WAKE_LIST_CLOSED;
-    }
-    auto *metadata = scheduler_state_at<SchedulerTaskMetadata>(host_base, layout.task_metadata_offset);
-    std::copy(task_metadata.begin(), task_metadata.end(), metadata);
-    if (!scheduler_init_spmd_task_records(host_base, layout, api->run_epoch())) {
-        LOG_ERROR("A5 HBG AICore scheduler: invalid cooperative task metadata or run epoch");
-        return false;
-    }
-
-    const uint64_t device_sm_address = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
-    auto *run_control = scheduler_state_at<SchedulerRunControl>(host_base, layout.run_control_offset);
-    run_control->expected_task_count = node_count;
-    run_control->inline_completed_count = inline_completed_task_refs.size();
-    run_control->aic_task_count = aic_task_count;
-    run_control->aiv_task_count = aiv_task_count;
-    run_control->aic_worker_demand = aic_worker_demand;
-    run_control->aiv_worker_demand = aiv_worker_demand;
-    run_control->chip_swimlane_level = runtime->dev.chip_swimlane_level;
-    run_control->sampled_task_timing_enabled = sampled_task_timing_enabled ? 1 : 0;
-    run_control->dispatch_payloads_offset = layout.dispatch_payloads_offset;
-    run_control->task_metadata_offset = layout.task_metadata_offset;
-    run_control->ready_inboxes_offset = layout.ready_inboxes_offset;
-    run_control->ready_directory_offset = layout.ready_directory_offset;
-    run_control->graph_summary_offset = layout.graph_summary_offset;
-    run_control->scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
-    run_control->error_task_ref = UINT64_MAX;
-    run_control->error_core_id = UINT64_MAX;
-    run_control->error_core_type = UINT64_MAX;
-    auto *contexts = scheduler_state_at<SchedulerWorkerContext>(host_base, layout.worker_contexts_offset);
-    int32_t aic_rank = 0;
-    int32_t aiv_rank = 0;
-    for (int32_t i = 0; i < runtime->get_worker_count(); ++i) {
-        SchedulerWorkerContext &context = contexts[i];
-        context.core_type = static_cast<int32_t>(runtime->core_type_rule(i));
-        context.physical_core_id = -1;
-        context.type_rank = context.core_type == static_cast<int32_t>(CoreType::AIC) ? aic_rank++ : aiv_rank++;
-        context.run_control_offset = layout.run_control_offset;
-        context.task_controls_offset = layout.task_controls_offset;
-        context.scheduler_ssbuf_reserved0 = 0;
-        context.task_metadata_offset = layout.task_metadata_offset;
-        context.aicpu_lifecycle_traces_offset = layout.aicpu_lifecycle_traces_offset;
-        context.ready_inboxes_offset = layout.ready_inboxes_offset;
-        context.scheduler_ssbuf_reserved1 = 0;
-        context.ready_directory_offset = layout.ready_directory_offset;
-        context.mix_payloads_offset = layout.mix_payloads_offset;
-        context.mix_traces_offset = layout.mix_traces_offset;
-        context.worker_contexts_offset = layout.worker_contexts_offset;
-        context.scheduler_ssbuf_reserved2 = 0;
-        // The absolute address of the callable's registration-owned entry
-        // table, with its own length: nothing in this per-bind allocation holds
-        // that table, so it is named by address rather than by offset from the
-        // base above.
-        context.callable_addresses_address = runtime->callable_entry_table_addr();
-        context.callable_addresses_count = runtime->callable_table_len();
-        context.runtime_worker_count = static_cast<uint64_t>(runtime->get_worker_count());
-        context.graph_summary_offset = layout.graph_summary_offset;
-        context.graph_storage_address = device_sm_address + device_segments.storage;
-        context.graph_reserved_address = 0;
-        context.scheduler_state_base_address = aligned_address;
-        context.dispatch_payload_offset = layout.dispatch_payloads_offset + static_cast<uint64_t>(i) *
-                                                                                SCHEDULER_PENDING_SLOT_COUNT *
-                                                                                sizeof(DispatchPayload);
-        context.trace_cells_offset = layout.trace_cells_offset;
-        context.pmu_cells_offset = layout.pmu_cells_offset;
-        context.task_window_last_index = task_window_size - 1;
-        context.graph_task_count = node_count;
-        context.native_header_offset = native_image.header_offset;
-        context.original_task_count = static_cast<uint64_t>(total_tasks);
-        context.graph_view_version = SCHEDULER_GRAPH_VIEW_VERSION;
-        context.graph_view_bytes = sizeof(SchedulerGraphView);
-        context.scheduler_state_bytes = layout.total_size;
-        context.worker_index = static_cast<uint64_t>(i);
-    }
-
-    runtime->publish_scheduler_bootstrap(
-        SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING, aligned_address + layout.worker_contexts_offset
+    if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks)) return false;
+    return simpler::percounter::publish_calendar_state(
+        runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
+        device_segments, uploaded_sm
     );
-    api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING);
-    {
-        std::scoped_lock lock(scheduler_state_owners_mutex);
-        scheduler_state_owners.emplace(
-            runtime, SchedulerStateOwner{
-                         reinterpret_cast<void *>(aligned_address), layout, api, std::move(protocol_tasks),
-                         std::move(protocol_source)
-                     }
-        );
-    }
-    runtime->add_pending_metadata(
-        reinterpret_cast<void *>(aligned_address), host_base, static_cast<size_t>(layout.total_size),
-        HostPhaseKind::Count, {}
-    );
-    LOG_INFO("A5 HBG: selected AICore Scheduler for %d tasks", total_tasks);
-    return true;
 }
 
-struct HostPreparePlan : RetainedHostPreparePlan<RuntimeArenaLayout> {
-    NativeGraphHostPlan native_graph;
+struct HostPreparePlan : RetainedHostPrepareState {
+    GraphCalendarHints calendar_hints;
 };
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
-    const auto &layout = plan.layout;
-    auto &host_arena = plan.host_arena;
     void *host_sm = plan.host_sm;
     const uint64_t task_capacity = plan.task_capacity;
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
     const auto &bind_usage = plan.bind_usage;
-    const uint64_t device_arena_bytes = layout.off_copied_end + image_bytes;
+    const uint64_t upload_bytes = image_bytes;
+    const sm_layout::SegmentOffsets device_segments =
+        task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage);
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
-    if (!host_sm_handle.init(host_sm, plan.sm_size, task_capacity)) return PTO_RUNTIME_ERR_INTERNAL;
-    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes); rc != 0) {
+    // The populated host mirror retains its reservation pitch across commit retries.
+    if (!host_sm_handle.attach_populated(host_sm, plan.sm_size, task_capacity, task_capacity, plan.sm_size))
+        return PTO_RUNTIME_ERR_INTERNAL;
+    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, upload_bytes); rc != 0) {
         return rc;
     }
     {
         char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, device_arena_bytes);
+        snprintf(attrs, sizeof(attrs), "heap=%" PRIu64 " arena=%" PRIu64, heap_bytes, upload_bytes);
         record_bind_phase(HostPhaseKind::BindStaticArena, static_arena_phase, attrs);
     }
 
@@ -1782,8 +871,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         LOG_ERROR("%s", "host-orch: failed to acquire the pooled runtime arena");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    char *arena_dev = static_cast<char *>(device_arena);
-    void *device_sm = arena_dev + layout.off_copied_end;
+    void *device_sm = device_arena;
     runtime->set_gm_sm_ptr(device_sm);
     {
         char attrs[kBindAttrsCapacity];
@@ -1806,7 +894,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         reinterpret_cast<uint64_t>(gm_heap) < HEAP_VIRTUAL_BASE && "device memory reaches into the virtual heap window"
     );
     // The alignment bind_graph_definitions checked on the virtual base — a Graph
-    // task's runtime storage must land on alignof(ChipTaskStorage) — carries to
+    // task's runtime argument storage must be cache-line aligned — carries to
     // the real base only while the two are congruent: both are aligned to
     // kDefaultBaseAlign, and that covers the storage's own requirement.
     static_assert(
@@ -1814,93 +902,46 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         "the virtual heap base must share the committed region's alignment"
     );
     static_assert(
-        alignof(ChipTaskStorage) <= DeviceArena::kDefaultBaseAlign,
+        CHIP_ALIGN_SIZE <= DeviceArena::kDefaultBaseAlign,
         "a sub-task's storage alignment must be covered by the heap region's base alignment"
     );
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
-    // One host source for one copy: the copied zone and shared-memory image at
-    // exactly the offsets they occupy on the device.
-    // Over-allocated and rounded up because every segment offset is
-    // CHIP_ALIGN_SIZE-aligned and ChipTaskSlotState is alignas(64), which a byte
-    // vector's data() is not.
-    const uint64_t copied_bytes = layout.off_copied_end - layout.off_copied_begin;
-    const uint64_t upload_bytes = copied_bytes + image_bytes;
-    // Assembled in staging the runner retains rather than in a buffer that dies
-    // with this frame: publication is a separate step, so the bytes have to still
-    // be here when it reads them. Over-allocated by the alignment the layout
-    // needs, and handed over uninitialized: what this bind writes are the copied
-    // zone and the live segments `compact_live_image` emits, so the alignment gaps
-    // between segments carry whatever the block last held. No device code reads a
-    // gap — every reader indexes a segment through the layout — which is what makes
-    // clearing the whole block per bind unnecessary rather than merely expensive.
+    // Task records and the read-only graph share one delivered image. Mutable
+    // scheduler storage is allocated and initialized separately.
+    constexpr size_t image_alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
+    static_assert(DeviceArena::kDefaultBaseAlign % image_alignment == 0);
     void *staging_addr = nullptr;
-    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), CHIP_ALIGN_SIZE, &staging_addr) != 0 ||
+    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), image_alignment, &staging_addr) != 0 ||
         staging_addr == nullptr) {
         LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     char *upload_base = static_cast<char *>(staging_addr);
 
-    // The copied zone carries no host address by construction: the orchestrator and
-    // the ops table live on the host-side OrchContext, which never enters this image.
-    std::memcpy(upload_base, static_cast<const char *>(host_arena.base()) + layout.off_copied_begin, copied_bytes);
-    const uint64_t compacted = sm_layout::compact_live_image(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
+    const uint64_t compacted = task_image::pack(
+        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base,
+        reinterpret_cast<uint64_t>(device_sm)
     );
     always_assert(compacted == image_bytes);
-
-    const sm_layout::SegmentOffsets device_segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
-    for (auto &instance : plan.native_graph.instances) {
-        const auto *storage =
-            reinterpret_cast<const ChipTaskStorage *>(upload_base + copied_bytes + device_segments.storage) +
-            instance.original_shell_id;
-        const auto &payload = storage->payload;
-        const auto &definition = plan.native_graph.definitions[instance.definition_index].definition;
-        instance.boundary_tensor_count = static_cast<uint32_t>(payload.tensor_count);
-        instance.boundary_scalar_count = static_cast<uint32_t>(payload.scalar_count);
-        const auto image_address = [&](const void *address) {
-            return reinterpret_cast<uint64_t>(device_sm) +
-                   (static_cast<const char *>(address) - (upload_base + copied_bytes));
-        };
-        instance.boundary_tensors_address = payload.tensor_count == 0 ? 0 : image_address(payload.tensors.get());
-        instance.boundary_scalars_address = payload.scalar_count == 0 ? 0 : image_address(payload.scalars.get());
-        instance.heap_base = reinterpret_cast<uint64_t>(storage->task.packed_buffer_base);
-        if (definition.required_heap > UINT64_MAX - instance.heap_base) return PTO_RUNTIME_ERR_INTERNAL;
-        instance.args_base = instance.heap_base + definition.required_heap;
-    }
     if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, device_segments, plan.native_graph
-        )) {
+            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base
+        ))
         return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (!plan.native_graph.legacy_section.empty() &&
-        runtime->dev.scheduler_bootstrap.runtime_mode != SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING) {
-        uint32_t source = static_cast<uint32_t>(GraphSectionSource::None);
-        uint64_t base = 0;
-        const auto &section = plan.native_graph.legacy_section;
-        if (api->publish_graph_section(section.data(), section.size(), &source, &base) != 0)
-            return PTO_RUNTIME_ERR_INTERNAL;
-        runtime->publish_graph_section(
-            static_cast<GraphSectionSource>(source), base, static_cast<uint32_t>(section.size())
-        );
-    }
 
-    // Prepared, not published: `publish_run_image_impl` performs this write, and
-    // records the BindArenaH2d segment that measures it. The pool counters travel
+    // Prepared, not published: `publish_run_image_impl` stages this write for
+    // the launch-owned upload and records its host staging cost. The pool counters travel
     // with the record because only this bind knows them; the rest of that
     // segment's attributes the publication rebuilds from `dev` and the length.
     runtime->set_pending_publication(
-        arena_dev + layout.off_copied_begin, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems,
-        bind_usage.scalar_elems
+        device_sm, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems, bind_usage.scalar_elems
     );
     return total_tasks;
 }
 
 int32_t run_host_orchestration(
-    Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt,
-    DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
+    Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
@@ -1925,7 +966,6 @@ int32_t run_host_orchestration(
     }
     std::memset(host_sm, 0, sm_segs.storage);
 
-    // Re-point the orchestrator half at the host SM (scheduler keeps device SM).
     // Storage is retained per slot; the orchestrator and its context belong to this bind.
     auto scratch = api->get_orchestration_scratch();
     if (!scratch) {
@@ -1942,7 +982,7 @@ int32_t run_host_orchestration(
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
     orch_ctx.orchestrator = &orchestrator;
-    orch_ctx.rt = rt;
+    orch_ctx.retain_graph_config_id = true;
     RAIIScopeGuard retained_storage_return([&storage, &orchestrator]() {
         storage.swap_storage(orchestrator);
     });
@@ -1968,8 +1008,8 @@ int32_t run_host_orchestration(
     // until every recording has ended. What does not fit is built in its own
     // buffer and copied by the upload, which then grows the block, so the arena
     // reaches a run's high-water mark within one bind of needing it.
-    GraphDefinitionArena definition_arena{};
-    definition_arena.object_prefix_bytes = sizeof(GraphDefinitionHeader);
+    GraphImageArena definition_arena{};
+    definition_arena.object_prefix_bytes = sizeof(GraphImageHeader);
     definition_arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
     {
         void *staging = nullptr;
@@ -1982,6 +1022,7 @@ int32_t run_host_orchestration(
     }
 
     GraphHostStatePtr graph_state = make_graph_host_state(definition_arena);
+    if (graph_state) graph_state->execution_storage_bytes = task_image::graph_storage_bytes;
     if (!graph_state) {
         LOG_ERROR("host-orch: failed to allocate Graph host state");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -2000,12 +1041,11 @@ int32_t run_host_orchestration(
     orch_bind_ops(&orch_ctx);
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
-    rt->mode = MODE_EXECUTE;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
     // arguments and runtime outputs are DEVICE tensors and cannot be read here.
     const auto *entry_points = reinterpret_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
-    if (entry_points->bind == nullptr) {
-        LOG_ERROR("host-orch: orch .so framework_bind_orch_context was not resolved");
+    if (entry_points->bind == nullptr || entry_points->finish == nullptr) {
+        LOG_ERROR("host-orch: orch .so bind/finish callbacks were not resolved");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     orch_ctx.tensor_access = &tensor_access;
@@ -2023,7 +1063,7 @@ int32_t run_host_orchestration(
     // global may not outlive it. Unbinding after finish() keeps the context reachable
     // for whatever the .so still does there.
     RAIIScopeGuard orch_finish([entry_points]() {
-        if (entry_points->finish != nullptr) entry_points->finish();
+        entry_points->finish();
         entry_points->bind(nullptr);
     });
 
@@ -2096,33 +1136,10 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // Submission already classified each slot while its fields were hot.
-    ReadyQueuePopulations ready_queue_populations = orchestrator.ready_queue_populations;
-
-    // Bind Graph tasks to retained Definition addresses. The slot holds the
-    // prepared source until synchronous publication consumes it.
-    DefinitionUploads definition_uploads{};
-    if (!bind_graph_definitions(
-            runtime, api, *graph_state, &definition_uploads, &ready_queue_populations, &plan.native_graph, total_tasks
-        )) {
+    if (!bind_graph_definitions(runtime, api, *graph_state, total_tasks, plan.calendar_hints)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    ReadyQueueCapacities ready_queue_capacities{};
-    const int32_t ready_queue_status = derive_ready_queue_capacities(ready_queue_populations, &ready_queue_capacities);
-    if (ready_queue_status != 0) {
-        LOG_ERROR(
-            "host-orch: ready queue reachable population exceeds %" PRIu64 " (ready=%" PRIu64 "/%" PRIu64 "/%" PRIu64
-            ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ", graph_prepare=%" PRIu64 ")",
-            READY_QUEUE_CAPACITY_LIMIT, ready_queue_populations.ready[0], ready_queue_populations.ready[1],
-            ready_queue_populations.ready[2], ready_queue_populations.ready_sync[0],
-            ready_queue_populations.ready_sync[1], ready_queue_populations.ready_sync[2], ready_queue_populations.dummy,
-            ready_queue_populations.graph_prepare
-        );
-        LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, SIMPLER_ERROR_READY_QUEUE_OVERFLOW, ready_queue_status);
-        return ready_queue_status;
-    }
-    rt->prebuilt_layout.sched.capacities = ready_queue_capacities;
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
     // The count travels inside the header the restack copies wholesale, which is
@@ -2152,17 +1169,13 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage)).end;
+    const uint64_t image_bytes = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage).end;
     runtime->dev.sm_image_bytes = image_bytes;
 
-    // Only now are both sizes known, so this is where the two device regions are
-    // committed: the arena up to its shared-memory tail, and the graph heap to the
-    // bytes orchestration actually handed out. setup_static_arena commits per
-    // region and short-circuits a request an existing one already covers, so a
-    // repeated workload pays for neither twice and the heap is grow-only across a
-    // Worker's binds.
-    // The compact shared-memory image is the only per-run tail in the device
-    // arena. GraphExecution is initialized later in each outer Graph heap.
+    // Orchestration determines the required span. Bind checks it against the
+    // configured fixed capacity before committing any device heap or image.
+    // The runtime arena contains only the compact shared-memory image.
+    // Each outer Graph heap includes the selected runtime's invocation backing.
     // A graph whose every output is caller-owned allocates nothing, but its tasks
     // still carry the window's base as their zero-length packed buffer, so the
     // region has to exist for that address to be rebasable. Asking for 0 would
@@ -2222,7 +1235,6 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
     runtime->dev.host_total_tasks = result;
     void *device_arena = api->acquire_pooled_runtime_arena();
     if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    runtime->set_prebuilt_arena(device_arena, plan->layout.off_runtime);
     plan->committed = true;
     if (api->get_prepare_plan() != plan) {
         dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);
@@ -2327,8 +1339,9 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         // pointer it sets (orchestration/common.cpp is compiled into it); resolve it
         // now so the per-run bind can set it before the .so's inline rt_submit_* run.
         void *bind_sym = dlsym(handle, "framework_bind_orch_context");
-        if (bind_sym == nullptr) {
-            LOG_ERROR("host-orch: orch .so does not export framework_bind_orch_context: %s", dlerror());
+        void *finish_sym = dlsym(handle, "framework_finish_orch");
+        if (bind_sym == nullptr || finish_sym == nullptr) {
+            LOG_ERROR("host-orch: orch .so must export framework_bind_orch_context and framework_finish_orch");
             dlclose(handle);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -2345,11 +1358,7 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         auto *eps = new HostOrchEntryPoints{};
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
-        // Optional, and looked up without failing the registration: a .so built before this
-        // entry point existed holds nothing per bind. dlerror() is drained here so the next
-        // caller does not read this miss as its own failure.
-        eps->finish = reinterpret_cast<OrchestrationFinishFunc>(dlsym(handle, "framework_finish_orch"));
-        (void)dlerror();
+        eps->finish = reinterpret_cast<OrchestrationFinishFunc>(finish_sym);
         out->host_dlopen_handle = handle;
         out->host_orch_func_ptr = eps;
         LOG_INFO("host-orch: loaded orchestration entry '%s' on host", orch_func_name);
@@ -2425,6 +1434,7 @@ extern "C" int bind_callable_to_runtime_impl(
     auto host_phase_guard = RAIIScopeGuard([runtime, api, &prepared]() {
         if (!prepared) {
             runtime->clear_pending_publication();
+            runtime->clear_prepared_publication();
             host_phase_trace_end(api);
         }
     });
@@ -2433,14 +1443,11 @@ extern "C" int bind_callable_to_runtime_impl(
     if (!resolve_graph_task_capacity(ring_task_window, &task_capacity)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // The heap takes no configuration, so a set ring_heap reaches nothing in this
-    // runtime — most often it is a config written for the reclaiming one, whose knob
-    // it still is.
-    if (read_ring_override(ring_heap, 0) != 0) {
-        LOG_WARN(
-            "%s", "host_build_graph ignores ring_heap: its graph heap is committed after orchestration at the "
-                  "size the graph turned out to need"
-        );
+    const uint64_t heap_override = read_ring_override(ring_heap, 0);
+    const uint64_t heap_capacity = heap_override == 0 ? 256ULL * 1024 * 1024 : heap_override;
+    if (heap_capacity < 1024 || heap_capacity > MAX_HEAP_CAPACITY) {
+        LOG_ERROR("HBG heap capacity must be in [1024, %" PRIu64 "] bytes", uint64_t{MAX_HEAP_CAPACITY});
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
 
     // Build device args: copy from input, replace host tensor pointers with device pointers
@@ -2575,71 +1582,14 @@ extern "C" int bind_callable_to_runtime_impl(
         record_bind_phase(HostPhaseKind::BindArgs, args_phase, attrs);
     }
 
-    // Lay out the per-Worker static device arena. The GM heap and the prebuilt
-    // runtime arena are two independent pooled device allocations, and neither is
-    // committed here: the arena's size is known only once orchestration has
-    // submitted its tasks, and the heap's only once orchestration has allocated
-    // its intermediate buffers. Both are committed by the single
-    // setup_static_arena in run_host_orchestration. Owned by DeviceRunner across
-    // runs — do NOT record in tensor_leases(); the free is deferred to
-    // DeviceRunner::finalize(). The runtime-arena size is determined by replaying
-    // the reserve sequence on a host-side arena.
-    uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
-
-    const BindPhaseMark arena_build_phase = bind_phase_begin();
+    const uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
     auto plan = std::make_shared<HostPreparePlan>();
     plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
-    DeviceArena &host_arena = plan->host_arena;
-    RuntimeArenaLayout &layout = plan->layout;
-    layout = runtime_reserve_layout(host_arena, task_capacity);
-    if (host_arena.commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
-        LOG_ERROR("Failed to commit host arena for prebuilt runtime image");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(attrs, sizeof(attrs), "bytes=%" PRIu64, static_cast<uint64_t>(layout.arena_size));
-        record_bind_phase(HostPhaseKind::BindArenaBuild, arena_build_phase, attrs);
-    }
-
-    // Set up orchestration state (consumed by the host orchestrator below)
     runtime->set_orch_args(device_args);
 
-    // -------------------------------------------------------------------------
-    // Build the prebuilt runtime-arena image on host.
-    //
-    // We pre-compute every byte the AICPU's runtime arena would otherwise have
-    // to write at boot: layout offsets, sub-structure init data, and pointers
-    // back to the SM / GM heap. Then we rtMemcpy the image into the pooled
-    // runtime-arena region that DeviceRunner keeps alive across runs. AICPU
-    // boot becomes attach + wire (cheap pointer fixup) + sm_handle->init (SM
-    // reset) + a handful of device-only field fixups.
-    // -------------------------------------------------------------------------
-    const BindPhaseMark runtime_init_phase = bind_phase_begin();
-    // No SM base: the scheduler and sm_handle are device-written now, so nothing
-    // here stores one, and the region is not even committed yet.
-    RuntimeContext *rt =
-        runtime_init_data_from_layout(host_arena, layout, MODE_EXECUTE, /*sm_dev_base=*/nullptr, sm_size);
-    if (rt == nullptr) {
-        LOG_ERROR("runtime_init_data_from_layout failed");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    runtime_wire_arena_pointers(host_arena, layout, rt);
-    // Stash the layout inside the RuntimeContext image so the AICPU can recover every
-    // arena-internal offset after the copy. It is written before orchestration
-    // because orchestration assembles the image this header is part of, and the
-    // publication uploads what it assembled. The runtime arena's device base does
-    // NOT travel — it is on the host Runtime (set_prebuilt_arena below), since the
-    // AICPU needs that pointer before it can dereference the image.
-    rt->prebuilt_layout = layout;
-    record_bind_phase(HostPhaseKind::BindRuntimeInit, runtime_init_phase);
-
-    // host_build_graph host-orch: run the orchestrator on the host now, against
-    // a host SM mirror, and ship the populated SM to the device. The arena
-    // (copied to the device below) carries the scheduler state; the orchestrator
-    // itself stays on the host, and the device boots scheduler-only.
+    // Record host tasks into the SM mirror before building their device calendar.
     // register_callable_impl guarantees host_orch_func_ptr is non-null on success
     // (it fails the whole prepare otherwise), so this is an assertion-style
     // guard, not a fallback path.
@@ -2651,8 +1601,7 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan
+            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
@@ -2664,6 +1613,15 @@ extern "C" int bind_callable_to_runtime_impl(
         runtime->dev.host_total_tasks = total_tasks;
         LOG_INFO("host-orch: submitted %d tasks on host", total_tasks);
     }
+
+    if (plan->heap_bytes > heap_capacity) {
+        LOG_ERROR(
+            "HBG heap capacity exceeded: required=%" PRIu64 " configured=%" PRIu64 " bytes", plan->heap_bytes,
+            heap_capacity
+        );
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    plan->heap_bytes = heap_capacity;
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime);
@@ -2677,9 +1635,9 @@ extern "C" int bind_callable_to_runtime_impl(
 }
 
 /**
- * Consume this run's metadata in dependency order, synchronously.
- * A failed copy stops publication and consumes the remaining sources. Device
- * destinations remain owned until the failed-prepare cleanup releases them.
+ * Stage this run's metadata in dependency order for the existing launch owner.
+ * A failed stage consumes the pending sources. Device destinations remain
+ * owned until the failed-prepare cleanup releases them.
  */
 extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     if (runtime == nullptr || api == nullptr) {
@@ -2694,56 +1652,43 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("publish_run_image_impl: no prepared runtime image to publish");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // The slot owns snapshots before this local record is destroyed. Onboard launch
-    // publishes them on its AICPU stream before the descriptor and entry fork;
-    // the large execution image stays on the prepare path to overlap execution.
+    // The platform snapshots the sources before this record dies. Onboard
+    // launches carry the image in the RTS packet and queue prerequisites
+    // before AICPU entry. Synchronous backends copy all regions.
     std::vector<HostMetadataRegion> metadata;
-    metadata.reserve(publication.prerequisites.size());
+    metadata.reserve(publication.prerequisites.size() + 1);
     for (const auto &region : publication.prerequisites)
         metadata.push_back({region.device_target, region.source, region.bytes});
-    const int metadata_rc = api->stage_launch_metadata(metadata.data(), metadata.size());
+    metadata.push_back(
+        {publication.device_target, publication.source, publication.bytes, true, publication.mutable_prefix_bytes,
+         publication.image_references.data(), publication.image_references.size()}
+    );
+    const BindPhaseMark staging_phase = bind_phase_begin();
+    const int metadata_rc =
+        api->stage_metadata_with_references(metadata.data(), metadata.size(), publication.image_references);
     if (metadata_rc != 0) {
         LOG_ERROR("host-orch: launch metadata staging failed: %d", metadata_rc);
         return metadata_rc;
     }
-    const BindPhaseMark h2d_phase = bind_phase_begin();
-    if (api->copy_to_device(publication.device_target, publication.source, publication.bytes) != 0) {
-        // A failed copy is not a copy that did nothing: how much of the
-        // destination it modified is unknown, so the bytes there are neither
-        // this run's image nor whatever preceded it.
-        LOG_ERROR(
-            "host-orch: H2D of the runtime image failed; [%p, +%" PRIu64 ") is left in an unknown state",
-            publication.device_target, publication.bytes
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     {
-        // The image size and the task count are on the descriptor this bind
-        // filled, and the copied zone is what the length has left over, so only
-        // the pool counters had to travel.
         const uint64_t image_bytes = runtime->dev.sm_image_bytes;
-        const uint64_t copied_bytes = publication.bytes - image_bytes;
-        // The widest attribute string a segment formats: eight uint64 fields plus
-        // their labels. With the counters ahead of it in the recorded string, this
-        // is the tail a truncation eats first. `dest` leads instead, because the
-        // range a run published into is what tells two runs' images apart, and it
-        // is the one field a truncated tail must not lose.
+        // Keep the workspace address visible even when the attribute buffer fills.
         char attrs[kBindAttrsCapacity];
         snprintf(
             attrs, sizeof(attrs),
-            "dest=%p nt=%" PRIu64 " bytes=%" PRIu64 " copied=%" PRIu64 " sm=%" PRIu64 " args=%" PRIu64 "/%" PRIu64
-            "/%" PRIu64,
+            "dest=%p nt=%" PRIu64 " bytes=%" PRIu64 " copied=0 sm=%" PRIu64 " args=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
             publication.device_target, static_cast<uint64_t>(runtime->dev.host_total_tasks), publication.bytes,
-            copied_bytes, image_bytes, publication.fanin_elems, publication.tensor_elems, publication.scalar_elems
+            image_bytes, publication.fanin_elems, publication.tensor_elems, publication.scalar_elems
         );
-        record_bind_phase(HostPhaseKind::BindArenaH2d, h2d_phase, attrs, publication.bytes);
+        record_bind_phase(HostPhaseKind::BindImageStage, staging_phase, attrs, publication.bytes);
     }
     if (auto saved = api->get_prepare_plan()) {
         // Keep diagnostics owned by the plan until publication succeeds. An
-        // unpublished abort or failed copy must not strand its graph in TLS.
+        // unpublished abort or failed stage must not strand its graph in TLS.
         const auto plan = std::static_pointer_cast<HostPreparePlan>(saved);
         dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);
     }
+    runtime->retain_prepared_publication(std::move(publication));
     return 0;
 }
 
@@ -2774,6 +1719,7 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     // Close only this run's trace; another run may already own the recorder.
     host_phase_trace_end(api);
     runtime->clear_pending_publication();
+    runtime->clear_prepared_publication();
     release_run_tensor_leases(runtime, api);
     release_scheduler_state(runtime);
     // The dispatch table is owned by bind_callable_to_runtime, which clears it
@@ -2784,11 +1730,21 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
+extern "C" bool runtime_has_completion_feedback_impl(const Runtime *runtime) {
+    const auto publication = runtime->prepared_publication();
+    return publication && static_cast<bool>(publication->on_execution_complete);
+}
+
+extern "C" void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) {
+    const auto publication = runtime->prepared_publication();
+    if (publication && publication->on_execution_complete) publication->on_execution_complete(*api);
+}
+
 /**
  * Inspect one run's results.
  *
  * This function:
- * 1. Reads the device-side runtime status when the run failed on the device
+ * 1. Reports the observed run terminal status when device execution failed
  * 2. Copies written tensors from device back to host
  *
  * It releases nothing; `release_run_bindings_impl` ends the bindings it reads.
@@ -2796,8 +1752,8 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
  * @param runtime       Pointer to Runtime
  * @param execution_rc  Device-runner drain status after successful enqueue,
  *                      or enqueue status on failure
- * @param launched      Nonzero when this run reached a stream, and its
- *                      device-side status is therefore readable
+ * @param launched      Nonzero when this run reached a stream and may have an
+ *                      observed terminal status
  * @return 0 on success, -1 on failure
  */
 extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched) {
@@ -2821,22 +1777,14 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     LOG_INFO("ChipTensor leases to process: %d", tensor_lease_count);
 
     bool skip_tensor_copy_back = execution_rc != 0;
-    int32_t runtime_status = 0;
-    SharedMemoryHeader host_header;
-    memset(&host_header, 0, sizeof(host_header));
-
-    // A common observer's status has no shared-header scheduler provenance.
-    // Only the legacy fallback reads the shared header of a launched run.
-    if (execution_rc != 0 && launched != 0) {
-        runtime_status = read_runtime_status(runtime, api, &host_header);
-    }
+    // The shared header may belong to a successor; status belongs to the
+    // launch-owned terminal record observed for this run.
+    const int32_t runtime_status = execution_rc != 0 && launched != 0 ? api->observed_run_status().value_or(0) : 0;
     if (runtime_status != 0) {
-        if (api->observed_run_status().has_value()) {
-            LOG_ERROR("Observed runtime status: %d (shared scheduler header not read)", runtime_status);
-        } else {
-            int32_t sched_error_code = host_header.sched_error_code.load(std::memory_order_relaxed);
-            LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, sched_error_code, runtime_status);
-        }
+        const char *name = runtime_status < 0 && runtime_status >= -PTO_RUNTIME_LATCHED_CODE_MAX ?
+                               error_name(-runtime_status) :
+                               "unknown";
+        LOG_ERROR("Observed runtime status: %d (shared scheduler header not read) error=%s", runtime_status, name);
     }
 
     if (skip_tensor_copy_back) {

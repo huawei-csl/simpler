@@ -21,11 +21,13 @@
 #include "common/chip_swimlane_extension.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/memory_barrier.h"
+#include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "host/chip_swimlane_collector.h"
 #include "support/test_task_id.h"
 #include "profiler_test_allocator.h"
+#include "runtime_c_api.h"
 
 TEST(ChipSwimlaneCollectorTest, BeginRunReleasesRuntimeExtensionSlots) {
     ChipSwimlaneCollector collector;
@@ -43,6 +45,11 @@ TEST(ChipSwimlaneCollectorTest, BeginRunReleasesRuntimeExtensionSlots) {
 
 namespace {
 
+struct DeviceCountSnapshot {
+    volatile uint32_t *cached_count{nullptr};
+    uint32_t committed{0};
+} device_count_snapshot;
+
 void *swimlane_test_alloc(size_t size) { return profiler_test_calloc(size); }
 
 int swimlane_test_free(void *ptr) {
@@ -51,6 +58,19 @@ int swimlane_test_free(void *ptr) {
 }
 
 }  // namespace
+
+namespace aicpu_cache_maintenance {
+
+void invalidate_range_impl(const void *address, size_t size) {
+    auto &snapshot = device_count_snapshot;
+    if (snapshot.cached_count == nullptr || address != snapshot.cached_count || size < sizeof(uint32_t)) return;
+    *snapshot.cached_count = snapshot.committed;
+    snapshot.cached_count = nullptr;
+}
+
+void flush_range_impl(const void *, size_t) {}
+
+}  // namespace aicpu_cache_maintenance
 
 // Identity reaches the host copy, and stays with it once the device buffer is
 // handed back and re-stamped by a later run. Both halves are production code:
@@ -297,6 +317,148 @@ TEST(ChipSwimlaneBufferReturnTest, IdleCoreDoesNotConsumeABufferPerRun) {
             << "run " << epoch << " released an AICore buffer it never handed to the host";
     }
 
+    collector.finalize(nullptr, swimlane_test_free);
+}
+
+TEST(ChipSwimlaneBufferReturnTest, SelfScheduledCorePublishesItsTail) {
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(
+        collector.initialize(1, 1, 0, ChipSwimlaneLevel::TASK_TIMING, swimlane_test_alloc, nullptr, swimlane_test_free),
+        0
+    );
+    void *shm = collector.get_chip_swimlane_setup_device_ptr();
+    collector.begin_run("self-scheduled", ChipSwimlaneLevel::TASK_TIMING);
+    set_platform_run_result(0, 12);
+    set_chip_swimlane_enabled(true);
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
+    set_platform_chip_swimlane_aicore_rotation_table(0);
+    chip_swimlane_aicpu_init(1, ChipSwimlaneLevel::TASK_TIMING);
+    chip_swimlane_aicpu_use_self_scheduled_cores();
+    auto *pool = get_aicore_buffer_state(shm, 0);
+    auto *buffer = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(pool->head.current_buf_ptr);
+    ASSERT_NE(buffer, nullptr);
+    buffer->records[0].start_time = 100;
+    buffer->records[0].end_time = 200;
+    buffer->records[0].task_token = simpler::ut::test_task_id(9);
+    buffer->records[0].reg_task_id = 1;
+    // The CPU keeps its initialized zeros until invalidation exposes the
+    // self-scheduling core's final counters from device memory.
+    device_count_snapshot = {&buffer->count, 1};
+    const int cores[] = {0};
+    chip_swimlane_aicpu_flush(0, cores, 1);
+    device_count_snapshot = {};
+    EXPECT_EQ(pool->head.total_record_count, 1U);
+    EXPECT_EQ(pool->head.published_record_count, 1U);
+    EXPECT_EQ(pool->head.dropped_record_count, 0U);
+    auto *header = get_chip_swimlane_header(shm);
+    ASSERT_EQ(header->queue_tails[0], 1U);
+    EXPECT_EQ(header->queues[0][0].kind, ChipSwimlaneBufferKind::AicoreTask);
+    EXPECT_EQ(buffer->count, 1U);
+    EXPECT_EQ(buffer->run_epoch, 12U);
+    collector.finalize(nullptr, swimlane_test_free);
+}
+
+TEST(ChipSwimlaneBufferReturnTest, SelfScheduledCoreRotatesAndReusesHostReturnedBuffers) {
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(
+        collector.initialize(1, 1, 0, ChipSwimlaneLevel::TASK_TIMING, swimlane_test_alloc, nullptr, swimlane_test_free),
+        0
+    );
+    collector.begin_run("self-scheduled-rotation", ChipSwimlaneLevel::TASK_TIMING);
+    void *shm = collector.get_chip_swimlane_setup_device_ptr();
+    set_platform_run_result(0, 13);
+    set_chip_swimlane_enabled(true);
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
+    set_platform_chip_swimlane_aicore_rotation_table(0);
+    chip_swimlane_aicpu_init(1, ChipSwimlaneLevel::TASK_TIMING);
+    chip_swimlane_aicpu_use_self_scheduled_cores();
+    auto *pool = get_aicore_buffer_state(shm, 0);
+    auto *header = get_chip_swimlane_header(shm);
+    uint32_t written = 0;
+    auto write_records = [&](uint32_t count) {
+        auto *buffer = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(pool->head.current_buf_ptr);
+        ASSERT_NE(buffer, nullptr);
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t id = ++written;
+            buffer->records[i].start_time = id * 100;
+            buffer->records[i].end_time = id * 100 + 50;
+            buffer->records[i].task_token = simpler::ut::test_task_id(9);
+            buffer->records[i].reg_task_id = id;
+        }
+        device_count_snapshot = {&buffer->count, count};
+    };
+    auto collect_and_return = [&] {
+        while (header->queue_heads[0] != header->queue_tails[0]) {
+            const auto entry = header->queues[0][header->queue_heads[0]];
+            ASSERT_EQ(entry.kind, ChipSwimlaneBufferKind::AicoreTask);
+            ReadyBufferInfo info{};
+            info.type = ProfBufferType::AICORE_TASK;
+            info.index = 0;
+            info.dev_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
+            info.host_buffer_ptr = reinterpret_cast<void *>(entry.buffer_ptr);
+            info.buffer_seq = entry.buffer_seq;
+            collector.on_buffer_collected(info, 0);
+            header->queue_heads[0] = (header->queue_heads[0] + 1) % PLATFORM_PROF_READYQUEUE_SIZE;
+            host_push_free_queue(pool->free_queue, entry.buffer_ptr);
+        }
+    };
+    // More rotations than the initially seeded pool can satisfy without reuse.
+    constexpr uint32_t batches = PLATFORM_AICORE_BUFFERS_PER_CORE + 3;
+    for (uint32_t batch = 0; batch < batches; ++batch) {
+        write_records(PLATFORM_AICORE_BUFFER_SIZE);
+        chip_swimlane_aicpu_poll_self_scheduled_cores(0, 1, 1);
+        EXPECT_EQ(pool->head.current_buf_seq, batch + 1);
+        EXPECT_EQ(pool->head.live_record_count, 0U);
+        collect_and_return();
+    }
+    write_records(7);
+    const int cores[] = {0};
+    chip_swimlane_aicpu_flush(0, cores, 1);
+    collect_and_return();
+    device_count_snapshot = {};
+    EXPECT_EQ(pool->head.total_record_count, batches * PLATFORM_AICORE_BUFFER_SIZE + 7U);
+    EXPECT_EQ(pool->head.published_record_count, written);
+    EXPECT_EQ(pool->head.dropped_record_count, 0U);
+    const auto records = collector.collected_aicore_records_for_test();
+    ASSERT_EQ(records[0].size(), written);
+    for (uint32_t i = 0; i < written; ++i) {
+        EXPECT_EQ(records[0][i].record.reg_task_id, i + 1);
+        EXPECT_EQ(records[0][i].run_epoch, 13U);
+    }
+    collector.finalize(nullptr, swimlane_test_free);
+}
+
+TEST(ChipSwimlaneBufferReturnTest, SelfScheduledPollingKeepsEachRetirementPartition) {
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(
+        collector.initialize(2, 2, 0, ChipSwimlaneLevel::TASK_TIMING, swimlane_test_alloc, nullptr, swimlane_test_free),
+        0
+    );
+    collector.begin_run("self-scheduled-partitions", ChipSwimlaneLevel::TASK_TIMING);
+    void *shm = collector.get_chip_swimlane_setup_device_ptr();
+    set_platform_run_result(0, 14);
+    set_chip_swimlane_enabled(true);
+    set_platform_chip_swimlane_base(reinterpret_cast<uint64_t>(shm));
+    set_platform_chip_swimlane_aicore_rotation_table(0);
+    chip_swimlane_aicpu_init(2, ChipSwimlaneLevel::TASK_TIMING);
+    chip_swimlane_aicpu_use_self_scheduled_cores();
+    for (int core = 0; core < 2; ++core) {
+        auto *pool = get_aicore_buffer_state(shm, core);
+        auto *buffer = reinterpret_cast<ChipSwimlaneAicoreTaskBuffer *>(pool->head.current_buf_ptr);
+        ASSERT_NE(buffer, nullptr);
+        buffer->count = PLATFORM_AICORE_BUFFER_SIZE;
+    }
+    auto *header = get_chip_swimlane_header(shm);
+    chip_swimlane_aicpu_poll_self_scheduled_cores(0, 2, 2);
+    EXPECT_EQ(get_aicore_buffer_state(shm, 0)->head.current_buf_seq, 1U);
+    EXPECT_EQ(get_aicore_buffer_state(shm, 1)->head.current_buf_seq, 0U);
+    ASSERT_EQ(header->queue_tails[0], 1U);
+    EXPECT_EQ(header->queue_tails[1], 0U);
+    EXPECT_EQ(header->queues[0][0].core_index, 0U);
+    chip_swimlane_aicpu_poll_self_scheduled_cores(1, 2, 2);
+    EXPECT_EQ(get_aicore_buffer_state(shm, 1)->head.current_buf_seq, 1U);
+    ASSERT_EQ(header->queue_tails[1], 1U);
+    EXPECT_EQ(header->queues[1][0].core_index, 1U);
     collector.finalize(nullptr, swimlane_test_free);
 }
 
@@ -1024,7 +1186,14 @@ protected:
             buf->records[i].reg_task_id = reg_task_id;
             buf->records[i].start_time = time_base + 10 * (i + 1);
             buf->records[i].end_time = time_base + 10 * (i + 1) + 5;
-            buf->records[i].receive_to_start_cycles = 2;
+            constexpr bool calendar =
+                std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
+                (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
+            if constexpr (calendar) {
+                buf->records[i].percounter_block_shape = 1u << 16;
+            } else {
+                buf->records[i].receive_to_start_cycles = 2;
+            }
             chip_swimlane_aicpu_complete_task(
                 /*core_id=*/0, /*thread_idx=*/0, reg_task_id, /*dispatch_time=*/time_base + 10 * (i + 1) - 4,
                 /*finish_time=*/time_base + 10 * (i + 1) + 7
@@ -1053,14 +1222,28 @@ TEST_F(ChipSwimlaneExportIdentityTest, ExportsTwoRunsDistinctly) {
     const std::string json = read_whole_file(dir_ + "/chip_swimlane_records.json");
     ASSERT_FALSE(json.empty()) << "the exporter wrote no file";
 
-    // Three AICore rows and three scheduler rows per run, each ending in its epoch.
-    EXPECT_EQ(count_occurrences(json, ", 7]"), 6u) << "run 7 lost rows or lost its identity";
-    EXPECT_EQ(count_occurrences(json, ", 8]"), 6u) << "run 8 lost rows or lost its identity";
+    EXPECT_NE(json.find("\"producer\": \"aicpu\""), std::string::npos)
+        << "a transport without native scheduler identity must retain its AICPU producer";
+
+    constexpr bool calendar =
+        std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
+        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
+    // Three scheduler rows end in the epoch. Calendar AICore rows append
+    // block identity after the epoch.
+    EXPECT_EQ(count_occurrences(json, ", 7]"), calendar ? 3u : 6u);
+    EXPECT_EQ(count_occurrences(json, ", 8]"), calendar ? 3u : 6u);
+    if constexpr (calendar) {
+        const size_t begin = json.find(R"("aicore_tasks")");
+        ASSERT_NE(begin, std::string::npos);
+        const auto aicore = json.substr(begin, json.find(R"("scheduler_tasks")", begin) - begin);
+        EXPECT_EQ(count_occurrences(aicore, ", 7,"), 3u);
+        EXPECT_EQ(count_occurrences(aicore, ", 8,"), 3u);
+    }
 }
 
 // The identity is per record, not one file-level field: a reader joining by
 // (run_epoch, core_id, reg_task_id) needs it on the row it keys.
-TEST_F(ChipSwimlaneExportIdentityTest, EveryAicoreRowIsSevenColumnsEndingInItsEpoch) {
+TEST_F(ChipSwimlaneExportIdentityTest, EveryAicoreRowCarriesItsEpoch) {
     collector_.begin_run(dir_, ChipSwimlaneLevel::SCHEDULE_TIMING);
     device_run(/*epoch=*/11, /*dispatches=*/2, /*time_base=*/1000);
 
@@ -1088,17 +1271,39 @@ TEST_F(ChipSwimlaneExportIdentityTest, EveryAicoreRowIsSevenColumnsEndingInItsEp
     ASSERT_NE(close, std::string::npos) << "aicore_tasks array is unterminated";
     const std::string section = json.substr(open, close - open + 1);
 
+    constexpr bool calendar =
+        std::string_view{SIMPLER_RUNTIME_NAME} == "host_build_graph" &&
+        (std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim");
     size_t rows = 0;
     for (size_t pos = section.find('[', 1); pos != std::string::npos; pos = section.find('[', pos + 1)) {
         const size_t row_end = section.find(']', pos);
         if (row_end == std::string::npos) break;
         const std::string row = section.substr(pos + 1, row_end - pos - 1);
         if (row.find(',') == std::string::npos) continue;
-        EXPECT_EQ(count_occurrences(row, ","), 6u) << "aicore_tasks row is not seven columns: [" << row << "]";
+        EXPECT_EQ(count_occurrences(row, ","), calendar ? 8u : 6u) << row;
         rows++;
     }
     EXPECT_EQ(rows, 2u) << "expected one row per dispatch";
-    EXPECT_EQ(count_occurrences(section, ", 11]"), 2u) << "a row carries an epoch other than its run's";
+    EXPECT_EQ(count_occurrences(section, calendar ? ", 11," : ", 11]"), 2u)
+        << "a row carries an epoch other than its run's";
+}
+
+TEST_F(ChipSwimlaneExportIdentityTest, ExplicitSchedulerProducerIsExported) {
+    collector_.begin_run(dir_, ChipSwimlaneLevel::SCHEDULE_TIMING);
+    const std::string scheduler = R"({"producer":"aicore","records":[[0,1,1000,1015,7]]})";
+    ASSERT_TRUE(collector_.set_json_extension(
+        7, ChipSwimlaneExtensionSection::SchedulerTasks, scheduler.c_str(), scheduler.size()
+    ));
+    ASSERT_EQ(collector_.export_swimlane_json(), 0);
+    const std::string json = read_whole_file(dir_ + "/chip_swimlane_records.json");
+    EXPECT_NE(json.find(scheduler), std::string::npos);
+}
+
+TEST_F(ChipSwimlaneExportIdentityTest, RejectsAmbiguousTaskSources) {
+    collector_.begin_run(dir_, ChipSwimlaneLevel::SCHEDULE_TIMING);
+    device_run(/*epoch=*/7, /*dispatches=*/2, /*time_base=*/1000);
+    ASSERT_TRUE(collector_.set_json_extension(7, ChipSwimlaneExtensionSection::AicoreTasks, "[]", 2));
+    EXPECT_EQ(collector_.export_swimlane_json(), PTO_RUNTIME_ERR_INTERNAL);
 }
 
 // ---------------------------------------------------------------------------

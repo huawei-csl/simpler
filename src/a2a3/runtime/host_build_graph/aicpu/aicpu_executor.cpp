@@ -32,6 +32,7 @@
 
 // Register-based communication
 #include "aicpu/platform_aicpu_affinity.h"
+#include "aicpu/platform_entry_args.h"
 #include "aicpu/platform_regs.h"
 #include "utils/thread_completion_gate.h"
 
@@ -94,8 +95,8 @@ struct AicpuExecutor {
     // positively reached the end of their audited path, so a run is a success
     // only when every one of them did rather than when none of them complained;
     // `terminal_publisher_` carries the finalizer's decision across teardown to
-    // the sole cleanup owner that publishes it. This runtime attaches no
-    // diagnostic payload: it keeps no shared error scene to preserve.
+    // the sole cleanup owner that publishes it, including any independent
+    // AICore retirement failure.
     RunTerminalAccumulator terminal_;
     std::atomic<int32_t> normal_path_claims_{0};
     RunTerminalPublisher terminal_publisher_;
@@ -112,16 +113,21 @@ struct AicpuExecutor {
     int32_t init(Runtime *runtime);
     int32_t run(Runtime *runtime);
     void deinit(Runtime *runtime);
+    void reset_entry_state();
     // Decide this run's terminal record while the state it reads is still
     // valid. Runs inside the completion gate's finalizer, on the last
     // participant out.
     void snapshot_run_terminal(Runtime *runtime);
     // Commit the decided record. Runs on the thread that claims cleanup, after
     // teardown and before it returns from the kernel.
-    void publish_run_terminal();
+    void handoff_run_terminal();
 };
 
 static AicpuExecutor g_aicpu_executor;
+
+extern "C" __attribute__((visibility("default"))) void aicpu_reset_execution_entry() {
+    g_aicpu_executor.reset_entry_state();
+}
 
 // HBG orchestration handles belong to the host. Per-run deinit releases its
 // device execution state, so cold close has no persistent callable to destroy.
@@ -236,11 +242,8 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
 
     // Boot: the last AICPU thread (aicpu_thread_num_ - 1) performs the one-time
     // host-orch attach. host_build_graph's orchestrator already ran on the host,
-    // and every cross-task reference it wrote is an offset from its own block, so
-    // the SM/arena this thread sees need no address fixup. This thread attaches
-    // the prebuilt arena, points the SM
-    // handle's task-header pointers at the device SM WITHOUT resetting the
-    // host-populated data, hands the host-computed task count to the scheduler,
+    // and published the initial task records. This thread attaches the prebuilt
+    // arena, initializes the writable task table, hands the task count to the scheduler,
     // and releases the other threads. It then falls through and schedules its own
     // cores like every other thread — host_build_graph has no device-side
     // orchestrator, so there is no orch/sched split.
@@ -278,7 +281,14 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // region too small for it.
             const uint64_t live_slots =
                 sm_layout::live_slot_pitch(static_cast<uint64_t>(runtime->dev.host_total_tasks));
-            const uint64_t sm_size = runtime->dev.sm_image_bytes;
+            // The packet binds this field to the immutable task array. The
+            // synchronous transport leaves it null when packing the full image.
+            const auto *initial =
+                sm_ptr == nullptr ? nullptr : static_cast<SharedMemoryHeader *>(sm_ptr)->tasks.initial_storage;
+            const uint64_t sm_size =
+                initial == nullptr ?
+                    runtime->dev.sm_image_bytes :
+                    sm_layout::segment_offsets(sm_layout::image_extents({live_slots, 0, 0, 0})).fanin_pool;
             // sm_handle and the scheduler state are the device-only zone: their
             // bytes never travel, so they start as whatever the pooled arena last
             // held. Zeroing the handle first is what makes attach_populated's
@@ -286,7 +296,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // attach_populated.
             memset(rt->sm_handle, 0, sizeof(*rt->sm_handle));
             if (!rt->sm_handle->attach_populated(
-                    sm_ptr, sm_size, rt->prebuilt_layout.task_capacity, live_slots, runtime->dev.sm_image_bytes
+                    sm_ptr, sm_size, rt->prebuilt_layout.task_capacity, live_slots, sm_size
                 )) {
                 LOG_ERROR("Thread %d: host-orch: sm_handle->attach_populated failed", thread_idx);
                 rt = nullptr;
@@ -310,6 +320,9 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                 // sequence ramp (slot i holds i), the mailbox's is zeroed cursors
                 // and publication gates. Zeroing the region is a substitute for
                 // neither call.
+                // The attach view is valid; no classification or dispatch is released yet.
+                // Prepared arguments survive, while progress belongs to this invocation.
+                rt->sm_handle->header->reset_execution_state(initial);
                 rt->scheduler->seed_queue_slots();
                 rt->aicore_mailbox->init_empty();
             }
@@ -376,7 +389,6 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // failure.
             normal_path = false;
         } else {
-            sched_ctx_.bind_runtime(rt);
             // 3S+1P: the last thread is the core-less resolution (P) thread; the
             // rest are core-owning schedulers (S). Each gets a distinct TraCR
             // lane marker so the P thread's drain/reclaim work is separable from
@@ -452,45 +464,33 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime) {
     // would call that run a success.
     const int32_t header_status = read_runtime_status(runtime);
     const bool normal_path = normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
-    terminal_publisher_.take(run_terminal_select(normal_path, header_status, terminal_), nullptr, 0);
+    // The thread that claimed a core may finish waiting for its ACK after a
+    // peer has already returned from shutdown. All claimants have arrived here.
+    const int32_t retirement_rc = sched_ctx_.retirement_error();
+    terminal_.record_participant(0, retirement_rc);
+    terminal_publisher_.take(
+        run_terminal_select(normal_path, header_status, terminal_), &retirement_rc,
+        retirement_rc ? sizeof(retirement_rc) : 0
+    );
 }
 
-void AicpuExecutor::publish_run_terminal() {
-    if (!terminal_publisher_.publish(get_platform_run_result_base(), get_platform_run_result_epoch())) {
+void AicpuExecutor::handoff_run_terminal() {
+    if (!terminal_publisher_.handoff()) {
         // Nothing to publish is the normal shape for a run that never reached
         // its rendezvous; a refused record is a producer defect. Either way the
         // host reads the run as undecided, so say which one happened.
-        LOG_INFO("%s", "aicpu_execute: no terminal record published for this run");
+        LOG_INFO("%s", "aicpu_execute: no terminal record handed off for this run");
     }
 }
 
-void AicpuExecutor::deinit(Runtime *runtime) {
-    // 1. Invalidate AICPU cache for Runtime address range.
-    //    Next round's Host DMA (rtMemcpy) writes fresh Runtime to HBM but
-    //    bypasses this cache. Invalidating now ensures next round reads from HBM.
-    //    The length is the uploaded image, not sizeof(Runtime): the host-only
-    //    tail past it was never copied, so no device line holds it.
-    cache_invalidate_range(runtime, sizeof(runtime->dev));
-
-    // Reset all SchedulerContext-owned state in one place.
-    sched_ctx_.deinit();
-
+void AicpuExecutor::reset_entry_state() {
+    // Only invocation-private coordination is reset. The terminal publisher
+    // and resource owners remain valid through teardown and publication.
     completion_gate_.reset();
     runtime_init_ready_.store(false, std::memory_order_release);
-    // Both are this run's inputs to the terminal record, already folded into
-    // terminal_publisher_ by the finalizer. That snapshot is deliberately not
-    // cleared here: the thread running this deinit is the one that publishes it
-    // next, after teardown.
     terminal_.reset();
     normal_path_claims_.store(0, std::memory_order_release);
-
     aicpu_thread_num_ = 0;
-
-    // Clear the file-scope runtime pointer (freed by the last scheduler thread before deinit).
-    rt = nullptr;
-
-    LOG_INFO("DeInit: Runtime execution state reset");
-
     init_done_.store(false, std::memory_order_release);
     init_failed_.store(false, std::memory_order_release);
     hs_setup_done_.store(false, std::memory_order_release);
@@ -499,6 +499,26 @@ void AicpuExecutor::deinit(Runtime *runtime) {
     classify_ready_.store(false, std::memory_order_release);
     classify_arrived_.store(0, std::memory_order_release);
     thread_idx_.store(0, std::memory_order_release);
+}
+
+void AicpuExecutor::deinit(Runtime *runtime) {
+    // 1. Invalidate AICPU cache for Runtime address range.
+    //    Next round's Host DMA (rtMemcpy) writes fresh Runtime to HBM but
+    //    bypasses this cache. Invalidating now ensures next round reads from HBM.
+    //    The length is the uploaded image, not sizeof(Runtime): the host-only
+    //    tail past it was never copied, so no device line holds it.
+    const auto view = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
+    if (view.runtime_descriptor_bytes == 0) cache_invalidate_range(runtime, sizeof(runtime->dev));
+    cache_invalidate_range(runtime->get_workers(), sizeof(RuntimeSharedState));
+
+    // Reset all SchedulerContext-owned state in one place.
+    sched_ctx_.deinit();
+
+    // Clear the file-scope runtime pointer (freed by the last scheduler thread before deinit).
+    rt = nullptr;
+
+    reset_entry_state();
+    LOG_INFO("DeInit: Runtime execution state reset");
 
     LOG_INFO("DeInit: AicpuExecutor reset complete");
 }
@@ -560,7 +580,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
         LOG_INFO("aicpu_execute: All threads finished, cleaning up");
         g_aicpu_executor.deinit(runtime);
-        g_aicpu_executor.publish_run_terminal();
+        g_aicpu_executor.handoff_run_terminal();
     }
 
     INSTRUMENTATION_MARK_RESET(g_tracr_thread_idx);

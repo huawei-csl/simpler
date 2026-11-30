@@ -1,0 +1,41 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Helpers for WSE scene execution and capture verification."""
+
+import json
+import subprocess
+import sys
+
+from simpler.task_interface import ChipCallable, CoreCallable
+
+from simpler_setup.kernel_compiler import KernelCompiler
+
+
+def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=()):
+    compiler = KernelCompiler(platform)
+    includes = compiler.get_orchestration_include_dirs("host_build_graph") + list(extra_include_dirs)
+    children = []
+    for index, (source, arguments) in enumerate(kernels):
+        binary = compiler.compile_incore(str(directory / source), core_type="", extra_include_dirs=includes)
+        children.append((index, CoreCallable.build(signature=arguments, binary=binary)))
+    return ChipCallable.build(
+        signature=signature,
+        func_name="aicpu_orchestration_entry",
+        binary=compiler.compile_orchestration("host_build_graph", str(directory / orchestration)),
+        children=children,
+    )
+
+
+def convert_swimlane(directory):
+    subprocess.run(
+        [sys.executable, "-m", "simpler_setup.tools.swimlane_converter", str(directory / "chip_swimlane_records.json")],
+        check=True,
+        timeout=60,
+    )
+    return json.loads((directory / "merged_swimlane.json").read_text())

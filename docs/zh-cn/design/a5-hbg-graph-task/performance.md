@@ -1,11 +1,17 @@
 # A5 Graph task 性能与自主迭代流程
 
-本页是用户指定的实施策略，属于[实施门禁](implementation.md)，不是可选的后续优化建议。
+> **历史文档。** 本页保留旧版A5 HBG resident 调度设计及其测量。文中的“当前”指当时的版本。现行协议见 [A5 HBG 日历调度](../../../../src/a5/runtime/host_build_graph/README.md)。
+
+**共同前提：** 本页的 A5 调度设计遵守 [A5 硬件与调度统一原则](build-execute-separation.md#a5-hardware-principles)。与本原则冲突的旧设计按此修订；当前实现、拟修改布局和未来 STARS 后端分别标明。
+
+本页记录用户指定的早期实施策略，属于[实施门禁](implementation.md)的历史背景；当前性能门禁以主设计为准。
 **方案确定后自主推进、分析和修复，直到功能和性能验收完成；不能把一次性能不佳的结果作为任务终点。**
 已完成的测量、失败与覆盖缺口见[实施记录](../../../../tests/docs/a5-hbg-graph-task/README.zh-CN.md)。
-以下阈值是工程门禁，不能解释为已取得的收益。
+以下阈值记录早期阶段的工程门禁，不能解释为已取得的收益；当前测量与保留规则以[主设计的性能与保留规则](build-execute-separation.md#performance-retention-policy)为准，采用12组 AICore L0 wall，每组1次预热、10次测量；11组回放做数值验证，原生 MoE 明确标记为性能专用模式。功能正确且已证明减少冗余操作时，总和回退不超过1%可保留，并披露逐项变化。不沿用历史19项、100轮/3批或 L1 作为当前性能验收指标；通用功能合同仍须验证。
 
-## 迭代阶段的测量成本
+每个候选先核对统一硬件原则：既统计同址 atomic 参与者与次数，也统计 ld_dev/st_dev 请求密度、显式 DSB 和实际发现延迟。128B 隔离与64B缓存维护分别核算；STARS 的约四拍排队和 atomic 的100 ns+量级不能直接乘调用次数当成整图收益。新增 STARS 时还须计入入口带宽、nop 限流及 event 生命周期成本。
+
+## 历史迭代阶段的测量成本
 
 按用户 2026-11-02 的补充要求，性能明显落后时不做交叉测试，也不默认重采全量主线。
 复用冻结基线及其已有数据，候选先通过功能验证，再单独采集其性能，尽快反馈数值并进入下一轮优化。
@@ -14,9 +20,9 @@
 
 引用历史结果时注明 commit、设备、callable、配置与采集批次，不把不同轮次拼成当轮配对。
 显著差距可以直接指导迭代；接近门限的收益或退化不能仅凭历史数据定论。
-最终完整 19 项及模型验收仍须完成，但选择性复测的成本应与待判断的差异相称。
+当时的最终验收要求完整19项及模型验证；当前性能验收使用主设计的12组对照，选择性复测的成本仍应与待判断的差异相称。
 
-## 修改前主线基线
+## 历史修改前主线基线
 
 第一处 runtime 修改之前，在当前工作区的精确主线 revision 构建并保留基线。
 本次设计源码基线为 `8f42cef9b3f0ebbda800e239aab0949e95552f25`；若实施前主线更新，重新核对代码并记录实际基线 SHA。
@@ -48,7 +54,7 @@ B0 包含 `tools/benchmark_rounds.sh` 的 A5 HBG 固定集合，以及
 `tests/docs/a5-hbg-graph-task/` 仅保留 Markdown 验证摘要；
 设计文档记录采样条件、结果和局限。原始证据须持久保存在本地，不能只依赖 `/tmp` 或聊天记录。
 
-## 无 Graph 用例的筛选与门禁
+## 历史无 Graph 用例的筛选与门禁
 
 采用脚本的 A5 HBG 清单，逐项核对实际 orchestration 与 scheduler mode，不能从名字推断有无 Graph：
 
@@ -63,8 +69,8 @@ B0 包含 `tools/benchmark_rounds.sh` 的 A5 HBG 固定集合，以及
 
 脚本之外另有必测项 `deepseek_v4_pro_csa=B4S2Seed0`，保留原 54 个 kernel、79 个执行任务、
 2308 条物理执行与全部七项输出验证。冻结数据缺失、版本不匹配或 golden 被跳过都不能算通过。
-最终 P1 全量清单为脚本固定 7 项、CSA 1 项、实测筛选的 11 项 ST；
-重点回归子集仅用于优化迭代，不能替代这 19 项在同一候选上的全量验收。
+当时的 P1 全量清单为脚本固定7项、CSA 1项、实测筛选的11项 ST，重点回归子集不能替代当时的19项验收。
+该集合保留为历史覆盖记录，不作为当前性能门禁；当前候选按主设计的12组规则验收，通用功能回归独立进行。
 每次总览逐项列出基线、候选、版本、Host/Device/bind 和测量状态；未复测写明待测，不静默省略。
 
 用户明确排除 `spmd_paged_attention`（用户称 `spmd_page_attention`）作为调度性能门禁，
@@ -82,7 +88,7 @@ ST 最终入选集必须由 B0 真实结果决定，以下仅为待测候选：
 | `spmd_cohort_with_ordinary`、`spmd_cohort_saturation` | 普通与 cohort 争用、饱和公平性 | correctness rendezvous/timeout 决定时间 |
 | `single_block_mix`、`mix_coresidency` | MIX lane 协作 | 仅验证共驻且耗时由忙等决定 |
 
-故障注入、empty_lifecycle、capacity 拒绝、legacy fallback、DFX dump、predicate correctness 等不自动列为性能门禁。
+故障注入、empty_lifecycle、capacity 拒绝、失败启动清退、DFX dump、predicate correctness 等不自动列为性能门禁。
 逐 case 审查 kernel 和 timing 分布；保留能稳定测量短任务、fanout、cooperative、MIX 等差异的最小代表集。
 仅功能用例也记录基线运行结果与不入选原因，不能因为“慢”就排除。
 
@@ -110,17 +116,16 @@ DeepSeek 的迁移候选、预编译或单组件试验不构成本轮验收证�
 先用完整 40 层 Torch golden
 检查输出、K/V cache、跨层依赖及重复运行，再测试冷启动、稳态和现有 driver 支持的 sequence 形状。
 不报告未经实际运行的 batch/layer 覆盖，也不能以退出码为零代替数值检查。
-Graph Definition 复用数、child 数、cooperative 数、scheduler mode 和 fallback 原因进入报告，
+Graph Definition 复用数、child 数、cooperative 数、scheduler mode 和 prepare 拒绝原因进入报告，
 确认测到 AICore native Graph。
 
-主对照是**同一 A5 设备的 legacy Graph 与 native Graph**，使用相同 A5 Qwen kernel、输入与编译选项。
-B0 的 A5 Qwen 编译命中 `.rodata` 守卫，失败证据保留；当时没有可用的 legacy 延迟数据。
-使用修复后的同一份 A5 callable，在冻结主线 runtime 与新 runtime 上补采对照。
-保留 B0 构建，隔离安装/导入路径并核实实际加载库；不需要新 worktree。
-若 legacy 无法执行，明确缺失该对照，不捏造加速比。A2A3 数据不能用来计算本次 scheduler 加速比。
+当前主对照是**同一 A5 设备、冻结主线 resident 与候选 resident**，使用相同 A5 Qwen kernel、输入与编译选项。
+核实实际加载库、revision 和是否 native Graph，不能用 A2A3 数据计算本次 scheduler 加速比。
+早期 legacy/native 对比属于[历史性能记录](qwen-performance-history.md)，不要求当前 runtime 保留该执行器。
+B0 的 `.rodata` 构建失败及当时缺失的延迟数据仍按原始证据记录，不能补写为成功对照。
 
 无 Graph 门禁和 A5 Qwen 的完整功能、性能验证均完成后才能验收。
-native 比 legacy 慢、首 child 延迟异常或 tail 明显偏大时，进入下一节优化循环。
+候选比冻结主线慢、首 child 延迟异常或 tail 明显偏大时，进入下一节优化循环。
 若计算已主导、调度改进低于噪声，则提供分解证据和多批次结果。
 
 ## 性能归因与自主优化循环
@@ -132,11 +137,11 @@ native 比 legacy 慢、首 child 延迟异常或 tail 明显偏大时，进入�
 | 观察 | 优先检查 | 可考虑的改动及约束 |
 | ---- | -------- | ------------------ |
 | bind 增长 | Definition validation、N-node 初始化、H2D、重复复制 | unique-definition 计划复用、减少重复扫描；保持完整拓扑验证 |
-| 首 child 晚 | bootstrap、ENTER 排队、首次参数绑定、cooperative admission | 优化只读访问与控制预算；不去掉 bootstrap 屏障 |
+| 首 child 晚 | bootstrap、ENTER 排队、Call 观察、cooperative admission | 优化只读访问与控制预算；不去掉 bootstrap 屏障 |
 | 短 child 间隙大 | fanin 扫描、ready steal、参数 bytes/flush | accessor 快路、按逻辑任务一次绑定；可测有界提前准备，先补所有权证明 |
 | MIX/SPMD 吞吐低 | claim/commit、membership、release、wave、order head blocking | 缩短锁内工作、提高服务公平性；不拆分全局 admission 域 |
 | EXIT/tail 长 | 全 sink join、control backlog、completion flush、LocalDone | 调整有界服务与真实完成批量发布；不提前释放或少等 sink |
-| 内存或上传异常 | legacy reserved tail、512N control、block×lane trace | 按真实 allocation 核算；诊断按需分配先审计所有 reader |
+| 内存或上传异常 | 预留 execution tail、当前 task-control stride、block×lane trace | 按真实 allocation 核算；诊断按需分配先审计所有 reader |
 | kernel 本体慢 | 相同 args 与 lane/block 的单任务时间 | 用 core swimlane 区分 kernel 适配和 scheduler 问题，避免归错因 |
 
 使用 `hbg-bind-phases`、`dfx-analyze`、chip swimlane/dep_gen；kernel 内部问题再用 core-swimlane。
@@ -146,7 +151,7 @@ native 比 legacy 慢、首 child 延迟异常或 tail 明显偏大时，进入�
 ## 最终交付证据
 
 最终报告至少包含：基线与最终 SHA/二进制来源、完整新旧功能矩阵、无 Graph 固定集和入选 ST 的逐 case 对照、
-A5 Qwen native/legacy 数据、Host bind/Device/尾延迟/内存、性能迭代记录以及所有未完成或不支持项。
+A5 Qwen 冻结主线/候选 resident 数据、Host bind/Device/尾延迟/内存、性能迭代记录以及所有未完成或不支持项。
 HBG 标准 marker 通常只有 Host/Device；缺失 Orch/Sched/Effective 时写缺失，不能当零，也不能移用 TMR 的口径。
 额外阶段数据使用其工具明确的指标名，保留 raw marker 让结果可重算。
 

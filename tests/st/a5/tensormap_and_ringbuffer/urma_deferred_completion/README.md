@@ -1,6 +1,6 @@
 # URMA deferred completion validation
 
-These A5 `tensormap_and_ringbuffer` regression tests run two ranks with a registered
+These A5 `tensormap_and_ringbuffer` transfer regressions run two or three ranks with a registered
 communication window. Every transfer is followed by an add-one consumer that
 depends on the transfer output. Both the copied bytes and consumer result are
 checked against a host golden.
@@ -9,10 +9,19 @@ checked against a host golden.
 | ---- | -------- | ------------------------ |
 | `TestUrmaGet` | TGET from peer input | 1 |
 | `TestUrmaPut` | TPUT to peer receive window, then dependent TGET readback | 1 |
+| `TestUrmaGatherScatter` | Gather PUT to peer receive window, dependent Scatter GET into local registered readback, then add-one consumer | 2 disjoint transfers per AIV with a session built for each request; both lanes in the same cluster submit |
+| `TestUrmaNativeWait` | Same payload and dependent consumer as Gather/Scatter; after posting A both siblings rendezvous and use native ISA to submit and wait on B | 1 deferred + 1 native per lane and direction on the same jetty |
+| `TestUrmaMultiPeerSession` | With three ranks, a single session uses tensor and Gather PUTs to the right neighbor, Scatter GETs from the left, and a tensor GET to read back both PUTs | Simpler and native descriptor calls on each peer; checks registered queue rows and rank-specific data |
 | `TestUrmaRepeatedFetch` | TGET from peer input | 16 |
 | `TestUrmaRepeatedPut` | TPUT plus dependent readback | 16 |
 | `TestUrmaChunkedFetch` (temporarily skipped) | Static-shape TGET of 256 MiB + 32 KiB | 1 logical request, split by the adapter |
 | `TestUrmaChunkedPut` | Dynamic-shape TPUT of 256 MiB + 32 KiB plus dependent readback | 1 logical request, split by the adapter |
+
+The lifecycle test requires three devices for two overlapping two-rank domains:
+AB uses members `[0, 1]`, and BC uses `[1, 2]` or `[2, 1]`. Both domains stay live
+while TGET and TPUT run in alternation. The test checks payloads, dependent
+consumers, receive windows, and independent release and recreation in both
+directions. It does not exercise simultaneous transfers across domains.
 
 The repeated cases check the number of registered completion entries against
 the first request and the requested repeat count. Identical final tensor values
@@ -22,6 +31,8 @@ The PUT readback is issued by the sending rank after its deferred PUT task
 completes. It reads the destination region on the peer, so it does not depend
 on an unsynchronized peer-side consumer. Producers are serialized per actual
 queue; these cases do not claim multi-AIV shared-queue concurrency coverage.
+The [concurrent sender suite](../urma_concurrent_senders/README.md) covers
+independent AIV queue groups, MIX lanes, multiple peers, and physical ring reuse.
 The consumer processes full 8192-element tiles; the case builder rejects nonpositive
 or unaligned extents. Large cases use approximately 512 MiB of registered window per rank plus local
 output and consumer buffers. CPU regressions separately exercise counter wrap,
@@ -36,6 +47,7 @@ the smaller transfer with packed strides rather than retain the original extent.
 
 Use a project-local venv and an A5 machine. SDMA and URMA providers are compiled by default.
 Domains request URMA resources explicitly and validate their context before submission.
+Reserve three devices to run the full directory, including both lifecycle cases.
 
 ```bash
 python3 -m venv --system-site-packages .venv
@@ -48,21 +60,21 @@ python -m simpler_setup.tools.scene_test_compile \
 mkdir -p outputs/urma/ascend
 export ASCEND_PROCESS_LOG_PATH="$PWD/outputs/urma/ascend"
 .claude/skills/onboard-arch-precheck/check.sh a5
-task-submit --device auto --device-num 2 --timeout 1800 --max-time 1800 \
+task-submit --device auto --device-num 3 --timeout 1800 --max-time 1800 \
   --run ".venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_deferred_completion --platform a5 --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v"
 ```
 
-The run currently reports five passed and one skipped (`TestUrmaChunkedFetch`,
-after a device scheduler timeout in
-[CI run 41609948645](https://github.com/hw-native-sys/simpler/actions/runs/41609948645)).
+`TestUrmaChunkedFetch` is temporarily skipped after a device scheduler timeout in
+[CI run 41609948645](https://github.com/hw-native-sys/simpler/actions/runs/41609948645).
 Check the build's ISA revision against `pto_isa.pin` and retain the build log
 and pytest output, including each resource child result. Device logs remain
 under `outputs/urma/`.
 
-## CI integration dependency
+## Validation scope
 
-The `st-onboard-a5` CI job runs five active cases alongside the SDMA example and
-mixed-workspace regressions using the default A5 providers. RDMA remains OFF.
+The main PR CI workflow does not include an A5 onboard job. Hardware validation
+of these transfers and lifecycle cases requires a separate A5 run using the
+three-device command above. RDMA remains OFF by default.
 
 These cases request `workspace_engines=("urma",)` and obtain a checked context
 with `handle.device_context(rank, workspace_engines=("urma",))`. Kernels read

@@ -170,7 +170,7 @@ output sees the original text; a consumer reading the raw log does not.
 chip.run                                      (= host_wall)
 ├─ chip.run.bind
 │  ├─ chip.run.bind.args        (ntensor=N: per-tensor retained-buffer slice + H2D)
-│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena cache hit or build + upload)
+│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + host image snapshot)
 │  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
 │       graph_pack,arena_h2d,host_view_close}
 │           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
@@ -209,6 +209,21 @@ back after stream-sync, converts cycles → ns, and emits the marker. `orch`/
 device-log lines. A phase that was never stamped
 (0 ns) is skipped — e.g. `so_load` is ~0 on a cached-callable run. See
 [device-phases.md](device-phases.md) for the device-side mechanism.
+
+A5 HBG also emits `chip.run.runner_run.aicore_wall`, shown
+as `AICore` by `strace_timing --rounds-table`, independently of L1 collection.
+Each core records its first actual business-kernel begin and its latest
+business-kernel end, after the output store barrier. The chip window is
+`max(end) - min(start)` across participating cores. It includes scheduling gaps
+and dependency waits between those endpoints, and excludes startup before the
+first kernel and retirement after the last kernel. Skipped predicates and
+tasks without a callable do not contribute endpoints.
+The endpoints are written back once per core and reduced only after all cores
+retire. Two zero endpoints identify an idle core and are excluded; an incomplete
+or reversed pair, or a wholly idle run, suppresses the metric. This fixed-size result
+uses the common device-timing readback, with no per-task records or rotation.
+Its marker has `clock_source=aicore` and a zero-relative origin: do not align
+that origin with the AICPU phases or subtract their start timestamps.
 
 ### Comparing device spans across runs
 

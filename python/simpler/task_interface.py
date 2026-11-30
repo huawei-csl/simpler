@@ -127,7 +127,7 @@ from _task_interface import (
 )
 
 from .buffer import AccessMode, AddressSpace, Buffer, ImportContext, ImportRegistry, Tensor, TensorTransfer
-from .comm_domain import CommDomainRef, normalize_workspace_engines
+from .comm_domain import CommDomainRef, normalize_workspace_engines, seal_host_mappings
 from .comm_endpoints import DEVICE_AICPU
 
 
@@ -135,7 +135,10 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
     """Check callable-side host access before descriptors become address-only PODs."""
     for i in range(args.tensor_count()):
         buffer = args.tensor(i).buffer
-        if buffer.address_space != AddressSpace.HOST or args.transfer(i) != TensorTransfer.NONE:
+        if buffer.address_space != AddressSpace.HOST or args.transfer(i) not in (
+            TensorTransfer.NONE,
+            TensorTransfer.MAP,
+        ):
             continue
         direction = target.sig(i) if target is not None and i < target.sig_count else None
         needed = {
@@ -146,7 +149,9 @@ def _validate_host_control_access(target: ChipCallable | None, args: TaskArgs) -
         # Wire TaskArgs do not carry dependency tags. The callable signature governs
         # actual host reads/writes, so a weaker caller tag cannot widen the grant.
         if needed is None or buffer.access not in (needed, AccessMode.READWRITE):
-            raise ValueError(f"argument {i}: HOST/NONE Buffer grant does not cover callable direction {direction}")
+            raise ValueError(
+                f"argument {i}: HOST/{args.transfer(i).name} access grant does not cover callable direction {direction}"
+            )
 
 
 def _materialize_chip_task_args(args: TaskArgs, registry: ImportRegistry) -> ChipStorageTaskArgs:
@@ -1028,11 +1033,11 @@ class _CommContextStruct(ctypes.Structure):
         ("winSize", ctypes.c_uint64),
         ("windowsIn", ctypes.c_uint64 * COMM_MAX_RANK_NUM),
         ("windowsOut", ctypes.c_uint64 * COMM_MAX_RANK_NUM),
-        ("workspaces", _CommWorkspaceStruct * 3),
+        ("workspaces", _CommWorkspaceStruct * 4),
     ]
 
 
-assert ctypes.sizeof(_CommContextStruct) == 1088
+assert ctypes.sizeof(_CommContextStruct) == 1104
 
 
 def scalar_to_uint64(value) -> int:
@@ -1158,6 +1163,8 @@ class CommDomainHandle:
         "allocation_id",
         "_domain_size",
         "_allocation_pending",
+        "_initializing",
+        "_initialization_failed",
         "_domain_ranks",
         "_release_fn",
         "_release_scope",
@@ -1174,6 +1181,12 @@ class CommDomainHandle:
         "_config",
         "_ref",
         "requested_window_size",
+        "memory_source",
+        "_host_mappings",
+        "_ccu_register_fn",
+        "_ccu_registrations",
+        "_ccu_registration_lock",
+        "_ccu_registration_failed",
     )
 
     def __init__(  # noqa: PLR0913 -- preserve the L3 and legacy L4 constructor keywords
@@ -1195,14 +1208,23 @@ class CommDomainHandle:
         _domain_ranks: dict[int, int] | None = None,
         ref: CommDomainRef | None = None,
         requested_window_size: int | None = None,
+        memory_source: AddressSpace = AddressSpace.DEVICE,
         _release_scope: Callable[[CommDomainHandle], contextlib.AbstractContextManager] = contextlib.nullcontext,
         _use_fn: Callable[[CommDomainHandle], None] | None = None,
     ) -> None:
         self.name = name
+        self.memory_source = memory_source
+        self._host_mappings = []
+        self._ccu_register_fn = None
+        self._ccu_registrations = {}
+        self._ccu_registration_lock = threading.RLock()
+        self._ccu_registration_failed = False
         self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
         self.allocation_id = int(allocation_id)
         self._allocation_pending = False
+        self._initializing = False
+        self._initialization_failed = False
         self._domain_size = len(self.workers) if _domain_size is None else int(_domain_size)
         self._domain_ranks = (
             {worker: rank for rank, worker in enumerate(self.workers)} if _domain_ranks is None else dict(_domain_ranks)
@@ -1223,17 +1245,29 @@ class CommDomainHandle:
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
 
+    def get_or_register_ccu(self, callable_handle: CallableHandle, *, ccu_id: int, worker: int):
+        """Register a kernel on a domain member without launching it.
+
+        ``worker`` is the L2 Worker ID used for submission, not a logical domain
+        rank. Repeating the same registration returns the cached handle.
+        """
+        self._require_ready()
+        if self._ccu_register_fn is None:
+            raise RuntimeError("CCU registration requires an owned L3 domain")
+        return self._ccu_register_fn(self, callable_handle, ccu_id=ccu_id, worker=worker)
+
     def __getitem__(self, chip_idx: int) -> ChipDomainContext:
         self._require_live()
         return self.contexts[chip_idx]
 
     def device_context(self, worker: int, *, workspace_engines=()) -> int:
-        """Return a live context requiring the named initialized domain workspaces.
+        """Return a live context requiring the named communication engines.
 
-        Native allocation validates provider descriptors before publishing this
-        handle. Engine selection is immutable for its lifetime. This method also
-        records scalar-only context use in the current orchestration run.
+        Engine selection is immutable for the domain's lifetime. A2/A3 SDMA
+        uses the Worker's workspace with the domain's peer mappings.
+        This method records scalar-only context use in the orchestration run.
         """
+        self._require_ready()
         context = self[worker]
         required = normalize_workspace_engines(workspace_engines)
         initialized = self._config.workspace_engines if self._config is not None else ()
@@ -1249,7 +1283,14 @@ class CommDomainHandle:
             self._use_fn(self)
         return context.device_ctx
 
+    def _require_ready(self) -> None:
+        self._require_live()
+        if self._initializing:
+            raise RuntimeError(f"CommDomainHandle({self.name!r}) is initializing")
+
     def _require_live(self) -> None:
+        if self._initialization_failed:
+            raise RuntimeError(f"CommDomainHandle({self.name!r}) initialization failed")
         if self._released:
             raise RuntimeError(f"CommDomainHandle({self.name!r}) is already released")
 
@@ -1292,11 +1333,12 @@ class CommDomainHandle:
 
     @property
     def released(self) -> bool:
-        """True once ``release()`` (or ``with`` exit) has been called.
+        """True once release has been accepted (including ``with`` exit).
 
         Backend memory may still be alive — it is freed by the Worker after
         DAG drain at end-of-run.  Use this to gate further indexing /
         submission, not to assert physical teardown (use ``freed`` for that).
+        A release refused because of live Host CPU exports leaves this false.
         """
         return self._released
 
@@ -1318,12 +1360,17 @@ class CommDomainHandle:
         the owning run's completion wait so that tasks already submitted with
         this domain's ``device_ctx`` see live memory through execution.
         Serial release after run completion frees a retained domain immediately.
+        Host CPU arrays and memoryviews must be dropped first. Live exports
+        raise ``BufferError`` without marking the domain released; retry after
+        dropping them. Accepted release prevents new CPU exports immediately.
 
         After this returns, the handle is treated as released for the
         user's purposes: ``__getitem__`` raises, repeated ``release()`` is
         a no-op, and the orch function must not pass it to further
         ``submit_*`` calls.
         """
+        if self._initializing:
+            raise RuntimeError("cannot release a domain from its initializer")
         if self.borrowed:
             raise RuntimeError("borrowed domain handles cannot release their owner")
         if self._released:
@@ -1331,6 +1378,7 @@ class CommDomainHandle:
         with self._release_scope(self):
             if self._released:
                 return
+            seal_host_mappings(self._host_mappings)
             self._released = True
             assert self._release_fn is not None
             self._release_fn(self)
@@ -1551,7 +1599,7 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     # no dispatcher; onboard bootstrap consumes its actual binary path.
     impl.init(
         str(bins.host_path),
-        str(bins.aicpu_path),
+        "" if bins.aicpu_path is None else str(bins.aicpu_path),
         str(bins.aicore_path),
         "" if dispatcher_path is None else str(dispatcher_path),
         int(device_id),
@@ -1944,7 +1992,10 @@ class ChipWorker:
                     if args.transfer(i) == TensorTransfer.NONE:
                         continue
                     if args.transfer(i) != TensorTransfer.H2D:
-                        raise ValueError(f"ChipWorker.run: argument {i} requires NONE or H2D transfer")
+                        raise ValueError(
+                            f"ChipWorker.run: argument {i} requires NONE or H2D; "
+                            "use Worker(level=2).submit for MAP preparation and lifetime validation"
+                        )
                     tensor = args.tensor(i)
                     expected = 1
                     shapes, strides = tensor.shapes, tensor.strides
@@ -2190,6 +2241,15 @@ class ChipWorker:
     def retained_temp_addr(self, slot_id):
         """Retained temporary-buffer address for one slot, or 0 when unheld."""
         return int(self._impl.retained_temp_addr(int(slot_id)))
+
+    @property
+    def has_fixed_memory_windows(self) -> bool:
+        """Whether this runtime exposes platform-owned device address windows."""
+        return self._impl.has_fixed_memory_windows
+
+    def get_fixed_memory_window(self, core_id: int) -> tuple[int, int]:
+        """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
+        return self._impl.get_fixed_memory_window(core_id)
 
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""

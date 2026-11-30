@@ -25,16 +25,13 @@
 
 #include <atomic>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <string>
-#include <thread>
 #include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
+#include "aicpu_topology_probe.h"
 #include "callable.h"
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
@@ -81,6 +78,14 @@ int kernel_args_init_ffts_base_addr(KernelArgsHelper &helper);
  * - Runtime execution workflow
  */
 class DeviceRunner : public DeviceRunnerBase {
+public:
+    bool supports_caller_scope_stats() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_pmu() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_swimlane() const override { return SIMPLER_DFX != 0; }
+    bool supports_caller_args_dump() const override { return SIMPLER_DFX != 0; }
+
+private:
+    int prepare_kernel_arch_context(rtStream_t control_stream) override;
     // #2267's retention probe retires only this run's stream-pair ownership,
     // on real boundary completion and without the drain that normally
     // accompanies it, so its successor's `ensure()` is accepted while the
@@ -101,6 +106,8 @@ public:
 
     // The blocking entry point composes these operations. enqueue owns rollback
     // until the AICPU launch marker; drain takes that ownership on success.
+    int prepare_execution_streams(PreparedExecution &prepared, std::shared_ptr<const void> *lease) override;
+    int reclaim_execution_streams() override { return run_streams_.reclaim(); }
     int prepare_execution(
         Runtime &runtime, const CallConfig &config, uint32_t pipeline_slot, const NativeRunIdentity &identity,
         std::unique_ptr<PreparedExecution> *prepared
@@ -144,7 +151,6 @@ public:
      * `set_output_prefix`, `output_prefix`, and `launch_aicpu_payload` live on
      * `DeviceRunnerBase`.
      */
-    void arm_host_dep_gen_capture(bool enable) override;
     void configure_dep_gen_retention(bool enabled, std::size_t budget_bytes) override;
     bool dep_gen_retains_runs() const override;
     int admit_dep_gen_run(
@@ -164,7 +170,6 @@ public:
      * address. The register table is allocated on `mem_alloc_`; the FFTS
      * address is a query result and owns nothing.
      */
-    int fill_persistent_arch_fields(KernelArgs *args, uint64_t device_id) override;
 
     /**
      * Fill `InitArgs.l2_cache_offset` from the driver's per-device report.
@@ -317,6 +322,10 @@ private:
     // handing the device an uncommitted table would deadlock the next task on a
     // stream-sync timeout rather than fail the prepare (see host_regs.cpp).
     int ensure_aicore_reg_table(AicoreRegKind kind);
+    int ensure_aicpu_topology();
+    uint64_t c2c_ctrl_address_{0};
+    bool c2c_ctrl_address_valid_{false};
+    std::vector<simpler::a2a3::AicpuLogicalCpu> aicpu_topology_;
 
     // Release the resources this run owns, in runtime-argument, register-buffer,
     // then stream order. Collectors are not among them: their device resources
@@ -404,15 +413,11 @@ private:
      * @param device_id Device ID for host registration
      * @return 0 on success, error code on failure
      */
-    /**
-     * Build this run's collector pools, profiling flag and device KernelArgs
-     * refresh, under the execution claim.
-     *
-     * The collectors are resident and shared by every run on this runner, and a
-     * run whose core / AICPU-thread counts differ from the pools' releases and
-     * rebuilds them. Neither is safe while another run is executing against
-     * them, which is why none of it happens during preparation.
-     */
+    // Resident pools may still have device/retained-writer users. Storage
+    // construction holds the execution claim, or native_run_mu_ with no active
+    // claims during cold retention. It acquires no run bank and starts no readers.
+    int prepare_collector_storage(const Runtime &runtime, PreparedExecution &prepared) override;
+    // Bind the per-run terminal bank after storage preparation succeeds.
     int arm_collectors_for_run(const Runtime &runtime, PreparedExecution &prepared);
 
     int init_chip_swimlane(

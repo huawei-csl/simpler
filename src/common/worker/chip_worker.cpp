@@ -10,6 +10,9 @@
  */
 
 #include "chip_worker.h"
+#include "call_argument_snapshot.h"
+#include "queued_submission.h"
+#include "native_submission_state.h"
 
 #include "chip_run_lane.h"
 #include "common/host_log_binding.h"
@@ -17,7 +20,9 @@
 #include "device_execution_owners.h"
 #include "host_log.h"
 #include "pipeline_contract.h"
+#include "../platform_comm/comm_context.h"
 #include "runtime_module.h"
+#include "task_interface/ccu_module_package.h"
 #include "host/raii_scope_guard.h"
 
 #include <dlfcn.h>
@@ -336,6 +341,7 @@ void ChipWorker::init(
             module->required<DeviceReleaseCallerBuffersCtxFn>("device_release_caller_buffers_ctx");
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
         device_memory_info_fn_ = module->required<GetDeviceMemoryInfoFn>("device_memory_info_ctx");
+        get_fixed_memory_window_fn_ = module->optional<GetFixedMemoryWindowFn>("get_fixed_memory_window_ctx");
         copy_to_device_ctx_fn_ = module->required<CopyToDeviceCtxFn>("copy_to_device_ctx");
         copy_from_device_ctx_fn_ = module->required<CopyFromDeviceCtxFn>("copy_from_device_ctx");
         get_runtime_size_fn_ = module->required<GetRuntimeSizeFn>("get_runtime_size");
@@ -347,6 +353,7 @@ void ChipWorker::init(
         // nothing, and a null pointer is the refusal.
         register_callable_v2_fn_ = module->optional<SimplerRegisterCallableV2Fn>("simpler_register_callable_v2");
         run_fn_ = module->required<SimplerRunFn>("simpler_run");
+        prepare_caller_run_fn_ = module->optional<SimplerPrepareRunFn>("simpler_prepare_caller_run");
         prepare_run_fn_ = module->required<SimplerPrepareRunFn>("simpler_prepare_run");
         launch_run_fn_ = module->required<SimplerNativeRunFn>("simpler_launch_run");
         validate_execution_context_fn_ =
@@ -354,11 +361,21 @@ void ChipWorker::init(
         // Older runtime modules have neither entry; ordinary submissions need neither.
         validate_caller_stream_fn_ = module->optional<ValidateCallerStreamFn>("simpler_validate_caller_stream");
         launch_run_on_stream_fn_ = module->optional<CallerStreamLaunchFn>("simpler_launch_run_on_stream");
+        submit_run_on_stream_fn_ = module->optional<CallerStreamSubmitFn>("simpler_submit_run_on_stream");
         launch_run_joined_fn_ = module->required<SimplerJoinedLaunchFn>("simpler_launch_run_joined");
         poll_run_fn_ = module->required<SimplerNativeRunFn>("simpler_poll_run");
+        query_run_completion_fn_ = module->optional<SimplerNativeRunFn>("simpler_query_run_completion");
+        peer_cancel_fn_ = module->optional<decltype(&simpler_bind_peer_cancel)>("simpler_bind_peer_cancel");
         wait_run_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run");
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
+        // A backend without stream observation cannot accept this private owner
+        // transfer. It never falls back to ordinary strong finalization.
+        transfer_completed_run_fn_ = module->optional<SimplerNativeRunFn>("simpler_transfer_completed_kernel_run");
+        observe_framework_submissions_fn_ =
+            module->optional<ObserveFrameworkSubmissionsFn>("simpler_observe_framework_submissions");
+        acl_capture_info_fn_ = module->optional<AclCaptureInfoFn>("aclmdlRICaptureGetInfo");
+        acl_model_destroy_register_fn_ = module->optional<AclModelDestroyRegisterFn>("aclmdlRIDestroyRegisterCallback");
         // Absent on every simulated and stand-in module by construction, so a
         // null here is a fact about the backend rather than a stale build. The
         // caller reports it.
@@ -455,8 +472,18 @@ void ChipWorker::init(
         comm_get_window_size_fn_ = module->required<CommGetWindowSizeFn>("comm_get_window_size");
         comm_derive_context_fn_ = module->required<CommDeriveContextFn>("comm_derive_context");
         comm_alloc_domain_windows_fn_ = module->required<CommAllocDomainWindowsFn>("comm_alloc_domain_windows");
+        comm_alloc_host_domain_windows_fn_ =
+            module->optional<CommAllocHostDomainWindowsFn>("comm_alloc_host_domain_windows");
         comm_release_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_release_domain_windows");
         comm_abort_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_abort_domain_windows");
+        comm_register_domain_ccu_fn_ = module->optional<CommRegisterDomainCcuFn>("comm_register_domain_ccu");
+        comm_prepare_ccu_run_set_fn_ = module->optional<CommPrepareCcuRunSetFn>("comm_prepare_ccu_run_set");
+        comm_control_ccu_run_set_fn_ = module->optional<CommControlCcuRunSetFn>("comm_control_ccu_run_set");
+        comm_release_ccu_registration_fn_ =
+            module->optional<CommReleaseCcuRegistrationFn>("comm_release_ccu_registration");
+        comm_register_ccu_callable_fn_ = module->optional<CommRegisterCcuCallableFn>("comm_register_ccu_callable");
+        comm_prepare_ccu_run_fn_ = module->optional<CommPrepareCcuRunFn>("comm_prepare_ccu_run");
+        comm_control_ccu_run_fn_ = module->optional<CommControlCcuRunFn>("comm_control_ccu_run");
         comm_global_domain_prepare_fn_ = module->required<CommGlobalDomainPrepareFn>("comm_global_domain_prepare");
         comm_global_domain_import_fn_ = module->required<CommGlobalDomainImportFn>("comm_global_domain_import");
         comm_global_domain_release_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_release");
@@ -476,9 +503,12 @@ void ChipWorker::init(
         throw std::runtime_error("borrowed initialization requires native caller ordering and context validation");
     }
 
+    const auto requires_aicpu_executor = module->optional<int (*)()>("requires_aicpu_executor");
+    const bool requires_aicpu = !requires_aicpu_executor || requires_aicpu_executor() != 0;
+
     const PipelineContract *contract = get_pipeline_contract_fn();
     if (!is_valid_pipeline_contract(contract) || !has_serviceable_arena_topology(*contract) ||
-        !has_serviceable_stream_topology(*contract)) {
+        !has_serviceable_stream_topology(*contract, requires_aicpu)) {
         throw std::runtime_error("host runtime returned a PipelineContract this build cannot accept");
     }
     PipelineContract resolved_contract = *contract;
@@ -573,7 +603,12 @@ void ChipWorker::init(
     int init_rc = 0;
     std::string init_error_detail;
     try {
-        std::vector<uint8_t> aicpu_bytes = read_binary_file(aicpu_path);
+        std::vector<uint8_t> aicpu_bytes;
+        if (requires_aicpu) {
+            aicpu_bytes = read_binary_file(aicpu_path);
+        } else if (!aicpu_path.empty()) {
+            throw std::invalid_argument("runtime does not accept an AICPU binary");
+        }
         std::vector<uint8_t> aicore_bytes = read_binary_file(aicore_path);
         // dispatcher_path is empty on sim (no dispatcher) and on tests that
         // exercise _ChipWorker.init directly without a RuntimeBinaries.
@@ -706,6 +741,7 @@ void ChipWorker::init(
     }
 
     runtime_module_ = module;
+    quiesce_host_uses_fn_ = module->optional<decltype(quiesce_host_uses_fn_)>("quiesce_host_uses_ctx");
     kernel_supported_fn_ = kernel_supported_fn;
     kernel_init_fn_ = kernel_init_fn;
     kernel_prepare_callable_fn_ = kernel_prepare_callable_fn;
@@ -716,6 +752,7 @@ void ChipWorker::init(
     // of a runtime this worker is not bound to.
     pipeline_contract_ = resolved_contract;
     native_runs_closing_ = false;
+    worker_sdma_enabled_ = enable_sdma;
     initialized_ = true;
 
     run_lane_ = std::make_unique<ChipRunLane>(*this);
@@ -762,17 +799,19 @@ bool ChipWorker::teardown_report(SimplerTeardownReport *out) const {
     return true;
 }
 
-void ChipWorker::finalize() {
-    validate_execution_context();
+std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
+    if (terminal_reclamation_fenced_)
+        throw std::runtime_error("native resources are retained until terminal peer stop is confirmed");
+    if (ccu_cleanup_unconfirmed_ || unconfirmed_ccu_run_count_ != 0) require_comm_cleanup_confirmed();
     std::exception_ptr lane_error;
     if (run_lane_ != nullptr) {
-        run_lane_->stop_admission();
+        run_lane_->stop_admission_for_close();
         try {
             run_lane_->close();
         } catch (...) {
             lane_error = std::current_exception();
         }
-        comm_reclamation_unconfirmed_ |= run_lane_->poisoned();
+        comm_reclamation_unconfirmed_ |= run_lane_->poisoned() && !ccu_terminal_reclaimed_;
     }
     {
         std::unique_lock<std::mutex> lock(native_run_mu_);
@@ -786,6 +825,52 @@ void ChipWorker::finalize() {
         });
     }
     cleanup_native_runs_noexcept();
+    return lane_error;
+}
+
+bool ChipWorker::quiesce_host_uses() {
+    validate_execution_process();
+    if (!unstopped_ccu_runs_.empty()) throw std::runtime_error("CCU runs still require a confirmed stop");
+    validate_execution_context();
+    if (execution_environment_ && execution_environment_->borrowed)
+        throw std::runtime_error("Host use recovery requires an owned execution context");
+    if (host_uses_quiesced_) return unproven_native_run_count() != 0;
+    const auto lane_error = stop_and_cleanup_native_runs();
+    const size_t unproven = unproven_native_run_count();
+    if (unproven != 0) {
+        // Live communication threads cannot be retired by a device drain.
+        comm_reclamation_unconfirmed_ = true;
+        if (!comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_)
+            retain_unconfirmed_comm_cleanup();
+        require_comm_cleanup_confirmed();
+        if (device_ctx_ == nullptr || quiesce_host_uses_fn_ == nullptr)
+            throw std::runtime_error("Host use recovery has no terminal device drain entry");
+        const int rc = quiesce_host_uses_fn_(device_ctx_);
+        if (rc != 0)
+            throw std::runtime_error(
+                "Host use recovery: device last use remains unproven (" + std::to_string(rc) + ")"
+            );
+        // The device is quiescent, but the C++ carrier lifetime is unknown.
+        // Never re-enter it; the owner teardown retires its device resources.
+        (void)abandon_unproven_native_run_storage();
+    }
+    if (run_lane_ != nullptr) {
+        run_lane_->detach_after_failed_teardown(lane_error);
+        if (unproven != 0) {
+            (void)run_lane_.release();
+        } else {
+            run_lane_.reset();
+        }
+    }
+    host_uses_quiesced_ = true;
+    return unproven != 0;
+}
+
+void ChipWorker::finalize() {
+    validate_execution_process();
+    if (!unstopped_ccu_runs_.empty()) throw std::runtime_error("CCU runs still require a confirmed stop");
+    validate_execution_context();
+    auto lane_error = stop_and_cleanup_native_runs();
     const size_t unproven = unproven_native_run_count();
     if (unproven != 0) {
         // Raw storage and code remain live even if the C++ object lifetime is
@@ -806,14 +891,13 @@ void ChipWorker::finalize() {
         if (run_lane_ != nullptr) run_lane_->detach_after_failed_teardown(lane_error);
         run_lane_.reset();
     }
+    if (comm_reclamation_unconfirmed_ && (!comm_sessions_.empty() || !global_domain_ids_.empty())) {
+        // Forced device reset also tears down the SDK communication context.
+        // Live SDK receive threads can still use that context after a failed run.
+        retain_unconfirmed_comm_cleanup();
+    }
     require_comm_cleanup_confirmed();
-    if (comm_reclamation_unconfirmed_) {
-        // Carrier destruction does not prove device users stopped. Keep comm
-        // owners and their code alive, but allow the device's reset path below.
-        if ((!comm_sessions_.empty() || !global_domain_ids_.empty()) && runtime_module_ != nullptr) {
-            runtime_module_->retain_until_process_exit();
-        }
-    } else {
+    if (!comm_reclamation_unconfirmed_) {
         // Release windows while the host runtime and device context are alive.
         if (comm_global_domain_release_fn_ != nullptr) {
             for (uint64_t domain_id : global_domain_ids_) {
@@ -822,6 +906,22 @@ void ChipWorker::finalize() {
         }
         global_domain_ids_.clear();
         clear_comm_sessions();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(host_ddr_mutex_);
+        if (!host_ddr_mappings_.empty())
+            throw std::runtime_error("ChipWorker::finalize: Host DDR mappings still retained");
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(pending_storage_mu_);
+        for (auto it = pending_storage_.begin(); it != pending_storage_.end();) {
+            if (it->second(it->first, nullptr) != 0) {
+                throw std::runtime_error("ChipWorker::finalize: pending storage cleanup failed; retry close");
+            }
+            it = pending_storage_.erase(it);
+        }
     }
 
     int device_finalize_rc = 0;
@@ -860,6 +960,7 @@ void ChipWorker::finalize() {
 }
 
 void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
+    quiesce_host_uses_fn_ = nullptr;
     create_device_context_fn_ = nullptr;
     simpler_init_fn_ = nullptr;
     destroy_device_context_fn_ = nullptr;
@@ -870,6 +971,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_release_caller_buffers_ctx_fn_ = nullptr;
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
+    get_fixed_memory_window_fn_ = nullptr;
     copy_to_device_ctx_fn_ = nullptr;
     copy_from_device_ctx_fn_ = nullptr;
     get_runtime_size_fn_ = nullptr;
@@ -878,15 +980,23 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     register_callable_v2_fn_ = nullptr;
     run_fn_ = nullptr;
     prepare_run_fn_ = nullptr;
+    prepare_caller_run_fn_ = nullptr;
     launch_run_fn_ = nullptr;
     validate_execution_context_fn_ = nullptr;
     validate_caller_stream_fn_ = nullptr;
+    acl_capture_info_fn_ = nullptr;
+    acl_model_destroy_register_fn_ = nullptr;
     launch_run_on_stream_fn_ = nullptr;
+    submit_run_on_stream_fn_ = nullptr;
     launch_run_joined_fn_ = nullptr;
     poll_run_fn_ = nullptr;
+    query_run_completion_fn_ = nullptr;
+    peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
+    transfer_completed_run_fn_ = nullptr;
+    observe_framework_submissions_fn_ = nullptr;
     probe_run_retention_fn_ = nullptr;
     get_teardown_report_fn_ = nullptr;
     // Reached only past the throw a failed teardown takes, which keeps the
@@ -928,8 +1038,17 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_get_window_size_fn_ = nullptr;
     comm_derive_context_fn_ = nullptr;
     comm_alloc_domain_windows_fn_ = nullptr;
+    comm_alloc_host_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
     comm_abort_domain_windows_fn_ = nullptr;
+    comm_register_domain_ccu_fn_ = nullptr;
+    comm_prepare_ccu_run_set_fn_ = nullptr;
+    comm_control_ccu_run_set_fn_ = nullptr;
+    comm_release_ccu_registration_fn_ = nullptr;
+    ccu_run_set_dispatches_.clear();
+    comm_register_ccu_callable_fn_ = nullptr;
+    comm_prepare_ccu_run_fn_ = nullptr;
+    comm_control_ccu_run_fn_ = nullptr;
     comm_global_domain_prepare_fn_ = nullptr;
     comm_global_domain_import_fn_ = nullptr;
     comm_global_domain_release_fn_ = nullptr;
@@ -943,6 +1062,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     kernel_init_fn_ = nullptr;
     kernel_prepare_callable_fn_ = nullptr;
     kernel_launch_fn_ = nullptr;
+    callable_artifacts_.clear();
     runtime_bufs_.clear();
     runtime_module_.reset();
     pipeline_generations_.reset();
@@ -964,10 +1084,16 @@ int32_t ChipWorker::register_callable(const void *callable, size_t callable_size
     validate_execution_context();
     if (register_callable_v2_fn_ == nullptr)
         throw std::runtime_error("runtime does not support versioned callable registration");
-    int32_t id = -1;
-    const int rc = register_callable_v2_fn_(device_ctx_, callable, callable_size, &id);
-    if (rc != 0) throw std::runtime_error("callable registration failed with code " + std::to_string(rc));
-    return id;
+    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(callable, callable_size);
+    auto registration = [&] {
+        int32_t id = -1;
+        const int rc = register_callable_v2_fn_(device_ctx_, callable, callable_size, &id);
+        if (rc != 0) throw std::runtime_error("callable registration failed with code " + std::to_string(rc));
+        const auto inserted = callable_artifacts_.emplace(id, std::move(artifacts)).second;
+        if (!inserted) throw std::runtime_error("runtime returned an already registered callable ID");
+        return id;
+    };
+    return run_lane_ ? run_lane_->with_callable_addition(registration) : registration();
 }
 
 void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
@@ -978,10 +1104,21 @@ void ChipWorker::register_callable(int32_t callable_id, const void *callable) {
         throw std::runtime_error("register_callable: callable must not be null");
     }
     validate_execution_context();
-    int rc = register_callable_fn_(device_ctx_, callable_id, callable);
-    if (rc != 0) {
-        throw std::runtime_error("register_callable failed with code " + std::to_string(rc));
+    if (callable_artifacts_.count(callable_id) != 0) {
+        throw std::runtime_error(
+            "register_callable failed with code " + std::to_string(PTO_RUNTIME_ERR_INVALID_ARGUMENT) +
+            ": callable ID is already registered in the host artifact table"
+        );
     }
+    CcuCallableArtifacts artifacts = CcuCallableArtifacts::capture(*static_cast<const ChipCallable *>(callable));
+    auto registration = [&] {
+        const int rc = register_callable_fn_(device_ctx_, callable_id, callable);
+        if (rc != 0) throw std::runtime_error("register_callable failed with code " + std::to_string(rc));
+        callable_artifacts_.emplace(callable_id, std::move(artifacts));
+        return int32_t{0};
+    };
+    if (run_lane_) (void)run_lane_->with_callable_addition(registration);
+    else (void)registration();
 }
 
 void ChipWorker::run(int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config) {
@@ -997,18 +1134,14 @@ void ChipWorker::run(
     (void)run.wait_until(ChipRun::Deadline::max());
 }
 
-uint32_t ChipWorker::arena_bank_for_slot(uint32_t slot_id) const {
-    // init() rejected any contract whose three arena kinds disagree, so
-    // whichever of them the runtime declares yields the same bank.
-    const PipelineSlotLease selector{slot_id, 0, 0};
-    uint32_t arena_bank = 0;
-    for (uint32_t kind : {PTO_PIPELINE_GM_HEAP, PTO_PIPELINE_GM_SM, PTO_PIPELINE_RUNTIME_IMAGE}) {
-        const PipelineResource *resource = find_pipeline_resource(pipeline_contract_, kind);
-        if (resource == nullptr) continue;
-        arena_bank = pipeline_resource_slot(pipeline_contract_, *resource, selector);
-        break;
-    }
-    return arena_bank;
+uint32_t ChipWorker::resource_bank_for_slot(uint32_t kind, uint32_t slot_id) const {
+    const PipelineResource *resource = find_pipeline_resource(pipeline_contract_, kind);
+    if (resource == nullptr) return 0;
+    return pipeline_resource_slot(pipeline_contract_, *resource, PipelineSlotLease{slot_id, 0, 0});
+}
+
+RegionBanks ChipWorker::region_banks_for_slot(uint32_t slot_id) const {
+    return pipeline_resource_banks_for_slot(pipeline_contract_, slot_id);
 }
 
 std::vector<uint64_t> ChipWorker::runtime_buffer_addrs() const {
@@ -1064,18 +1197,18 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
     }
     return prepare_native_run_on_slot(
         callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        true, provenance
+        true, provenance, prepare_run_fn_
     );
 }
 
 ChipWorkerNativeRun ChipWorker::prepare_native_run_for_lane(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, const PipelineSlotLease &lease,
     uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state, int32_t accepted_value,
-    bool pipeline_leased, NativeRunProvenance provenance
+    bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
 ) {
     return prepare_native_run_on_slot(
         callable_id, args, config, lease.slot_id, lease.generation, run_id, dispatch_id, accepted_state, accepted_value,
-        pipeline_leased, provenance
+        pipeline_leased, provenance, prepare
     );
 }
 
@@ -1158,7 +1291,11 @@ bool ChipWorker::holds_live_comm_resources() const {
     // Unsynchronized: comm sessions, global domains and the exported-region
     // declaration are all written from the same thread that drives the run lane
     // — a child's control commands and its task frames arrive on one loop.
-    return !comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_;
+    // Task preparation registers Host mappings outside control handling. Read
+    // the native cache, including failed registrations that still own backing.
+    std::lock_guard<std::mutex> lock(host_ddr_mutex_);
+    return !comm_sessions_.empty() || !global_domain_ids_.empty() || exported_device_regions_live_ ||
+           !host_ddr_mappings_.empty();
 }
 
 void ChipWorker::configure_launch_depth(unsigned depth) {
@@ -1178,10 +1315,10 @@ void ChipWorker::configure_launch_depth(unsigned depth) {
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, const ChipStorageTaskArgs *args, const CallConfig &config, uint32_t slot_id,
     uint64_t generation, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance
+    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
 ) {
     validate_execution_process();
-    require_comm_cleanup_confirmed();
+    require_ccu_run_admission();
     try {
         config.validate();
     } catch (const std::invalid_argument &e) {
@@ -1195,14 +1332,15 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     bool allow_prepared_successor = false;
     {
         std::lock_guard<std::mutex> lk(native_run_mu_);
-        if (native_runs_closing_) throw RunPreparationRefused("native context is closing");
+        if (native_runs_closing_ || ccu_admission_closed_) throw RunPreparationRefused("native context is closing");
         if (!initialized_) throw RunPreparationRefused("ChipWorker not initialized; call init() first");
         if (slot_id >= runtime_bufs_.size())
             throw RunPreparationRefused("native-run slot is outside the runtime PipelineContract");
         for (const auto &candidate : native_runs_) {
             const NativeRunEntry &entry = *candidate.second;
             if (entry.slot_id == slot_id && entry.phase != NativeRunPhase::EMPTY &&
-                !(entry.phase == NativeRunPhase::REAPED && !entry.destruction_unknown && !entry.finalize_reserved)) {
+                !((entry.phase == NativeRunPhase::REAPED || entry.phase == NativeRunPhase::CALLER_SUBMITTED) &&
+                  !entry.destruction_unknown && !entry.finalize_reserved)) {
                 throw RunPreparationRefused("prepare_native_run slot already owns an unfinished native run");
             }
         }
@@ -1252,7 +1390,8 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                 if (candidate.first == run_epoch) continue;
                 const NativeRunEntry &entry = *candidate.second;
                 if (entry.phase == NativeRunPhase::EMPTY ||
-                    (entry.phase == NativeRunPhase::REAPED && !entry.destruction_unknown && !entry.finalize_reserved))
+                    ((entry.phase == NativeRunPhase::REAPED || entry.phase == NativeRunPhase::CALLER_SUBMITTED) &&
+                     !entry.destruction_unknown && !entry.finalize_reserved))
                     continue;
                 if (entry.slot_id == slot_id) {
                     throw RunPreparationRefused(
@@ -1261,8 +1400,10 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
                     );
                 }
                 ++occupied;
-                if (!allow_prepared_successor || !entry.permits_prepared_successor ||
-                    (entry.phase != NativeRunPhase::LAUNCHED && entry.phase != NativeRunPhase::REAPED)) {
+                const bool eager_peer =
+                    allow_prepared_successor && entry.permits_prepared_successor &&
+                    (entry.phase == NativeRunPhase::LAUNCHED || entry.phase == NativeRunPhase::REAPED);
+                if (!eager_peer) {
                     throw RunPreparationRefused(
                         "prepare_native_run requires an active predecessor before staging a successor " +
                         format_native_run_identity(run_identity)
@@ -1281,11 +1422,24 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
             }
             native_runs_.at(run_epoch)->permits_prepared_successor = allow_prepared_successor;
         }
-        const NativeRunDescriptor descriptor{
-            slot_id,        arena_bank_for_slot(slot_id), run_id,    generation, dispatch_id, run_epoch, accepted_state,
-            accepted_value, launch_depth_ > 1 ? 1u : 0u,  provenance
-        };
-        rc = prepare_run_fn_(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
+        uint64_t ccu_workspace = 0;
+        {
+            std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+            const auto prepared = prepared_ccu_workspaces_.find(dispatch_id);
+            if (prepared != prepared_ccu_workspaces_.end()) ccu_workspace = prepared->second;
+        }
+        const NativeRunDescriptor descriptor{slot_id,
+                                             region_banks_for_slot(slot_id).image,
+                                             run_id,
+                                             generation,
+                                             dispatch_id,
+                                             run_epoch,
+                                             accepted_state,
+                                             accepted_value,
+                                             launch_depth_ > 1 ? 1u : 0u,
+                                             provenance,
+                                             ccu_workspace};
+        rc = prepare(device_ctx_, run_storage, callable_id, args, &config, &descriptor);
     } catch (...) {
         drop_preparing_native_run(run_epoch);
         throw;
@@ -1347,18 +1501,99 @@ ChipRun ChipWorker::submit_chip_run(
 
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
-    return run_lane_->submit(callable_id, args, config, accepted_state, accepted_value, caller_stream);
+    return run_lane_->submit(
+        callable_id, args, config, accepted_state, accepted_value, caller_stream, prepared_out,
+        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane
+    );
+}
+
+void ChipWorker::submit_caller_owned_run(
+    int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, void *caller_stream, ChipRun &out
+) {
+    if (out.run_) throw std::logic_error("caller-owned submission requires an empty output handle");
+    if (!run_lane_ || !prepare_caller_run_fn_ || !submit_run_on_stream_fn_ || !execution_environment_ ||
+        !execution_environment_->borrowed)
+        throw UnsupportedRuntimeOperation("caller-owned submissions require a borrowed Kernel runtime");
+    (void)run_lane_->submit(callable_id, args, config, nullptr, 0, caller_stream, &out, ChipRunOwner::Caller);
+}
+
+void ChipWorker::submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream) {
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const auto lease = acquire_native_run_op(run, NativeRunOp::Launch, &storage, nullptr, &held);
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "submit_native_run_to_caller");
+    validate_execution_context();
+    const int rc = submit_run_on_stream_fn_(device_ctx_, storage, caller_stream);
+    if (rc != 0) throw std::runtime_error("caller-stream submission failed with code " + std::to_string(rc));
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    native_runs_.at(run.run_epoch)->phase = NativeRunPhase::CALLER_SUBMITTED;
+}
+
+std::shared_ptr<NativeSubmissionState> ChipWorker::prepare_chip_submission(
+    int32_t callable_id, const CallArgumentSnapshot &values, const CallConfig &config, void *caller_stream
+) {
+    validate_execution_context();
+    if (caller_stream == nullptr) throw RunPreparationRefused("native submission requires a caller stream");
+    config.validate();
+    const auto &args = values.args();
+    bool framework_eligible = execution_environment_ && execution_environment_->borrowed && !config.diagnostics_any() &&
+                              transfer_completed_run_fn_ != nullptr && observe_framework_submissions_fn_ != nullptr;
+    for (int i = 0; framework_eligible && i < args.tensor_count(); ++i)
+        framework_eligible =
+            args.tensor(i).address_space == AddressSpace::DEVICE && args.tensor(i).transfer == TensorTransfer::NONE;
+    return std::make_shared<NativeSubmissionState>(
+        *this, weak_from_this().lock(), callable_id, values, config, caller_stream, framework_eligible
+    );
 }
 
 void ChipWorker::stop_chip_run_lane_admission() noexcept {
     if (run_lane_ != nullptr) run_lane_->stop_admission();
 }
 
-void ChipWorker::close_chip_run_lane() {
-    if (run_lane_ != nullptr) run_lane_->close();
+void ChipWorker::fence_chip_run_lane() noexcept {
+    if (ccu_terminal_finished_) return;
+    fence_chip_run_lane_impl(true);
+}
+
+void ChipWorker::fence_chip_run_lane_impl(bool require_peer_barrier) noexcept {
+    ccu_terminal_peer_barrier_required_ |= require_peer_barrier;
+    ccu_admission_closed_ = true;
+    terminal_reclamation_fenced_ = true;
+    if (run_lane_ != nullptr) run_lane_->fence_admission();
+}
+
+void ChipWorker::release_standalone_ccu_fence() noexcept {
+    if (ccu_terminal_peer_barrier_required_ || !communication_cleanup_confirmed() || !unstopped_ccu_runs_.empty())
+        return;
+    terminal_reclamation_fenced_ = false;
+    if (run_lane_ != nullptr) run_lane_->release_terminal_fence();
+}
+
+std::pair<int, bool> ChipWorker::observe_framework_submissions() {
+    if (!run_lane_ || observe_framework_submissions_fn_ == nullptr)
+        throw UnsupportedRuntimeOperation("runtime has no framework observation owner");
+    return run_lane_->observe_framework_submissions();
+}
+
+bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *context_destroyed) {
+    if (context_destroyed != nullptr) *context_destroyed = false;
+    validate_execution_process();
+    if (transfer_completed_run_fn_ == nullptr)
+        throw UnsupportedRuntimeOperation("runtime has no framework transfer operation");
+    const auto outcome = finalize_native_run_epoch(run.run_epoch, &run, FinalizeMode::FrameworkTransfer, false);
+    if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
+    if (outcome.fault == FinalizeFault::Reserved) return false;
+    if (outcome.captured) std::rethrow_exception(outcome.captured);
+    if (outcome.fault != FinalizeFault::None)
+        throw std::runtime_error("framework native transfer failed with code " + std::to_string(outcome.rc));
+    return true;
+}
+
+void ChipWorker::close_chip_run_lane(bool report_run_error) {
+    if (run_lane_ != nullptr) run_lane_->close(report_run_error);
 }
 
 void ChipWorker::validate_execution_process() const {
@@ -1427,6 +1662,7 @@ ChipWorker::RunStorageTag ChipWorker::read_run_storage_tag(const void *storage) 
 
 bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase) {
     switch (op) {
+    case NativeRunOp::BindPeerCancel:
     case NativeRunOp::Launch:
         return phase == NativeRunPhase::PREPARED;
     case NativeRunOp::Poll:
@@ -1434,8 +1670,9 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
     case NativeRunOp::Wait:
         return phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED;
     case NativeRunOp::Finalize:
+    case NativeRunOp::QueryCompletion:
         return phase == NativeRunPhase::PREPARED || phase == NativeRunPhase::LAUNCHED ||
-               phase == NativeRunPhase::REAPED;
+               phase == NativeRunPhase::REAPED || phase == NativeRunPhase::CALLER_SUBMITTED;
     case NativeRunOp::Probe:
         return phase == NativeRunPhase::LAUNCHED;
     case NativeRunOp::Predecessor:
@@ -1451,7 +1688,9 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
 
 ChipWorker::NativeRunLease
 ChipWorker::inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunOp op, NativeRunEntry **entry_out) {
-    if (native_runs_closing_) return NativeRunLease::Reserved;
+    if (((native_runs_closing_ || terminal_reclamation_fenced_) && op != NativeRunOp::QueryCompletion) ||
+        (ccu_admission_closed_ && (op == NativeRunOp::Launch || op == NativeRunOp::ProbeSuccessor)))
+        return NativeRunLease::Reserved;
     const auto it = native_runs_.find(run.run_epoch);
     if (it == native_runs_.end()) return NativeRunLease::Absent;
     NativeRunEntry &entry = *it->second;
@@ -1594,14 +1833,20 @@ void ChipWorker::note_native_run_wait(uint64_t run_epoch, void *storage, int rc)
 
 ChipWorker::NativeLaunch ChipWorker::launch_native_run(const ChipWorkerNativeRun &run, void *caller_stream) {
     validate_execution_process();
-    require_comm_cleanup_confirmed();
+    require_ccu_run_admission();
     void *storage = nullptr;
     NativeRunOpLease held;
     const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::Launch, &storage, nullptr, &held);
     if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "launch_native_run");
     validate_execution_context();
-    if (caller_stream != nullptr) validate_caller_stream(caller_stream);
 
+    bool prior_launch_attempted;
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        auto &entry = *native_runs_.at(run.run_epoch);
+        prior_launch_attempted = entry.launch_attempted;
+        entry.launch_attempted = true;
+    }
     int rc = 0;
     std::exception_ptr failure;
     try {
@@ -1617,6 +1862,10 @@ ChipWorker::NativeLaunch ChipWorker::launch_native_run(const ChipWorkerNativeRun
         // Not a failure and not a device event: the backend admitted nothing
         // and submitted nothing, so there is no probe to take and no launch to
         // note. The run keeps its phase and is offered again when credit moves.
+        {
+            std::lock_guard<std::mutex> lock(native_run_mu_);
+            native_runs_.at(run.run_epoch)->launch_attempted = prior_launch_attempted;
+        }
         return NativeLaunch::DiagnosticCreditFull;
     }
     if (failure == nullptr && rc != 0) {
@@ -1648,7 +1897,7 @@ bool ChipWorker::launch_native_run_joined(
     const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &predecessor, void *caller_stream
 ) {
     validate_execution_process();
-    require_comm_cleanup_confirmed();
+    require_ccu_run_admission();
     if (run.slot_id == predecessor.slot_id) {
         throw std::runtime_error("a native run cannot be ordered behind its own pipeline slot");
     }
@@ -1670,6 +1919,13 @@ bool ChipWorker::launch_native_run_joined(
     validate_execution_context();
     if (!supports_joined_native_launch()) return false;
 
+    bool prior_launch_attempted;
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        auto &entry = *native_runs_.at(run.run_epoch);
+        prior_launch_attempted = entry.launch_attempted;
+        entry.launch_attempted = true;
+    }
     int rc = 0;
     bool declined = false;
     std::exception_ptr failure;
@@ -1692,6 +1948,10 @@ bool ChipWorker::launch_native_run_joined(
         // submitted nothing, either because it cannot order the two at all or
         // because an owner's capacity is held by a run ahead. Both leave the
         // run prepared, and the caller re-offers it rather than failing it.
+        {
+            std::lock_guard<std::mutex> lock(native_run_mu_);
+            native_runs_.at(run.run_epoch)->launch_attempted = prior_launch_attempted;
+        }
         declined = true;
     } else if (failure == nullptr && rc != 0) {
         int poll_rc = 0;
@@ -1714,6 +1974,19 @@ bool ChipWorker::launch_native_run_joined(
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     return !declined;
+}
+
+void ChipWorker::bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request) {
+    validate_execution_process();
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::BindPeerCancel, &storage, nullptr, &held);
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "bind_peer_cancel");
+    validate_execution_context();
+    const int rc =
+        peer_cancel_fn_ == nullptr ? PTO_RUNTIME_ERR_UNSUPPORTED : peer_cancel_fn_(device_ctx_, storage, request);
+    if (rc != 0 && rc != PTO_RUNTIME_ERR_UNSUPPORTED)
+        throw std::runtime_error("bind_peer_cancel failed with code " + std::to_string(rc));
 }
 
 bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) {
@@ -1858,6 +2131,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs
 ) noexcept {
     const bool teardown = mode == FinalizeMode::Teardown;
+    const bool transfer = mode == FinalizeMode::FrameworkTransfer;
     NativeRunFinalizeOutcome outcome;
     void *storage = nullptr;
     size_t storage_bytes = 0;
@@ -1865,6 +2139,10 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     try {
         std::unique_lock<std::mutex> lk(native_run_mu_);
         const auto found = native_runs_.find(run_epoch);
+        if (terminal_reclamation_fenced_) {
+            outcome.fault = FinalizeFault::Reserved;
+            return outcome;
+        }
         if ((!teardown && native_runs_closing_) || found == native_runs_.end() || found->second->destruction_unknown ||
             (token != nullptr &&
              (found->second->lease_generation != token->generation || found->second->slot_id != token->slot_id)) ||
@@ -1878,6 +2156,10 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
         // that already ran and discard its error.
         if (found->second->finalize_reserved) {
             if (!teardown) outcome.fault = FinalizeFault::Reserved;
+            return outcome;
+        }
+        if (transfer && found->second->ops_in_flight != 0) {
+            outcome.fault = FinalizeFault::Reserved;
             return outcome;
         }
         found->second->finalize_reserved = true;
@@ -1932,7 +2214,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
         clear_finalize_reservation_noexcept(run_epoch);
         return outcome;
     }
-    const bool needs_wait = !result_observed &&
+    const bool needs_wait = !transfer && !result_observed &&
                             (phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED) &&
                             wait_run_fn_ != nullptr;
 
@@ -1964,8 +2246,11 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     if (outcome.captured == nullptr) {
         entered_finalize = true;
         try {
-            finalize_rc =
-                finalize_run_fn_(device_ctx_, storage, deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0);
+            finalize_rc = transfer ?
+                              transfer_completed_run_fn_(device_ctx_, storage) :
+                              finalize_run_fn_(
+                                  device_ctx_, storage, deliver_outputs && (!persisted || persisted_rc == 0) ? 1 : 0
+                              );
         } catch (...) {
             outcome.captured = std::current_exception();
         }
@@ -2067,6 +2352,10 @@ RunRetentionProbeReport ChipWorker::probe_run_retention(
     }
 
     RunRetentionProbeReport report{};
+    if (want_successor) {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        native_runs_.at(successor.run_epoch)->launch_attempted = true;
+    }
     const int rc =
         probe_run_retention_fn_(device_ctx_, storage, want_successor ? successor_storage : nullptr, &config, &report);
     if (rc != 0) {
@@ -2076,19 +2365,22 @@ RunRetentionProbeReport ChipWorker::probe_run_retention(
         );
     }
     if (want_successor) {
-        // The fixture drained the successor, so it is where an ordinary wait
-        // would have left it. The predecessor stays LAUNCHED on purpose: its
-        // drain, copy-back and DFX teardown are the production path, and
-        // finalize reaches all three from that phase.
-        note_native_run_completion(
-            successor.run_epoch,
-            report.successor_launch_rc != 0 ? report.successor_launch_rc : report.successor_drain_rc
-        );
+        const int successor_rc =
+            report.successor_launch_rc != 0 ? report.successor_launch_rc : report.successor_drain_rc;
+        if (successor_rc == 0) {
+            note_native_run_completion(successor.run_epoch, 0);
+        } else {
+            // The probe delivered a verdict, but a partial launch or failed drain
+            // still requires separate evidence of physical completion.
+            note_native_run_launched(successor.run_epoch);
+            note_native_run_result(successor.run_epoch, successor_rc);
+        }
     }
     return report;
 }
 
 void ChipWorker::cleanup_native_runs_noexcept() noexcept {
+    if (terminal_reclamation_fenced_) return;
     if (device_ctx_ == nullptr || finalize_run_fn_ == nullptr) {
         return;
     }
@@ -2177,6 +2469,7 @@ void ChipWorker::unregister_callable(int32_t callable_id) {
     if (rc != 0) {
         throw std::runtime_error("unregister_callable failed with code " + std::to_string(rc));
     }
+    callable_artifacts_.erase(callable_id);
 }
 
 size_t ChipWorker::aicpu_dlopen_count() const {
@@ -2220,6 +2513,19 @@ DeviceMemoryInfo ChipWorker::device_memory_info() const {
         throw std::runtime_error("device_memory_info failed with code " + std::to_string(rc));
     }
     return info;
+}
+
+std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_id) const {
+    if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
+    validate_execution_context();
+    if (!has_fixed_memory_windows()) throw UnsupportedRuntimeOperation("platform has no fixed memory windows");
+    uint64_t base = 0, bytes = 0;
+    const int rc = get_fixed_memory_window_fn_(device_ctx_, core_id, &base, &bytes);
+    if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) throw UnsupportedRuntimeOperation("device has no global memory window");
+    if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) throw std::invalid_argument("invalid memory window core ID");
+    if (rc != 0 || bytes == 0)
+        throw std::runtime_error("get_fixed_memory_window failed with code " + std::to_string(rc));
+    return {base, bytes};
 }
 
 size_t ChipWorker::host_dlopen_count() const {
@@ -2362,6 +2668,14 @@ void ChipWorker::clear_comm_sessions() {
     comm_sessions_.clear();
     comm_session_index_.clear();
     base_comm_handle_ = 0;
+    std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+    prepared_ccu_workspaces_.clear();
+    ccu_preparation_keys_.clear();
+}
+
+void ChipWorker::retain_unconfirmed_ccu_cleanup() noexcept {
+    ccu_cleanup_unconfirmed_ = true;
+    fence_chip_run_lane_impl(false);
 }
 
 void ChipWorker::retain_unconfirmed_comm_cleanup() noexcept {
@@ -2378,7 +2692,7 @@ void ChipWorker::retain_unconfirmed_comm_stream(void *stream) {
 }
 
 void ChipWorker::require_comm_cleanup_confirmed() const {
-    if (comm_cleanup_unconfirmed_) {
+    if (!communication_cleanup_confirmed()) {
         throw std::runtime_error(
             "communication cleanup is unconfirmed; keeping communication owners, streams, device context and host "
             "runtime"
@@ -2386,12 +2700,110 @@ void ChipWorker::require_comm_cleanup_confirmed() const {
     }
 }
 
+void ChipWorker::require_ccu_run_admission() const {
+    if (ccu_admission_closed_) throw std::runtime_error("CCU failure permanently closed run admission");
+    require_comm_cleanup_confirmed();
+}
+
+void ChipWorker::require_native_ccu_producers_stopped() const {
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    for (const auto &item : native_runs_) {
+        const auto &entry = *item.second;
+        const bool never_launched = entry.phase == NativeRunPhase::PREPARED && !entry.launch_attempted;
+        if (entry.ops_in_flight != 0 || entry.finalize_reserved || entry.destruction_unknown ||
+            (!entry.producer_stop_confirmed && entry.phase != NativeRunPhase::REAPED && !never_launched)) {
+            throw std::runtime_error("CCU terminal stop requires confirmed native producer completion");
+        }
+    }
+}
+
+void ChipWorker::observe_native_ccu_producers() {
+    std::vector<ChipWorkerNativeRun> pending;
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        for (const auto &item : native_runs_) {
+            const auto &entry = *item.second;
+            if (entry.producer_stop_confirmed || entry.phase == NativeRunPhase::REAPED ||
+                (entry.phase == NativeRunPhase::PREPARED && !entry.launch_attempted))
+                continue;
+            // An unknown destructor outcome can never be made safe by reading
+            // through the old carrier again, even after device completion.
+            if (entry.destruction_unknown) continue;
+            pending.push_back({entry.slot_id, entry.lease_generation, item.first, 0, 0});
+        }
+    }
+    if (query_run_completion_fn_ == nullptr) return;
+    for (const auto &run : pending) {
+        void *storage = nullptr;
+        NativeRunOpLease held;
+        const auto lease = acquire_native_run_op(run, NativeRunOp::QueryCompletion, &storage, nullptr, &held);
+        if (lease != NativeRunLease::Acquired) continue;
+        int rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
+        try {
+            rc = query_run_completion_fn_(device_ctx_, storage);
+        } catch (...) {
+            // A query failure supplies no evidence and must not displace the
+            // original run error. Every other producer is still observed.
+        }
+        if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) continue;
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        native_runs_.at(run.run_epoch)->producer_stop_confirmed = true;
+    }
+}
+
 void ChipWorker::require_comm_reclamation_safe() const {
     require_comm_cleanup_confirmed();
-    if (comm_reclamation_unconfirmed_ || (run_lane_ != nullptr && run_lane_->poisoned()) ||
+    if (terminal_reclamation_fenced_ || comm_reclamation_unconfirmed_ ||
+        (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_) ||
         unproven_native_run_count() != 0) {
         throw std::runtime_error("communication resource reclamation is unconfirmed");
     }
+}
+
+bool ChipWorker::host_ddr_mapping_supported() const noexcept {
+    return runtime_module_ != nullptr && runtime_module_->optional<void *>("host_ddr_map_ctx") != nullptr &&
+           runtime_module_->optional<void *>("host_ddr_unmap_ctx") != nullptr;
+}
+
+uint64_t ChipWorker::map_host_ddr(uint64_t host, uint64_t bytes) {
+    if (!initialized_ || !host_ddr_mapping_supported())
+        throw std::runtime_error("Host mapping requires an initialized onboard runtime with Host mapping support");
+    if (!host || !bytes || host > UINT64_MAX - bytes)
+        throw std::invalid_argument("Host mapping requires a nonempty address range");
+    validate_execution_context();
+    std::lock_guard<std::mutex> lock(host_ddr_mutex_);
+    auto [it, inserted] = host_ddr_mappings_.try_emplace(host, HostDdrMapping{bytes});
+    if (!inserted) {
+        if (!it->second.closing && it->second.bytes == bytes && it->second.mapped) return it->second.mapped;
+        throw std::runtime_error("Host mapping already exists or awaits failed-initialization cleanup");
+    }
+    using Map = int (*)(DeviceContextHandle, int, uint64_t, uint64_t, uint64_t *, unsigned *);
+    auto map = runtime_module_->required<Map>("host_ddr_map_ctx");
+    const int rc = map(device_ctx_, device_id_, host, bytes, &it->second.mapped, &it->second.registered);
+    if (rc != 0) {
+        it->second.closing = true;
+        if (!it->second.registered) host_ddr_mappings_.erase(it);
+        if (rc == SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED)
+            throw std::runtime_error("Host DDR registered but restoring the caller context failed");
+        throw std::runtime_error("Host DDR mapping failed: " + std::to_string(rc));
+    }
+    return it->second.mapped;
+}
+
+void ChipWorker::unmap_host_ddr(uint64_t host) {
+    std::lock_guard<std::mutex> lock(host_ddr_mutex_);
+    auto it = host_ddr_mappings_.find(host);
+    if (it == host_ddr_mappings_.end()) return;
+    validate_execution_context();
+    it->second.closing = true;
+    using Unmap = int (*)(DeviceContextHandle, int, uint64_t);
+    const int rc = runtime_module_->required<Unmap>("host_ddr_unmap_ctx")(device_ctx_, device_id_, host);
+    if (rc == SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED) {
+        host_ddr_mappings_.erase(it);
+        throw std::runtime_error("Host DDR unregistered but restoring the caller context failed");
+    }
+    if (rc != 0) throw std::runtime_error("Host DDR unmapping failed: " + std::to_string(rc));
+    host_ddr_mappings_.erase(it);
 }
 
 uint64_t ChipWorker::malloc(size_t size) {
@@ -2399,11 +2811,46 @@ uint64_t ChipWorker::malloc(size_t size) {
         throw std::runtime_error("ChipWorker not initialized; call init() first");
     }
     validate_execution_context();
+    if (has_fixed_memory_windows())
+        throw UnsupportedRuntimeOperation("fixed-memory platform: use get_base_addr() instead of malloc()");
     void *ptr = device_malloc_ctx_fn_(device_ctx_, size);
     if (ptr == nullptr) {
         throw std::runtime_error("malloc failed");
     }
     return reinterpret_cast<uint64_t>(ptr);
+}
+
+void ChipWorker::adopt_shared_buffer(
+    uint64_t base, size_t logical_bytes, size_t physical_bytes, CallerStorageReleaseFn release_storage, void *storage
+) {
+    if (!supports_shareable_storage()) {
+        throw std::runtime_error("shared allocation adoption requires an initialized onboard program owner");
+    }
+    validate_execution_context();
+    std::lock_guard<std::mutex> lock(pending_storage_mu_);
+    auto adopt = runtime_module_->required<decltype(&device_adopt_caller_buffer_ctx)>("device_adopt_caller_buffer_ctx");
+    const int status =
+        adopt(device_ctx_, reinterpret_cast<void *>(base), logical_bytes, physical_bytes, release_storage, storage);
+    if (status != 0) {
+        throw std::runtime_error("shared allocation adoption failed with status " + std::to_string(status));
+    }
+    pending_storage_.erase(storage);
+}
+
+void ChipWorker::retain_pending_storage(CallerStorageReleaseFn release_storage, void *storage) {
+    std::lock_guard<std::mutex> lock(pending_storage_mu_);
+    pending_storage_.emplace(storage, release_storage);
+}
+
+void ChipWorker::release_pending_storage(void *storage) {
+    std::lock_guard<std::mutex> lock(pending_storage_mu_);
+    auto found = pending_storage_.find(storage);
+    if (found == pending_storage_.end()) return;
+    const int rc = found->second(storage, nullptr);
+    if (rc != 0) {
+        throw std::runtime_error("pending storage cleanup failed with status " + std::to_string(rc));
+    }
+    pending_storage_.erase(found);
 }
 
 void ChipWorker::free(uint64_t ptr) {
@@ -2557,7 +3004,8 @@ uint64_t ChipWorker::comm_derive_context(
 
 std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
-    size_t window_size, uint32_t workspace_mask, uint64_t *ownership_flag
+    size_t window_size, uint32_t workspace_mask, uint64_t *ownership_flag, const std::string &host_shm_name,
+    const CommWorkspaceConfig *workspace_config
 ) {
     require_comm_cleanup_confirmed();
     if (comm_alloc_domain_windows_fn_ == nullptr) {
@@ -2575,18 +3023,38 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t device_ctx = 0;
     uint64_t local_window_base = 0;
     size_t actual_window_size = 0;
-    int rc = comm_alloc_domain_windows_fn_(
-        reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
-        window_size, workspace_mask, &device_ctx, &local_window_base, &actual_window_size
-    );
-    if (ownership_flag != nullptr &&
-        (rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED)) {
-        __atomic_store_n(ownership_flag, uint64_t{1}, __ATOMIC_RELEASE);
+    if (!host_shm_name.empty() && comm_alloc_host_domain_windows_fn_ == nullptr) {
+        throw std::runtime_error("Host-source communication domains are not supported by this runtime");
+    }
+    constexpr uint32_t kSdmaWorkspace = comm_workspace_bit(CommWorkspaceKind::SDMA);
+    if (!host_shm_name.empty() && (workspace_mask & kSdmaWorkspace) != 0 && !worker_sdma_enabled_) {
+        throw std::runtime_error("Host-domain SDMA requires an SDMA-enabled Worker");
+    }
+    const int rc =
+        host_shm_name.empty() ?
+            comm_alloc_domain_windows_fn_(
+                reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
+                window_size, workspace_mask, &device_ctx, &local_window_base, &actual_window_size, workspace_config
+            ) :
+            comm_alloc_host_domain_windows_fn_(
+                reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
+                window_size, workspace_mask, host_shm_name.c_str(), &device_ctx, &local_window_base,
+                &actual_window_size, workspace_config
+            );
+    if (ownership_flag != nullptr) {
+        const uint64_t ownership =
+            rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED ?
+                COMM_DOMAIN_OWNED :
+                COMM_DOMAIN_REJECTED;
+        __atomic_store_n(ownership_flag, ownership, __ATOMIC_RELEASE);
     }
     if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (rc != 0) {
         const char *reason = "domain allocation failed";
         switch (rc) {
+        case COMM_DOMAIN_ADMISSION_STOPPED:
+            reason = "communication domain admission stopped after an earlier failure";
+            break;
         case COMM_INITIALIZATION_ABORT_REQUIRED:
             reason = "initialization failed with retained resources; join all allocation requests before local abort; "
                      "check host logs";
@@ -2598,7 +3066,7 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
             reason = "requested communication workspace combination is unsupported by this runtime";
             break;
         case COMM_DOMAIN_URMA_CONFIG_INVALID:
-            reason = "URMA requires ranks in dense prefix order and a valid communication window";
+            reason = "invalid URMA domain rank mapping or communication window; check host logs";
             break;
         case COMM_DOMAIN_URMA_INIT_FAILED:
             reason = "URMA workspace initialization failed; check device/HCCL resources and host logs";
@@ -2615,6 +3083,241 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         throw std::runtime_error("comm_alloc_domain_windows returned null device_ctx / local_window_base");
     }
     return {device_ctx, local_window_base, actual_window_size};
+}
+
+uint64_t ChipWorker::register_ccu_callable(
+    uint64_t comm_handle, uint64_t collective_id, int32_t callable_id, const std::vector<uint32_t> &rank_ids,
+    uint32_t domain_rank, const simpler::ccu::ExpectedBuildIdentity &expected_identity, uint32_t workspace_mask,
+    uint64_t allocation_id, uint32_t ccu_id
+) {
+    require_ccu_run_admission();
+    validate_execution_context();
+    if (comm_register_ccu_callable_fn_ == nullptr)
+        throw std::runtime_error("this runtime does not support native CCU registration");
+    const auto found = callable_artifacts_.find(callable_id);
+    if (found == callable_artifacts_.end()) throw std::runtime_error("CCU callable ID is not registered");
+    if (found->second.ccu_modules.empty()) throw std::runtime_error("callable has no native CCU modules");
+    const auto package = pack_ccu_modules(found->second.ccu_modules);
+    uint64_t registration_id = 0;
+    if (ccu_id != UINT32_MAX && !comm_register_domain_ccu_fn_)
+        throw std::runtime_error("runtime has no domain CCU registration backend");
+    const int rc =
+        ccu_id != UINT32_MAX ?
+            comm_register_domain_ccu_fn_(
+                reinterpret_cast<void *>(comm_handle), allocation_id, collective_id, ccu_id, package.data(),
+                package.size(), expected_identity.sdk.data(), expected_identity.pto_isa.data(), &registration_id
+            ) :
+            comm_register_ccu_callable_fn_(
+                reinterpret_cast<void *>(comm_handle), workspace_mask, collective_id, rank_ids.data(), rank_ids.size(),
+                domain_rank, package.data(), package.size(), expected_identity.sdk.data(),
+                expected_identity.pto_isa.data(), &registration_id
+            );
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_ccu_cleanup();
+    if (rc != 0 || registration_id == 0)
+        throw std::runtime_error("native CCU registration failed with code " + std::to_string(rc));
+    return registration_id;
+}
+
+uint64_t ChipWorker::prepare_ccu_run_set(
+    uint64_t comm_handle, const std::vector<uint64_t> &registrations, uint64_t generation, uint64_t dispatch_id
+) {
+    require_ccu_run_admission();
+    validate_execution_context();
+    if (!comm_prepare_ccu_run_set_fn_) throw std::runtime_error("runtime has no CCU run-set backend");
+    uint64_t id{}, workspace{};
+    const int rc = comm_prepare_ccu_run_set_fn_(
+        reinterpret_cast<void *>(comm_handle), registrations.data(), registrations.size(), generation, &id, &workspace
+    );
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_ccu_cleanup();
+    if (rc != 0 || id == 0 || workspace == 0)
+        throw std::runtime_error("CCU run-set preparation failed: " + std::to_string(rc));
+    std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+    prepared_ccu_workspaces_[dispatch_id] = workspace;
+    ccu_run_set_dispatches_[{comm_handle, id}] = dispatch_id;
+    return id;
+}
+
+int ChipWorker::control_ccu_run_set(uint64_t comm_handle, uint64_t id, uint32_t operation) {
+    validate_execution_process();
+    const auto identity = std::make_tuple(comm_handle, id, UINT64_MAX);
+    if (operation == 4) {
+        fence_chip_run_lane_impl(false);
+        unconfirmed_ccu_runs_.insert(identity);
+        unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        observe_native_ccu_producers();
+        require_native_ccu_producers_stopped();
+    }
+    validate_execution_context();
+    if (!comm_control_ccu_run_set_fn_) throw std::runtime_error("runtime has no CCU run-set backend");
+    if (operation == 1) require_ccu_run_admission();
+    const int rc = comm_control_ccu_run_set_fn_(reinterpret_cast<void *>(comm_handle), id, operation);
+    if (operation == 1 && (rc == 0 || rc == COMM_RECLAMATION_UNCONFIRMED)) unstopped_ccu_runs_.insert(identity);
+    if ((operation == 3 || operation == 4 || operation == 9) && rc == 0) unstopped_ccu_runs_.erase(identity);
+    if (operation == 4 && rc == 0) {
+        unconfirmed_ccu_runs_.erase(identity);
+        unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        release_standalone_ccu_fence();
+    }
+    if (operation == 7 && rc == 0) {
+        std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+        const auto found = ccu_run_set_dispatches_.find({comm_handle, id});
+        if (found != ccu_run_set_dispatches_.end()) {
+            prepared_ccu_workspaces_.erase(found->second);
+            ccu_run_set_dispatches_.erase(found);
+        }
+    }
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) {
+        fence_chip_run_lane_impl(false);
+        if (operation == 4 || operation == 7) retain_unconfirmed_ccu_cleanup();
+        else {
+            unconfirmed_ccu_runs_.insert(identity);
+            unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        }
+    }
+    if (rc < 0) throw std::runtime_error("CCU run-set control failed: " + std::to_string(rc));
+    return rc;
+}
+
+void ChipWorker::release_ccu_registration(uint64_t comm_handle, uint64_t id) {
+    require_comm_cleanup_confirmed();
+    validate_execution_context();
+    if (!comm_release_ccu_registration_fn_) throw std::runtime_error("runtime has no CCU release backend");
+    const int rc = comm_release_ccu_registration_fn_(reinterpret_cast<void *>(comm_handle), id);
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_ccu_cleanup();
+    if (rc != 0) throw std::runtime_error("CCU registration release failed: " + std::to_string(rc));
+}
+
+uint64_t ChipWorker::prepare_ccu_run(
+    uint64_t comm_handle, uint64_t registration_id, uint64_t generation, uint64_t dispatch_id, uint64_t allocation_id
+) {
+    require_ccu_run_admission();
+    validate_execution_context();
+    if (!comm_prepare_ccu_run_fn_) throw std::runtime_error("runtime has no CCU preparation backend");
+    uint64_t workspace{};
+    const int rc = comm_prepare_ccu_run_fn_(
+        reinterpret_cast<void *>(comm_handle), registration_id, generation, allocation_id, &workspace
+    );
+    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_ccu_cleanup();
+    if (rc != 0 || workspace == 0)
+        throw std::runtime_error("CCU run preparation failed with code " + std::to_string(rc));
+    std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+    prepared_ccu_workspaces_[dispatch_id] = workspace;
+    ccu_preparation_keys_[std::make_tuple(comm_handle, registration_id, generation)] = dispatch_id;
+    return workspace;
+}
+
+int ChipWorker::control_ccu_run(uint64_t comm_handle, uint64_t allocation_id, uint32_t operation, uint64_t generation) {
+    validate_execution_process();
+    const auto identity = std::make_tuple(comm_handle, allocation_id, generation);
+    if (operation == 4) {
+        fence_chip_run_lane_impl(false);
+        unconfirmed_ccu_runs_.insert(identity);
+        unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        observe_native_ccu_producers();
+        require_native_ccu_producers_stopped();
+    }
+    validate_execution_context();
+    if (!comm_control_ccu_run_fn_) throw std::runtime_error("runtime has no CCU run backend");
+    if (operation == 1) {
+        require_ccu_run_admission();
+        // Begin may partially launch before returning an error.
+    }
+    const int result =
+        comm_control_ccu_run_fn_(reinterpret_cast<void *>(comm_handle), allocation_id, operation, generation);
+    if (operation == 1 && (result == 0 || result == COMM_RECLAMATION_UNCONFIRMED)) unstopped_ccu_runs_.insert(identity);
+    if ((operation == 3 || operation == 4 || operation == 9) && result == 0) unstopped_ccu_runs_.erase(identity);
+    if (operation == 4 && result == 0) {
+        unconfirmed_ccu_runs_.erase(identity);
+        unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        release_standalone_ccu_fence();
+    }
+    if (operation == 7 && result == 0) {
+        std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
+        const auto found = ccu_preparation_keys_.find(identity);
+        if (found != ccu_preparation_keys_.end()) {
+            prepared_ccu_workspaces_.erase(found->second);
+            ccu_preparation_keys_.erase(found);
+        }
+    }
+    if (result == COMM_RECLAMATION_UNCONFIRMED) {
+        fence_chip_run_lane_impl(false);
+        if (operation == 4 || operation == 7) retain_unconfirmed_ccu_cleanup();
+        else {
+            unconfirmed_ccu_runs_.insert(identity);
+            unconfirmed_ccu_run_count_ = unconfirmed_ccu_runs_.size();
+        }
+    }
+    if (result < 0) throw std::runtime_error("CCU run control failed with code " + std::to_string(result));
+    return result;
+}
+
+void ChipWorker::control_ccu_terminal(uint32_t operation) {
+    validate_execution_process();
+    if (operation != kCcuConfirmProducersStopped && operation != kCcuStopMissions)
+        throw std::invalid_argument("invalid CCU terminal phase");
+    if (ccu_terminal_finished_) return;
+    if (operation == kCcuStopMissions && ccu_missions_stopped_) return;
+    fence_chip_run_lane();
+    if (operation == kCcuConfirmProducersStopped) {
+        {
+            std::unique_lock<std::mutex> lock(native_run_mu_);
+            native_run_ops_done_.wait(lock, [this] {
+                return std::all_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
+                    const auto &entry = *item.second;
+                    return entry.phase != NativeRunPhase::PREPARING && entry.ops_in_flight == 0 &&
+                           !entry.finalize_reserved;
+                });
+            });
+        }
+        // The dedicated query observes later completion without the retirement
+        // side effects of ordinary poll/wait/finalize.
+        observe_native_ccu_producers();
+        require_native_ccu_producers_stopped();
+        ccu_producers_stopped_ = true;
+        return;
+    }
+    if (!ccu_producers_stopped_) throw std::runtime_error("CCU terminal native preflight is incomplete");
+    control_tracked_ccu_runs(4);
+    ccu_missions_stopped_ = true;
+}
+
+void ChipWorker::reclaim_stopped_ccu_owners() {
+    validate_execution_process();
+    if (ccu_terminal_finished_) return;
+    if (!ccu_missions_stopped_) throw std::runtime_error("CCU terminal stop is incomplete");
+    control_tracked_ccu_runs(7);
+    ccu_terminal_reclaimed_ = true;
+    terminal_reclamation_fenced_ = false;
+    if (run_lane_ != nullptr) run_lane_->release_terminal_fence();
+    (void)stop_and_cleanup_native_runs();
+    if (unproven_native_run_count() != 0)
+        throw std::runtime_error("CCU terminal cleanup retained native owners with unknown destruction");
+    ccu_terminal_finished_ = true;
+}
+
+void ChipWorker::control_tracked_ccu_runs(uint32_t control) {
+    auto identities = unstopped_ccu_runs_;
+    identities.insert(unconfirmed_ccu_runs_.begin(), unconfirmed_ccu_runs_.end());
+    {
+        std::lock_guard<std::mutex> lock(ccu_preparation_mu_);
+        for (const auto &item : ccu_preparation_keys_)
+            identities.insert(item.first);
+        for (const auto &item : ccu_run_set_dispatches_)
+            identities.emplace(item.first.first, item.first.second, UINT64_MAX);
+    }
+    std::exception_ptr failure;
+    for (const auto &identity : identities) {
+        try {
+            const auto [comm, id, generation] = identity;
+            const int rc = generation == UINT64_MAX ? control_ccu_run_set(comm, id, control) :
+                                                      control_ccu_run(comm, id, control, generation);
+            if (rc != 0) throw std::runtime_error("CCU terminal control remains unconfirmed");
+        } catch (...) {
+            if (failure == nullptr) failure = std::current_exception();
+        }
+    }
+    if (failure != nullptr) std::rethrow_exception(failure);
+    require_comm_cleanup_confirmed();
 }
 
 void ChipWorker::comm_release_domain_windows(

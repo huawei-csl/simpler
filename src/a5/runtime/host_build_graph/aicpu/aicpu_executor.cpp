@@ -14,19 +14,24 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "aicore_lifecycle.h"
+#include "aicpu_executor.h"
+#include "aicpu/abort_aicore_startup.h"
+#include "args_dump_service.h"
+#include "calendar_task_timing.h"
+#include "supervisor.h"
 #include "aicore_scheduler_error.h"
-#include "aicore_scheduler_state.h"
-#include "scheduler_ready_watchdog.h"
 #include "aicpu/aicpu_device_config.h"
+#include "aicpu/cache_maintenance.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/device_time.h"
 #include "host_build_graph/runtime_status.h"
-#include "host_build_graph/shared_memory.h"
+#include "task_image_status.h"
 #include "runtime.h"
 #include "scheduler/scheduler_types.h"
 #include "scheduler/scheduler_watchdog.h"
@@ -36,6 +41,7 @@
 
 #include "common/run_terminal_accumulator.h"
 #include "common/unified_log.h"
+#include "platform_comm/ccu/ccu_ready.h"
 
 // Register-based communication
 #include "aicpu/platform_aicpu_affinity.h"
@@ -44,66 +50,11 @@
 #include "common/memory_barrier.h"
 #include "utils/thread_completion_gate.h"
 
-struct AicpuExecutor {
-    // ===== Thread management state =====
-    std::atomic<int32_t> thread_idx_{0};
-    std::atomic<bool> init_done_{false};
-    std::atomic<bool> init_failed_{false};
-
-    // Parallel-handshake coordination (see AicpuExecutor::init). hs_setup_done_
-    // is published by the leader once the shared pre-handshake setup is visible;
-    // hs_arrived_ is the barrier counting threads that finished their core slice.
-    // hs_thread_seq_ hands out a distinct [0, nthreads) index when the platform
-    // exposes no affinity idx (sim, where platform_aicpu_affinity_thread_idx()
-    // is -1 during init) so the threads don't all collapse to leader 0.
-    std::atomic<bool> hs_setup_done_{false};
-    std::atomic<bool> hs_config_done_{false};
-    std::atomic<bool> hs_bootstrap_done_{false};
-    std::atomic<int32_t> hs_arrived_{0};
-    std::atomic<int32_t> hs_release_arrived_{0};
-    std::atomic<int32_t> hs_thread_seq_{0};
-    std::atomic<int32_t> init_failure_arrived_{0};
-
-    int32_t aicpu_thread_num_{0};
-
-    simpler::ThreadCompletionGate completion_gate_;
-
-    // This run's terminal record. `terminal_` collects each participant's own
-    // failure as it retires; `normal_path_claims_` counts the participants that
-    // positively reached the end of their audited path, so a run is a success
-    // only when every one of them did rather than when none of them complained;
-    // `terminal_publisher_` carries the finalizer's decision across teardown to
-    // the sole cleanup owner that publishes it. This runtime attaches no
-    // diagnostic payload: its scene lives in the AICore run control, which the
-    // supervisor already latches into the shared header.
-    RunTerminalAccumulator terminal_;
-    std::atomic<int32_t> normal_path_claims_{0};
-    RunTerminalPublisher terminal_publisher_;
-
-    AicpuReadyWatchdog ready_watchdog_;
-    std::atomic<bool> shutdown_ready_{false};
-    std::atomic<int32_t> shutdown_signaled_{0};
-    std::atomic<int32_t> run_status_{0};
-
-    // AICPU owns only the AICore launch/teardown lifecycle. AICore owns graph
-    // dependency resolution, Ready scheduling, and task execution.
-    AicoreLifecycle aicore_lifecycle_;
-
-    // ===== Methods =====
-    int32_t init(Runtime *runtime);
-    int32_t run(Runtime *runtime);
-    void deinit(Runtime *runtime);
-    int32_t finish_failed_init(Runtime *runtime);
-    // Decide this run's terminal record while the state it reads is still
-    // valid. Runs inside the completion gate's finalizer, on the last
-    // participant out.
-    void snapshot_run_terminal(Runtime *runtime, bool cores_retired);
-    // Commit the decided record. Runs on the thread that claims cleanup, after
-    // teardown and before it returns from the kernel.
-    void publish_run_terminal();
-};
-
 static AicpuExecutor g_aicpu_executor;
+
+extern "C" __attribute__((visibility("default"))) void aicpu_reset_execution_entry() {
+    g_aicpu_executor.reset_entry_state();
+}
 
 // HBG orchestration handles belong to the host. Per-run deinit releases its
 // device execution state, so cold close has no persistent callable to destroy.
@@ -111,9 +62,7 @@ extern "C" int32_t aicpu_release_callables() {
     return g_aicpu_executor.init_done_.load(std::memory_order_acquire) ? -1 : 0;
 }
 
-extern "C" int32_t legacy_aicpu_execute(Runtime *runtime);
-
-static uint64_t resident_scheduler_timeout_cycles() {
+static uint64_t scheduler_timeout_cycles() {
     const int32_t timeout_ms = get_scheduler_timeout_ms();
     return timeout_ms > 0 ? static_cast<uint64_t>(timeout_ms) * (PLATFORM_PROF_SYS_CNT_FREQ / 1000) :
                             SCHEDULER_TIMEOUT_CYCLES;
@@ -122,7 +71,7 @@ static uint64_t resident_scheduler_timeout_cycles() {
 template <typename Predicate>
 static bool wait_with_scheduler_timeout(Predicate predicate) {
     const uint64_t start = get_sys_cnt_aicpu();
-    const uint64_t timeout_cycles = resident_scheduler_timeout_cycles();
+    const uint64_t timeout_cycles = scheduler_timeout_cycles();
     while (!predicate()) {
         if (scheduler_watchdog_expired(start, get_sys_cnt_aicpu(), timeout_cycles)) return false;
         SPIN_WAIT_HINT();
@@ -130,191 +79,30 @@ static bool wait_with_scheduler_timeout(Predicate predicate) {
     return true;
 }
 
-// A stalled run leaves its state still: the tasks that never finished keep the
-// fields that say what they were waiting for. Naming them is what separates a
-// waiter nobody woke from a task that was never routed at all.
-static void log_unfinished_tasks(Runtime *runtime) {
-    SchedulerWorkerContext *context = aicore_scheduler_bootstrap_context(runtime);
-    if (context == nullptr) return;
-    void *scheduler_state_base = aicore_scheduler_state_base(context);
-    if (scheduler_state_base == nullptr) return;
-    auto *controls = scheduler_state_at<SchedulerTaskControl>(scheduler_state_base, context->task_controls_offset);
-    auto *metadata = scheduler_state_at<SchedulerTaskMetadata>(scheduler_state_base, context->task_metadata_offset);
-    const uint64_t count = context->graph_task_count;
-    const auto graph = aicore_scheduler_graph_view(*context);
-    uint64_t reported = 0;
-    struct TaskSnapshot {
-        uint64_t task;
-        int64_t state;
-        int64_t wake_head;
-        int64_t next_waiter;
-    };
-    TaskSnapshot snapshots[64];
-    uint64_t snapshot_count = 0;
-    for (uint64_t task = 0; task < count; ++task) {
-        if (graph.native_header_offset == 0 && !scheduler_task_is_executable(metadata[task].flags)) continue;
-        if (controls[task].state == static_cast<int64_t>(SchedulerTaskState::DONE)) continue;
-        if (reported++ >= 64) break;
-        if (graph.native_header_offset != 0) {
-            const auto identity = aicore_scheduler_public_identity(graph, task);
-            LOG_ERROR("A5 HBG native node=%" PRIu64 " public_id=%" PRIu64, task, TaskId::to_uint64(identity));
-        }
-        if (snapshot_count < 64) {
-            snapshots[snapshot_count++] = {
-                task, controls[task].state, controls[task].wake_list_head, controls[task].next_waiter
-            };
-        }
-        for (uint64_t other = 0; other < count; ++other) {
-            if (controls[other].next_waiter != static_cast<int64_t>(task)) continue;
-            LOG_ERROR(
-                "A5 HBG AICore scheduler: task=%" PRIu64 " is linked from task=%" PRIu64 " (state=%" PRId64
-                " wake_head=%" PRId64 " waiting_producer=%" PRId32 ")",
-                task, other, controls[other].state, controls[other].wake_list_head, controls[other].waiting_producer
-            );
-        }
-        // waiting_producer is advisory: no functional path reads it, and the
-        // line it sits on is published as a whole, so a stale copy can be
-        // restored over it. The chain owner is whichever task's wake-list head
-        // actually names this one.
-        for (uint64_t owner = 0; owner < count; ++owner) {
-            if (controls[owner].wake_list_head != static_cast<int64_t>(task)) continue;
-            LOG_ERROR(
-                "A5 HBG AICore scheduler: task=%" PRIu64 " heads the wake list of task=%" PRIu64 " (state=%" PRId64
-                " flags=0x%x)",
-                task, owner, controls[owner].state, metadata[owner].flags
-            );
-        }
-        LOG_ERROR(
-            "A5 HBG AICore scheduler: unfinished task=%" PRIu64 " state=%" PRId64 " wake_head=%" PRId64
-            " next_waiter=%" PRId64 " fanin_index=%" PRId32 " waiting_producer=%" PRId32 " producer_state=%" PRId64
-            " producer_wake_head=%" PRId64 " active_mask=0x%x flags=0x%x",
-            task, controls[task].state, controls[task].wake_list_head, controls[task].next_waiter,
-            controls[task].next_fanin_index, controls[task].waiting_producer,
-            controls[task].waiting_producer >= 0 && static_cast<uint64_t>(controls[task].waiting_producer) < count ?
-                controls[controls[task].waiting_producer].state :
-                INT64_C(-1),
-            controls[task].waiting_producer >= 0 && static_cast<uint64_t>(controls[task].waiting_producer) < count ?
-                controls[controls[task].waiting_producer].wake_list_head :
-                INT64_C(-1),
-            metadata[task].active_mask.raw(), metadata[task].flags
-        );
+static void record_lifecycle_timeout(Runtime *runtime, const char *site) {
+    if (runtime != nullptr && runtime->get_gm_sm_ptr() != nullptr) {
+        auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+        (void)latch_aicore_scheduler_runtime_error(error_code, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
     }
-    // A task that is neither on a wake list nor in a queue was dropped between
-    // the two; one still queued was never dispatched. The inboxes say which.
-    auto *inboxes = scheduler_state_at<SchedulerReadyInbox>(scheduler_state_base, context->ready_inboxes_offset);
-    for (uint32_t index = 0; index < SCHEDULER_READY_INBOX_CAPACITY; ++index) {
-        const uint64_t packed = inboxes[index].endpoints;
-        // The endpoints pack two int32 task refs, head in the low half.
-        const int32_t head = static_cast<int32_t>(static_cast<uint32_t>(packed));
-        const int32_t tail = static_cast<int32_t>(static_cast<uint32_t>(packed >> 32));
-        if (head < 0 && tail < 0) continue;
-        LOG_ERROR("A5 HBG AICore scheduler: inbox %u not drained: head=%" PRId32 " tail=%" PRId32, index, head, tail);
-    }
-    // The directory is what a thief consults before looking at an inbox, so a
-    // bit set over an empty inbox wastes scans and a bit clear over a full one
-    // hides the work. Either way it belongs next to the endpoints above.
-    auto *directory =
-        scheduler_state_at<SchedulerReadyDirectory>(scheduler_state_base, context->ready_directory_offset);
-    for (uint32_t type = 0; type < 3; ++type) {
-        for (uint32_t shard = 0; shard < SCHEDULER_READY_DIRECTORY_SHARD_COUNT; ++shard) {
-            const uint64_t bits = directory->core_types[type][shard].bits;
-            if (bits == 0) continue;
-            LOG_ERROR("A5 HBG AICore scheduler: directory type %u shard %u still flags 0x%" PRIx64, type, shard, bits);
-        }
-    }
-    // The AICores are still running when this timeout fires, so one pass cannot
-    // tell a chain nobody will drain from one being walked at this instant. A
-    // second pass over the same tasks names whatever moved in between.
-    uint64_t moved = 0;
-    for (uint64_t i = 0; i < snapshot_count; ++i) {
-        const TaskSnapshot &before = snapshots[i];
-        const uint64_t task = before.task;
-        if (controls[task].state == before.state && controls[task].wake_list_head == before.wake_head &&
-            controls[task].next_waiter == before.next_waiter)
-            continue;
-        ++moved;
-        LOG_ERROR(
-            "A5 HBG AICore scheduler: task=%" PRIu64 " moved: state %" PRId64 "->%" PRId64 " wake_head %" PRId64
-            "->%" PRId64 " next_waiter %" PRId64 "->%" PRId64,
-            task, before.state, controls[task].state, before.wake_head, controls[task].wake_list_head,
-            before.next_waiter, controls[task].next_waiter
-        );
-    }
-    LOG_ERROR(
-        "A5 HBG AICore scheduler: second snapshot: %" PRIu64 " of %" PRIu64 " sampled tasks moved", moved,
-        snapshot_count
-    );
+    LOG_ERROR("A5 HBG AICore lifecycle timeout at %s", site);
 }
 
-static void record_resident_timeout(Runtime *runtime, SchedulerErrorSite error_site) {
-    log_unfinished_tasks(runtime);
-    SchedulerWorkerContext *context = aicore_scheduler_bootstrap_context(runtime);
-    if (context != nullptr) {
-        SchedulerRunControl *run_control = aicore_scheduler_run_control(context);
-        if (run_control != nullptr &&
-            record_aicore_scheduler_runtime_error(run_control, SchedulerGraphResult::TIMEOUT, error_site)) {
-            wmb();
-        }
-    }
-    if (runtime != nullptr && runtime->get_gm_sm_ptr() != nullptr) {
-        auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-        (void)latch_aicore_scheduler_runtime_error(
-            &header->sched_error_code, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT)
-        );
-    }
-    LOG_ERROR("A5 HBG AICore Scheduler timeout site=%" PRIu64, static_cast<uint64_t>(error_site));
+template <typename Predicate>
+static void join_initialization_phase(Runtime *runtime, Predicate predicate, std::atomic<bool> &failed) {
+    if (wait_with_scheduler_timeout(predicate)) return;
+    record_lifecycle_timeout(runtime, "initialization barrier");
+    failed.store(true, std::memory_order_release);
+    // Phase owners may still write lifecycle state. Retirement and destruction
+    // require their completion even when the run has already failed.
+    while (!predicate())
+        SPIN_WAIT_HINT();
 }
 
 static int32_t read_runtime_status(Runtime *runtime) {
     if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
-    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    int32_t sched_error_code = header->sched_error_code.load(std::memory_order_acquire);
+    auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+    int32_t sched_error_code = error_code->load(std::memory_order_acquire);
     return runtime_status_from_error_code(sched_error_code);
-}
-
-static int32_t publish_aicore_scheduler_runtime_error(Runtime *runtime, const char *phase = nullptr) {
-    if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
-    auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    SchedulerWorkerContext *context = aicore_scheduler_bootstrap_context(runtime);
-    SchedulerRunControl *run_control = nullptr;
-    if (context != nullptr) {
-        run_control = aicore_scheduler_run_control(context);
-    }
-    if (phase != nullptr) log_aicore_scheduler_error_identity(run_control, phase);
-    return settle_aicore_runtime_status(run_control, &header->sched_error_code);
-}
-
-static void publish_aicore_task_timing(Runtime *runtime) {
-    SchedulerWorkerContext *context = aicore_scheduler_bootstrap_context(runtime);
-    if (context == nullptr) return;
-    void *scheduler_state_base = aicore_scheduler_state_base(context);
-    if (scheduler_state_base == nullptr) return;
-    TaskTimingRecord *records = aicpu_task_timing_records(get_platform_phase_base(), 0);
-    if (records == nullptr) return;
-
-    auto *metadata = scheduler_state_at<SchedulerTaskMetadata>(scheduler_state_base, context->task_metadata_offset);
-    auto *traces = scheduler_state_at<SchedulerTaskTrace>(scheduler_state_base, context->trace_cells_offset);
-
-    for (uint64_t task_id = 0; task_id < context->graph_task_count; ++task_id) {
-        const int32_t slot = metadata[task_id].timing_slot;
-        if (slot < 0 || slot >= NUM_TASK_TIMING_SLOTS) continue;
-        if (!scheduler_task_is_executable(metadata[task_id].flags)) continue;
-        for (uint32_t block = 0; block < metadata[task_id].logical_block_num; ++block) {
-            for (uint8_t subtask = 0; subtask < 3; ++subtask) {
-                if (!metadata[task_id].active_mask.has(static_cast<SubtaskSlot>(subtask))) continue;
-                auto &trace = traces[scheduler_task_trace_index(
-                    metadata[task_id].trace_index_base, metadata[task_id].active_mask,
-                    static_cast<SubtaskSlot>(subtask), block
-                )];
-                const uint64_t start = trace.kernel_start_cycles;
-                const uint64_t end = trace.kernel_end_cycles;
-                if (start == 0 || end <= start) continue;
-                if (start < records[slot].dispatch_cycle) records[slot].dispatch_cycle = start;
-                if (end > records[slot].finish_cycle) records[slot].finish_cycle = end;
-            }
-        }
-    }
-    aicpu_publish_task_timing_tail_usage(1);
 }
 
 // ===== AicpuExecutor Method Implementations =====
@@ -336,7 +124,22 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     if (nthreads == 0) nthreads = 1;
     if (nthreads < 1 || nthreads > PLATFORM_MAX_AICPU_THREADS) {
         LOG_ERROR("Invalid aicpu_thread_num: %d", nthreads);
-        return -1;
+        int32_t callback = platform_aicpu_affinity_thread_idx();
+        if (callback < 0) callback = hs_thread_seq_.fetch_add(1, std::memory_order_acq_rel);
+        if (callback == 0) {
+            if (runtime->get_gm_sm_ptr() != nullptr) {
+                auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+                (void)latch_aicore_scheduler_runtime_error(
+                    error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
+                );
+            }
+            const int32_t shutdown_rc =
+                abort_aicore_startup(runtime, get_platform_regs(), get_platform_run_result_epoch());
+            terminal_.record_participant(-SIMPLER_ERROR_INVALID_ARGS, shutdown_rc);
+            terminal_publisher_.take(run_terminal_select(false, read_runtime_status(runtime), terminal_), nullptr, 0);
+            handoff_run_terminal();
+        }
+        return -SIMPLER_ERROR_INVALID_ARGS;
     }
     // Each thread needs a distinct index in [0, nthreads) to pick the leader and
     // partition the cores. Onboard the gate filter assigns it (exec_idx); sim's
@@ -362,27 +165,43 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
 
     if (is_leader) {
         LOG_INFO("AicpuExecutor: Initializing");
+        const uint64_t ready_start = get_sys_cnt_aicpu();
+        const int ready_rc = simpler::ccu::wait_local_ready(
+            runtime->dev.ccu_workspace_addr,
+            [ready_start] {
+                return get_sys_cnt_aicpu() - ready_start > PLATFORM_PROF_SYS_CNT_FREQ * uint64_t{10};
+            },
+            [] {
+                SPIN_WAIT_HINT();
+            }
+        );
+        if (ready_rc != 0) {
+            LOG_ERROR("Local CCU READY initialization failed: %d", ready_rc);
+            init_failed_.store(true, std::memory_order_release);
+        }
+        args_dump_services_allocated_this_init_ = false;
+        if (args_dump_services_ != nullptr) init_failed_.store(true, std::memory_order_release);
         // The 0 → 1 fixup already applied above.
         aicpu_thread_num_ = nthreads;
 
         hs_arrived_.store(0, std::memory_order_relaxed);
         hs_release_arrived_.store(0, std::memory_order_relaxed);
-        hs_bootstrap_done_.store(false, std::memory_order_relaxed);
         if (aicore_lifecycle_.pre_handshake_init(runtime, aicpu_thread_num_, get_platform_regs()) != 0) {
             init_failed_.store(true, std::memory_order_release);
         }
         hs_setup_done_.store(true, std::memory_order_release);
     } else {
-        if (!wait_with_scheduler_timeout([this] {
-                return hs_setup_done_.load(std::memory_order_acquire) || init_failed_.load(std::memory_order_acquire);
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
-            init_failed_.store(true, std::memory_order_release);
-        }
+        join_initialization_phase(
+            runtime,
+            [this] {
+                return hs_setup_done_.load(std::memory_order_acquire);
+            },
+            init_failed_
+        );
     }
 
     // All threads: handshake this thread's slice of cores in parallel.
-    if (!init_failed_.load(std::memory_order_acquire)) {
+    if (hs_setup_done_.load(std::memory_order_acquire) && aicore_lifecycle_.core_count() > 0) {
         aicore_lifecycle_.handshake_partition(runtime, tidx, nthreads);
     }
 
@@ -390,55 +209,70 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     // and publishes the topology-dependent execution configuration.
     hs_arrived_.fetch_add(1, std::memory_order_acq_rel);
     if (is_leader) {
-        if (!wait_with_scheduler_timeout([this, nthreads] {
+        join_initialization_phase(
+            runtime,
+            [this, nthreads] {
                 return hs_arrived_.load(std::memory_order_acquire) >= nthreads;
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
+            },
+            init_failed_
+        );
+        completion_gate_.reset();
+        if (aicore_lifecycle_.validate_discovery() != 0 || !schedules_on_aicore(runtime)) {
+            LOG_ERROR("A5 HBG: invalid scheduler bootstrap");
+            if (runtime->get_gm_sm_ptr() != nullptr) {
+                auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+                (void)latch_aicore_scheduler_runtime_error(
+                    error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
+                );
+            }
             init_failed_.store(true, std::memory_order_release);
         }
-        completion_gate_.reset();
-        if (!init_failed_.load(std::memory_order_acquire) && aicore_lifecycle_.post_handshake_init(runtime) != 0) {
+        if (!init_failed_.load(std::memory_order_acquire) &&
+            (post_handshake_init(runtime) != 0 || aicore_lifecycle_.initialize_pmu(runtime) != 0)) {
             init_failed_.store(true, std::memory_order_release);
+        }
+        if (!init_failed_.load(std::memory_order_acquire)) {
+            auto *control = simpler::percounter::percounter_control(runtime);
+            if (control != nullptr && control->args_dump_offset != 0) {
+                auto *dump_image = simpler::percounter::percounter_region<void>(control, control->args_dump_offset);
+                if (!initialize_resident_args_dump_outputs(
+                        dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_
+                    ))
+                    init_failed_.store(true, std::memory_order_release);
+                args_dump_services_ = new (std::nothrow) ResidentArgsDumpService[nthreads];
+                if (args_dump_services_ == nullptr) init_failed_.store(true, std::memory_order_release);
+                else {
+                    args_dump_service_count_ = nthreads;
+                    args_dump_services_allocated_this_init_ = true;
+                    for (int32_t thread = 0; thread < nthreads; ++thread)
+                        if (!args_dump_services_[thread].initialize(
+                                dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_, thread,
+                                nthreads
+                            ))
+                            init_failed_.store(true, std::memory_order_release);
+                }
+            }
         }
         hs_config_done_.store(true, std::memory_order_release);
     } else {
-        if (!wait_with_scheduler_timeout([this] {
-                return hs_config_done_.load(std::memory_order_acquire) || init_failed_.load(std::memory_order_acquire);
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
-            init_failed_.store(true, std::memory_order_release);
-        }
+        join_initialization_phase(
+            runtime,
+            [this] {
+                return hs_config_done_.load(std::memory_order_acquire);
+            },
+            init_failed_
+        );
     }
 
-    // Publish the configured context through GM. AICore performs descriptor
-    // observation, Ready bootstrap, and initial slot fill while the DMB gate
-    // remains closed. This is a one-way publication, not a second launch gate.
+    // The leader publishes START in SoC SRAM after topology, dependency counters and diagnostics are ready.
     if (!init_failed_.load(std::memory_order_acquire)) {
-        aicore_lifecycle_.publish_context_partition(runtime, tidx);
+        publish_partition(runtime, tidx, nthreads);
     }
 
-    // Only the leader polls GM bootstrap state; peers acquire its local
-    // completion flag. The following release is the AICore-wide DMB gate.
-    aicore_lifecycle_.begin_bootstrap_wait(tidx);
-    if (is_leader) {
-        if (!init_failed_.load(std::memory_order_acquire) && aicore_lifecycle_.wait_bootstrap_complete(runtime) != 0) {
-            init_failed_.store(true, std::memory_order_release);
-        }
-        hs_bootstrap_done_.store(true, std::memory_order_release);
-    } else {
-        if (!wait_with_scheduler_timeout([this] {
-                return hs_bootstrap_done_.load(std::memory_order_acquire) ||
-                       init_failed_.load(std::memory_order_acquire);
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
-            init_failed_.store(true, std::memory_order_release);
-        }
-    }
-    aicore_lifecycle_.end_bootstrap_wait(tidx);
-
-    // The DMB register is the only execution gate. On failure the same
-    // partitioned path sends EXIT and waits for every ACK.
-    if (aicore_lifecycle_.release_partition(runtime, tidx, !init_failed_.load(std::memory_order_acquire)) != 0) {
+    // Failed initialization signals EXIT and joins the per-core retirement acknowledgements.
+    const bool started = !init_failed_.load(std::memory_order_acquire);
+    int32_t shutdown_rc = aicore_lifecycle_.release_partition(runtime, tidx, started);
+    if (shutdown_rc != 0) {
         init_failed_.store(true, std::memory_order_release);
     }
 
@@ -446,40 +280,65 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     // or every failed slice has acknowledged EXIT.
     hs_release_arrived_.fetch_add(1, std::memory_order_acq_rel);
     if (is_leader) {
-        if (!wait_with_scheduler_timeout([this, nthreads] {
+        join_initialization_phase(
+            runtime,
+            [this, nthreads] {
                 return hs_release_arrived_.load(std::memory_order_acquire) >= nthreads;
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
-            init_failed_.store(true, std::memory_order_release);
-        }
-        if (!init_failed_.load(std::memory_order_acquire)) ready_watchdog_.reset(get_sys_cnt_aicpu());
+            },
+            init_failed_
+        );
         init_done_.store(true, std::memory_order_release);
         if (!init_failed_.load(std::memory_order_acquire)) LOG_INFO("AicpuExecutor: Init complete");
     } else {
-        if (!wait_with_scheduler_timeout([this] {
-                return init_done_.load(std::memory_order_acquire) || init_failed_.load(std::memory_order_acquire);
-            })) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
-            init_failed_.store(true, std::memory_order_release);
-        }
+        // The leader owns the final failure decision. Participants acquire it
+        // without introducing another failure after a peer enters run().
+        while (!init_done_.load(std::memory_order_acquire))
+            SPIN_WAIT_HINT();
     }
-    return init_failed_.load(std::memory_order_acquire) ? finish_failed_init(runtime) : 0;
+    if (init_failed_.load(std::memory_order_acquire)) {
+        if (started) {
+            aicore_lifecycle_.signal_shutdown_partition(tidx);
+            shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(tidx, runtime);
+        }
+        return finish_failed_init(runtime, shutdown_rc);
+    }
+    return 0;
 }
 
-int32_t AicpuExecutor::finish_failed_init(Runtime *runtime) {
+int32_t AicpuExecutor::finish_failed_init(Runtime *runtime, int32_t shutdown_rc) {
+    if (schedules_on_aicore(runtime)) (void)settle_run_error(runtime);
+    if (runtime->get_gm_sm_ptr() != nullptr) {
+        auto *error_code = task_image_error_code(runtime->get_gm_sm_ptr());
+        (void)latch_aicore_scheduler_runtime_error(
+            error_code, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
+        );
+    }
+    const int32_t header_status = read_runtime_status(runtime);
+    const int32_t init_rc = header_status != 0 ? header_status : -SIMPLER_ERROR_INVALID_ARGS;
+    terminal_.record_participant(init_rc, shutdown_rc);
     const int32_t nthreads = aicpu_thread_num_;
     const bool last = init_failure_arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == nthreads;
     if (last) {
+        terminal_publisher_.take(run_terminal_select(false, header_status, terminal_), nullptr, 0);
+        if (args_dump_services_allocated_this_init_ && aicore_lifecycle_.cores_retired()) {
+            for (int32_t thread = 0; thread < args_dump_service_count_; ++thread)
+                args_dump_services_[thread].stop();
+            if (args_dump_services_stopped()) {
+                delete[] args_dump_services_;
+                args_dump_services_ = nullptr;
+                args_dump_service_count_ = 0;
+                args_dump_services_allocated_this_init_ = false;
+            }
+        }
+        (void)aicore_lifecycle_.settle_run_diagnostics(runtime, false);
         aicore_lifecycle_.deinit();
         completion_gate_.reset();
-        ready_watchdog_.reset();
         shutdown_ready_.store(false, std::memory_order_relaxed);
         shutdown_signaled_.store(0, std::memory_order_relaxed);
         run_status_.store(0, std::memory_order_relaxed);
         init_done_.store(false, std::memory_order_relaxed);
         hs_setup_done_.store(false, std::memory_order_relaxed);
         hs_config_done_.store(false, std::memory_order_relaxed);
-        hs_bootstrap_done_.store(false, std::memory_order_relaxed);
         hs_arrived_.store(0, std::memory_order_relaxed);
         hs_release_arrived_.store(0, std::memory_order_relaxed);
         hs_thread_seq_.store(0, std::memory_order_relaxed);
@@ -487,17 +346,19 @@ int32_t AicpuExecutor::finish_failed_init(Runtime *runtime) {
         aicpu_thread_num_ = 0;
         init_failure_arrived_.store(0, std::memory_order_relaxed);
         init_failed_.store(false, std::memory_order_release);
+        handoff_run_terminal();
     } else if (!wait_with_scheduler_timeout([this] {
                    return !init_failed_.load(std::memory_order_acquire);
                })) {
-        record_resident_timeout(runtime, SchedulerErrorSite::AICPU_INIT_BARRIER_TIMEOUT);
+        record_lifecycle_timeout(runtime, "initialization barrier");
     }
-    return -1;
+    return init_rc;
 }
 
-/**
- * Shutdown AICore - Send exit signal via registers to all AICore kernels
- */
+bool AicpuExecutor::service_args_dump(int32_t thread_idx) {
+    return args_dump_services_ != nullptr && args_dump_services_[thread_idx].step();
+}
+
 int32_t AicpuExecutor::run(Runtime *runtime) {
     int32_t affinity_exec_idx = platform_aicpu_affinity_thread_idx();
     int32_t thread_idx = (affinity_exec_idx >= 0) ? affinity_exec_idx : (thread_idx_++);
@@ -508,142 +369,23 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         );
         return -1;
     }
-    bool shutdown_wait_timed_out = false;
     if (thread_idx == aicpu_thread_num_ - 1) {
-        int32_t supervisor_rc = 0;
-        SchedulerWorkerContext *context = aicore_scheduler_bootstrap_context(runtime);
-        if (context == nullptr || runtime->dev.host_total_tasks < 0) {
-            LOG_ERROR("A5 HBG AICore scheduler requires an initialized graph");
-            supervisor_rc = -1;
-        } else {
-            auto *run_control = aicore_scheduler_run_control(context);
-            if (run_control == nullptr) {
-                LOG_ERROR("A5 HBG AICore scheduler is missing run control");
-                supervisor_rc = -1;
-            } else {
-                const uint64_t executable_task_count =
-                    run_control->expected_task_count - run_control->inline_completed_count;
-                const bool trace_enabled = is_chip_swimlane_enabled();
-                const uint64_t completion_wait_start_cycles = trace_enabled ? get_sys_cnt_aicpu() : 0;
-                uint64_t bootstrap_complete_cycles = 0;
-                uint64_t all_tasks_resolved_cycles = 0;
-                uint64_t completion_poll_count = 0;
-                uint64_t completion_poll_cycles = 0;
-                uint64_t error_poll_total = 0;
-                uint32_t error_poll_count = 0;
-                uint64_t last_progress_cycles = ready_watchdog_.last_progress();
-                uint64_t last_resolved_task_count = run_control->resolved_task_count;
-                bool bootstrap_was_complete = run_control->bootstrap_complete != 0;
-                const uint64_t timeout_cycles = resident_scheduler_timeout_cycles();
-                while (true) {
-                    const uint64_t poll_start = trace_enabled ? get_sys_cnt_aicpu() : 0;
-                    const bool bootstrap_complete = run_control->bootstrap_complete != 0;
-                    const uint64_t resolved_task_count = run_control->resolved_task_count;
-                    const bool tasks_resolved = resolved_task_count == executable_task_count;
-                    const uint64_t now = get_sys_cnt_aicpu();
-                    if (resolved_task_count != last_resolved_task_count ||
-                        bootstrap_complete != bootstrap_was_complete) {
-                        last_resolved_task_count = resolved_task_count;
-                        bootstrap_was_complete = bootstrap_complete;
-                        last_progress_cycles = now;
-                        ready_watchdog_.record_progress(now);
-                    }
-                    if (trace_enabled) {
-                        const uint64_t poll_end = get_sys_cnt_aicpu();
-                        ++completion_poll_count;
-                        completion_poll_cycles += poll_end - poll_start;
-                        if (bootstrap_complete && bootstrap_complete_cycles == 0) {
-                            bootstrap_complete_cycles = poll_end;
-                        }
-                        if (bootstrap_complete && tasks_resolved && all_tasks_resolved_cycles == 0) {
-                            all_tasks_resolved_cycles = poll_end;
-                        }
-                    }
-                    if (bootstrap_complete && tasks_resolved) {
-                        break;
-                    }
-                    if (++error_poll_count == 64) {
-                        error_poll_count = 0;
-                        ++error_poll_total;
-                        if (run_control->scheduler_error != 0) break;
-                    }
-                    if (scheduler_watchdog_expired(last_progress_cycles, now, timeout_cycles)) {
-                        record_resident_timeout(runtime, SchedulerErrorSite::EXECUTION_PROGRESS_TIMEOUT);
-                        break;
-                    }
-                    SPIN_WAIT_HINT();
-                }
-                const uint64_t scheduler_error = run_control->scheduler_error;
-                if (scheduler_error != 0) {
-                    // Error details are published before the error marker.
-                    rmb();
-                    LOG_ERROR(
-                        "A5 HBG AICore scheduler: graph execution failed at task=%" PRIu64 " status=%" PRIu64
-                        " core=%" PRIu64 " type=%" PRIu64 " graph_tasks=%" PRIu64 " storage=0x%" PRIx64
-                        " reserved=0x%" PRIx64 " window_last_index=0x%" PRIx64 " site=%" PRIu64 " executed=%" PRIu64
-                        " resolved=%" PRIu64 " expected=%" PRIu64 " inline=%" PRIu64,
-                        run_control->error_task_ref, scheduler_error, run_control->error_core_id,
-                        run_control->error_core_type, run_control->error_graph_task_count,
-                        run_control->error_storage_address, run_control->error_reserved_address,
-                        run_control->error_task_window_last_index, run_control->error_site,
-                        run_control->executed_task_count, run_control->resolved_task_count,
-                        run_control->expected_task_count, run_control->inline_completed_count
-                    );
-                    supervisor_rc = publish_aicore_scheduler_runtime_error(runtime, "execution");
-                    if (supervisor_rc == 0) supervisor_rc = -1;
-                }
-                const uint64_t resolved_task_count = run_control->resolved_task_count;
-                if (supervisor_rc == 0 &&
-                    resolved_task_count + run_control->inline_completed_count != run_control->expected_task_count) {
-                    LOG_ERROR(
-                        "A5 HBG AICore scheduler: count mismatch expected=%" PRIu64 " resolved=%" PRIu64
-                        " inline=%" PRIu64,
-                        run_control->expected_task_count, resolved_task_count, run_control->inline_completed_count
-                    );
-                    supervisor_rc = -1;
-                }
-                if (trace_enabled) {
-                    run_control->completion_wait_start_cycles = completion_wait_start_cycles;
-                    run_control->bootstrap_complete_cycles = bootstrap_complete_cycles;
-                    run_control->all_tasks_resolved_cycles = all_tasks_resolved_cycles;
-                    run_control->shutdown_ready_cycles = get_sys_cnt_aicpu();
-                    run_control->completion_poll_count = completion_poll_count;
-                    run_control->completion_poll_cycles = completion_poll_cycles;
-                    run_control->error_poll_count = error_poll_total;
-                }
-            }
-        }
-        run_status_.store(supervisor_rc, std::memory_order_release);
+        run_status_.store(supervise(runtime, thread_idx), std::memory_order_release);
         shutdown_ready_.store(true, std::memory_order_release);
     } else {
-        if (!ready_watchdog_.wait_until_ready(
-                [this] {
-                    return shutdown_ready_.load(std::memory_order_acquire);
-                },
-                [] {
-                    return get_sys_cnt_aicpu();
-                },
-                [] {
-                    SPIN_WAIT_HINT();
-                },
-                resident_scheduler_timeout_cycles()
-            )) {
-            record_resident_timeout(runtime, SchedulerErrorSite::AICPU_SHUTDOWN_BARRIER_TIMEOUT);
-            shutdown_wait_timed_out = true;
-        }
+        await_shutdown(runtime, thread_idx);
     }
 
-    int32_t run_rc =
-        shutdown_wait_timed_out ? -SIMPLER_ERROR_SCHEDULER_TIMEOUT : run_status_.load(std::memory_order_acquire);
+    int32_t run_rc = run_status_.load(std::memory_order_acquire);
+    if (args_dump_services_ != nullptr) args_dump_services_[thread_idx].stop();
 
     INSTRUMENTATION_MARK_SET(g_tracr_thread_idx, De_Initializing, 0);
-
     aicore_lifecycle_.signal_shutdown_partition(thread_idx);
     shutdown_signaled_.fetch_add(1, std::memory_order_acq_rel);
     if (!wait_with_scheduler_timeout([this] {
             return shutdown_signaled_.load(std::memory_order_acquire) >= aicpu_thread_num_;
         })) {
-        record_resident_timeout(runtime, SchedulerErrorSite::AICPU_SHUTDOWN_BARRIER_TIMEOUT);
+        record_lifecycle_timeout(runtime, "retirement barrier");
         if (run_rc == 0) run_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
     }
     int32_t shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime);
@@ -671,7 +413,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // that failure and still arrives here.
         const bool cores_retired = aicore_lifecycle_.cores_retired();
         (void)aicore_lifecycle_.settle_run_diagnostics(
-            runtime, run_status_.load(std::memory_order_acquire) == 0 && !shutdown_wait_timed_out
+            runtime, run_status_.load(std::memory_order_acquire) == 0 && args_dump_services_stopped()
         );
         // The record is published either way — a run the host cannot read a
         // verdict for is worse than one that reports a failure — but a run
@@ -679,7 +421,13 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // so it cannot be published as Ok.
         snapshot_run_terminal(runtime, cores_retired);
         if (cores_retired) {
-            publish_aicore_task_timing(runtime);
+            AicoreWorkWindow work_window{};
+            if (aicore_lifecycle_.retired_work_window(work_window, true)) {
+                device_phase_set_aicore_work_window(work_window);
+            }
+            simpler::percounter::publish_calendar_task_timing(
+                simpler::percounter::percounter_control(runtime), runtime->get_worker_count()
+            );
         } else {
             // Device-owned trace cells, written by the cores. Reading them
             // while one of them may still be writing would publish this run's
@@ -705,7 +453,7 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) 
     // zero, and the error carried by nothing. This is the boundary where every
     // participant has finished its shutdown partition, so one settle covers
     // every core.
-    const int32_t header_status = publish_aicore_scheduler_runtime_error(runtime, "terminal");
+    const int32_t header_status = settle_run_error(runtime);
     // The header is one cache line a core may still be writing when retirement
     // was not proved, so what it returns cannot make such a run Ok. It can
     // still make it worse: `run_terminal_select` reports a header or
@@ -715,43 +463,47 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) 
     terminal_publisher_.take(run_terminal_select(normal_path, header_status, terminal_), nullptr, 0);
 }
 
-void AicpuExecutor::publish_run_terminal() {
-    if (!terminal_publisher_.publish(get_platform_run_result_base(), get_platform_run_result_epoch())) {
+void AicpuExecutor::handoff_run_terminal() {
+    if (!terminal_publisher_.handoff()) {
         // Nothing to publish is the normal shape for a run that never reached
         // its rendezvous; a refused record is a producer defect. Either way the
         // host reads the run as undecided, so say which one happened.
-        LOG_INFO("%s", "aicpu_execute: no terminal record published for this run");
+        LOG_INFO("%s", "aicpu_execute: no terminal record handed off for this run");
     }
 }
 
-void AicpuExecutor::deinit(Runtime * /*runtime*/) {
-    aicore_lifecycle_.deinit();
-
+void AicpuExecutor::reset_entry_state() {
+    // Only invocation-private coordination is reset. The terminal publisher
+    // and resource owners remain valid through teardown and publication.
     completion_gate_.reset();
-    // Both are this run's inputs to the terminal record, already folded into
-    // terminal_publisher_ by the finalizer. That snapshot is deliberately not
-    // cleared here: the thread running this deinit is the one that publishes it
-    // next, after teardown.
     terminal_.reset();
     normal_path_claims_.store(0, std::memory_order_release);
-    ready_watchdog_.reset();
     shutdown_ready_.store(false, std::memory_order_release);
     shutdown_signaled_.store(0, std::memory_order_release);
     run_status_.store(0, std::memory_order_release);
-
     aicpu_thread_num_ = 0;
-
-    LOG_INFO("DeInit: Runtime execution state reset");
-
     init_done_.store(false, std::memory_order_release);
     init_failed_.store(false, std::memory_order_release);
     hs_setup_done_.store(false, std::memory_order_release);
     hs_config_done_.store(false, std::memory_order_release);
-    hs_bootstrap_done_.store(false, std::memory_order_release);
     hs_arrived_.store(0, std::memory_order_release);
     hs_release_arrived_.store(0, std::memory_order_release);
     hs_thread_seq_.store(0, std::memory_order_release);
     thread_idx_.store(0, std::memory_order_release);
+    init_failure_arrived_.store(0, std::memory_order_release);
+}
+
+void AicpuExecutor::deinit(Runtime * /*runtime*/) {
+    if (aicore_lifecycle_.cores_retired() && args_dump_services_stopped()) {
+        delete[] args_dump_services_;
+        args_dump_services_ = nullptr;
+        args_dump_service_count_ = 0;
+        args_dump_services_allocated_this_init_ = false;
+    }
+    aicore_lifecycle_.deinit();
+
+    reset_entry_state();
+    LOG_INFO("DeInit: Runtime execution state reset");
 
     LOG_INFO("DeInit: AicpuExecutor reset complete");
 }
@@ -788,18 +540,6 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
         LOG_ERROR("%s", "Invalid argument: null Runtime pointer");
         return -1;
     }
-    if (!aicore_scheduler_runtime_enabled(runtime)) {
-        const bool explicit_legacy = aicore_scheduler_explicit_legacy_enabled(runtime);
-        // Legacy execution also owns the cleanup handshake for the AICores that
-        // were already launched. Run it before rejecting an unmarked fallback.
-        const int32_t legacy_rc = legacy_aicpu_execute(runtime);
-        if (!explicit_legacy && legacy_rc == 0) {
-            LOG_ERROR("A5 HBG: ordinary run reached legacy scheduling without an explicit fallback mode");
-            return -1;
-        }
-        return legacy_rc;
-    }
-
     LOG_INFO("%s", "aicpu_execute: Starting AICPU kernel execution");
 
     tracr_thread_start();
@@ -808,10 +548,11 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     // init() barriers every thread internally until init is complete on the
     // leader (or a thread failed), then returns the status — so a non-zero
     // return is authoritative on all threads and no extra spin is needed.
-    if (g_aicpu_executor.init(runtime) != 0) {
+    const int32_t init_rc = g_aicpu_executor.init(runtime);
+    if (init_rc != 0) {
         LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
-        const int32_t runtime_rc = publish_aicore_scheduler_runtime_error(runtime);
-        return runtime_rc != 0 ? runtime_rc : -1;
+        const int32_t runtime_rc = g_aicpu_executor.settle_run_error(runtime);
+        return runtime_rc != 0 ? runtime_rc : init_rc;
     }
 
     int32_t rc = g_aicpu_executor.run(runtime);
@@ -825,7 +566,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
     if (g_aicpu_executor.completion_gate_.claim_cleanup()) {
         LOG_INFO("aicpu_execute: All threads finished, cleaning up");
         g_aicpu_executor.deinit(runtime);
-        g_aicpu_executor.publish_run_terminal();
+        g_aicpu_executor.handoff_run_terminal();
     }
 
     INSTRUMENTATION_MARK_RESET(g_tracr_thread_idx);

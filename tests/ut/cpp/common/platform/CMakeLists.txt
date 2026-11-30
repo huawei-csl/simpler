@@ -49,6 +49,44 @@ macro(simpler_pmu_arch_a5_define stem)
     endforeach()
 endmacro()
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+platform_case(test_aicore_tls_keys.cpp PER_ARCH PER_RUNTIME
+    SOURCES ${SIMPLER_SRC}/@arch@/platform/sim/aicore/kernel.cpp
+    INCLUDES ${SIMPLER_SRC}/@arch@/platform/sim/aicore
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/runtime
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/common)
+
+foreach(arch a2a3 a5)
+    if(arch STREQUAL "a2a3")
+        set(key_count 6)
+    else()
+        set(key_count 10)
+    endif()
+    foreach(runtime ${SIMPLER_RUNTIMES})
+        simpler_runtime_tag("${runtime}" tag)
+        set(fixture aicore_tls_${arch}_${tag})
+        simpler_ut_includes(${arch} ${runtime} host fixture_includes)
+        add_library(${fixture} SHARED
+            ${SIMPLER_SRC}/${arch}/platform/sim/aicore/kernel.cpp
+            ${CMAKE_SOURCE_DIR}/common/support/aicore_tls_executor_stub.cpp)
+        target_include_directories(${fixture} PRIVATE ${fixture_includes}
+            ${SIMPLER_SRC}/${arch}/platform/sim/aicore)
+        target_compile_options(${fixture} PRIVATE $<$<CXX_COMPILER_ID:GNU>:-fno-gnu-unique>)
+        target_link_libraries(${fixture} PRIVATE pthread)
+        set(test_target test_${arch}_${tag}_aicore_tls_keys)
+        target_compile_definitions(${test_target} PRIVATE
+            TEST_TLS_MODULE_PATH="$<TARGET_FILE:${fixture}>" TEST_TLS_KEY_COUNT=${key_count})
+        target_link_libraries(${test_target} PRIVATE ${CMAKE_DL_LIBS})
+        target_link_options(${test_target} PRIVATE -Wl,--wrap=pthread_setspecific)
+        add_dependencies(${test_target} ${fixture})
+        set_tests_properties(${test_target} PROPERTIES TIMEOUT 30)
+    endforeach()
+endforeach()
+
+else()
+    simpler_ut_exclude_case(test_aicore_tls_keys.cpp)
+endif()
+
 # ---------------------------------------------------------------------------
 # Cases carrying production sources of their own
 # ---------------------------------------------------------------------------
@@ -67,19 +105,14 @@ if(APPLE)
 else()
     set(_mix_lane_gc -Wl,--gc-sections)
 endif()
-foreach(arch a2a3 a5)
-    simpler_ut_add_target(NAME test_${arch}_hbg_mix_lane_priority ARCH ${arch} RUNTIME host_build_graph TIER aicpu
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_priority.cpp
-            ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
-            ${SIMPLER_SRC}/${arch}/runtime/host_build_graph/runtime/scheduler/scheduler_dispatch.cpp
-            ${SIMPLER_SRC}/${arch}/runtime/host_build_graph/runtime/scheduler/scheduler_completion.cpp
-            ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
-        DEFINES SIMPLER_DFX=0 LINK ${arch}_ut_support
-        COMPILE_OPTIONS -ffunction-sections -fdata-sections LINK_OPTIONS ${_mix_lane_gc} TIMEOUT 30)
-endforeach()
-
-target_sources(test_a5_hbg_mix_lane_priority PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../host_build_graph/support/scheduler_drain_a5_stubs.cpp)
+simpler_ut_add_target(NAME test_a2a3_hbg_mix_lane_priority ARCH a2a3 RUNTIME host_build_graph TIER aicpu
+    SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_priority.cpp
+        ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
+        ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_dispatch.cpp
+        ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_completion.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
+    DEFINES SIMPLER_DFX=0 LINK a2a3_ut_support
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections LINK_OPTIONS ${_mix_lane_gc} TIMEOUT 30)
 
 simpler_ut_add_target(NAME test_a2a3_tmr_mix_lane_priority ARCH a2a3 RUNTIME tensormap_and_ringbuffer TIER aicpu
     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_priority.cpp
@@ -92,11 +125,10 @@ simpler_ut_add_target(NAME test_a2a3_tmr_mix_lane_priority ARCH a2a3 RUNTIME ten
 
 
 
-foreach(arch a2a3 a5)
-    simpler_ut_add_target(NAME test_${arch}_hbg_mix_lane_profiling ARCH ${arch} RUNTIME host_build_graph TIER aicpu
-        SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_queue_profiling.cpp
-        DEFINES SIMPLER_DFX=1 SIMPLER_ORCH_PROFILING=1 SIMPLER_SCHED_PROFILING=1 LINK ${arch}_ut_support TIMEOUT 30)
-endforeach()
+# ChipReadyQueue profiling belongs to the A2A3 AICPU scheduler.
+simpler_ut_add_target(NAME test_a2a3_hbg_mix_lane_profiling ARCH a2a3 RUNTIME host_build_graph TIER aicpu
+    SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_queue_profiling.cpp
+    DEFINES SIMPLER_DFX=1 SIMPLER_ORCH_PROFILING=1 SIMPLER_SCHED_PROFILING=1 LINK a2a3_ut_support TIMEOUT 30)
 simpler_ut_add_target(NAME test_a2a3_tmr_mix_lane_profiling ARCH a2a3 RUNTIME tensormap_and_ringbuffer TIER aicpu
     SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/test_mix_lane_queue_profiling.cpp
     DEFINES SIMPLER_DFX=1 SIMPLER_ORCH_PROFILING=1 SIMPLER_SCHED_PROFILING=1 LINK a2a3_ut_support TIMEOUT 30)
@@ -135,6 +167,48 @@ platform_cases(
 # MemoryAllocator byte-counter test: links the SIM impl (std::malloc/free,
 # no CANN) the same way test_buffer_pool_manager pulls unified_log.
 platform_single_case(test_memory_allocator.cpp
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host/memory_allocator.cpp ${HOST_LOG_TEST_SOURCES}
+    INCLUDES ${SIMPLER_LOG_DIR})
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module PRIVATE ${SIMPLER_SRC}/common)
+    add_library(ccu_native_test_module_other SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module_other PRIVATE ${SIMPLER_SRC}/common)
+    target_compile_definitions(ccu_native_test_module_other PRIVATE CCU_TEST_ENTRY_RESULT=33)
+
+    platform_single_case(test_ccu_native_module.cpp
+        SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_native_module.cpp
+        LINK ccu_native_test_module ${CMAKE_DL_LIBS}
+        DEPENDS ccu_native_test_module ccu_native_test_module_other)
+    target_compile_definitions(test_ccu_native_module PRIVATE
+        CCU_TEST_OTHER_MODULE_PATH="$<TARGET_FILE:ccu_native_test_module_other>")
+    set_target_properties(test_ccu_native_module PROPERTIES ENABLE_EXPORTS ON)
+else()
+    simpler_ut_exclude_case(test_ccu_native_module.cpp)
+endif()
+
+simpler_ut_platform_case(test_ccu_domain_registration.cpp SINGLE BARE
+    SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_domain_registration.cpp
+    INCLUDES ${SIMPLER_SRC}/common)
+
+simpler_ut_platform_case(test_ccu_domain_owner.cpp SINGLE BARE
+    SOURCES
+        ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_domain_owner.cpp
+        ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_run_lifecycle.cpp
+    INCLUDES ${SIMPLER_SRC}/common)
+
+simpler_ut_platform_case(test_ccu_run_lifecycle.cpp SINGLE BARE
+    SOURCES ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_run_lifecycle.cpp
+    INCLUDES ${SIMPLER_SRC}/common)
+
+simpler_ut_platform_case(test_ccu_completion.cpp SINGLE BARE
+    INCLUDES ${SIMPLER_SRC}/common)
+
+simpler_ut_platform_case(test_ccu_device_submission.cpp SINGLE BARE
+    INCLUDES ${SIMPLER_SRC}/common)
+# ReportedPool lifecycle: host-only, with the sim allocator as its byte source.
+platform_single_case(test_reported_pool.cpp
     SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/host/memory_allocator.cpp ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${SIMPLER_LOG_DIR})
 
@@ -177,6 +251,12 @@ platform_case(test_scope_stats_retained_runs.cpp PER_ARCH
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
         ${SIMPLER_SRC}/@arch@/platform/sim/host/profiling_copy.cpp
     TIER aicpu)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(arch a2a3 a5)
+        target_link_options(test_${arch}_scope_stats_retained_runs PRIVATE "-Wl,--wrap=pthread_mutex_lock")
+    endforeach()
+endif()
 
 # Who owns a host-built dependency graph between its thread and its file. Not
 # per-arch or per-runtime: the exporter names no runtime symbol — the hand-off
@@ -280,23 +360,10 @@ platform_single_case(test_device_fault_cross_dso.cpp
 # initialized tail the host must not overwrite. Each arch reads that layout out
 # of its own kernel_args.h, so the pair is built per arch.
 #
-# ARCHS a2a3 on the tmr halves: a5's tensormap_and_ringbuffer Runtime has no
-# device-initialized tail at all — its header states extent equals copy size —
-# so it declares no teardown_gates and the boundary these cases pin does not
-# exist there. host_build_graph has the tail on both arches.
 set(KERNEL_ARGS_FIXTURES ${CMAKE_SOURCE_DIR}/support/kernel_args)
 set(KERNEL_ARGS_INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host ${SIMPLER_SRC}/common/worker)
 
-tmr_case(test_kernel_persistent_args.cpp ARCHS a2a3
-    SOURCES  ${KERNEL_PERSISTENT_ARGS_SRC}
-             ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
-             ${CMAKE_CURRENT_SOURCE_DIR}/test_kernel_persistent_args_tmr.cpp
-    INCLUDES ${KERNEL_ARGS_INCLUDES} ${KERNEL_ARGS_FIXTURES})
 
-hbg_case(test_kernel_persistent_args.cpp
-    SOURCES  ${KERNEL_PERSISTENT_ARGS_SRC} ${HBG_COMMON_SHARED_DIR}/runtime.cpp
-             ${CMAKE_CURRENT_SOURCE_DIR}/test_kernel_persistent_args_hbg.cpp
-    INCLUDES ${KERNEL_ARGS_INCLUDES} ${KERNEL_ARGS_FIXTURES})
 
 # Compile the actual onboard helper/allocator without an SDK. support/kernel_args
 # stands in for the CANN headers and must precede the gtest prefix, which on a
@@ -564,6 +631,14 @@ platform_case(test_args_dump_ownership.cpp PER_ARCH PER_RUNTIME
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
         ${SIMPLER_SRC}/@arch@/platform/sim/host/profiling_copy.cpp)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(arch a2a3 a5)
+        foreach(runtime tmr hbg)
+            target_link_options(test_${arch}_${runtime}_args_dump_ownership PRIVATE "-Wl,--wrap=pthread_mutex_lock")
+        endforeach()
+    endforeach()
+endif()
+
 platform_case(test_args_dump_retained_runs.cpp PER_ARCH PER_RUNTIME
     SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_collector.cpp
@@ -584,6 +659,11 @@ platform_case(test_args_dump_read_failure.cpp PER_ARCH PER_RUNTIME
     SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_collector.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_retained_runs.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp)
+
+platform_case(test_args_dump_resumable_producer.cpp PER_ARCH PER_RUNTIME
+    SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp)
 
@@ -630,6 +710,19 @@ set(CAPACITY_REFUSAL_INCLUDES
     ${SIMPLER_COMMON_PLATFORM_DIR}/sim/sim_context
     ${SIMPLER_LOG_DIR}
     ${SIMPLER_SRC}/common/worker)
+
+hbg_case(test_sim_region_banks.cpp
+    SOURCES ${CAPACITY_REFUSAL_SOURCES} ${HBG_COMMON_SHARED_DIR}/runtime.cpp
+    INCLUDES ${CAPACITY_REFUSAL_INCLUDES}
+    DEFINES SIMPLER_RUNTIME_NAME="host_build_graph"
+    LINK ${CMAKE_DL_LIBS})
+
+tmr_case(test_sim_region_banks.cpp
+    SOURCES ${CAPACITY_REFUSAL_SOURCES}
+        ${SIMPLER_SRC}/@arch@/runtime/tensormap_and_ringbuffer/runtime/shared/runtime.cpp
+    INCLUDES ${CAPACITY_REFUSAL_INCLUDES}
+    DEFINES SIMPLER_RUNTIME_NAME="tensormap_and_ringbuffer"
+    LINK ${CMAKE_DL_LIBS})
 
 hbg_case(test_diagnostic_capacity_refusal_phase.cpp
     SOURCES
@@ -823,9 +916,26 @@ platform_cases(
     test_chip_swimlane_handoff_accounting.cpp
     test_chip_swimlane_handoff_identity.cpp
     test_chip_swimlane_joined_diagnostics.cpp
-    test_chip_swimlane_retained_runs.cpp
     PER_ARCH PER_RUNTIME TIER aicpu
     SOURCES ${CHIP_SWIMLANE_CASE_SOURCES})
+
+# The raw-window converter consumes the same real producer/export fixture.
+platform_case(test_chip_swimlane_retained_runs.cpp
+    PER_ARCH PER_RUNTIME TIER aicpu
+    PYUT_EXPORT chip_swimlane_retained_runs
+    SOURCES ${CHIP_SWIMLANE_CASE_SOURCES})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(_arch IN ITEMS a2a3 a5)
+        foreach(_rt IN ITEMS tmr hbg)
+            target_link_options(test_${_arch}_${_rt}_chip_swimlane_retained_runs PRIVATE
+                -Wl,--wrap=link
+                -Wl,--wrap=pthread_mutex_lock
+                -Wl,--wrap=_ZdlPvm
+                -Wl,--wrap=_ZdlPv
+                -Wl,--wrap=_ZnwmSt11align_val_t)
+        endforeach()
+    endforeach()
+endif()
 
 # Both axes, and neither is about what the case covers: the decision under test
 # is header-only and arch-independent, but it names `ChipSwimlaneLevel` and
@@ -893,17 +1003,21 @@ set(NATIVE_ADMISSION_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_entry_cache_qualification.cpp
     ${SIMPLER_SRC}/common/worker/chip_run_lane.cpp
     ${SIMPLER_SRC}/common/worker/chip_worker.cpp
+    ${SIMPLER_SRC}/common/worker/native_submission_state.cpp
     ${SIMPLER_SRC}/common/worker/runtime_module.cpp
     ${SIMPLER_SRC}/common/worker/device_fault_monitor_host.cpp
     ${CMAKE_SOURCE_DIR}/support/native_admission/transport.cpp
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_base.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/aicore_pmu_lease.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/c_api_shared.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_runner_helpers.cpp
-    ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/kernel_persistent_args.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/device_phase_capture.cpp
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host/run_retention_probe.cpp
     ${SIMPLER_SRC}/@arch@/platform/onboard/host/memory_allocator.cpp
+    ${SIMPLER_SRC}/@arch@/platform/onboard/host/context_preparation.cpp
+    ${SIMPLER_SRC}/@arch@/platform/onboard/host/host_regs.cpp
+    ${SIMPLER_SRC}/@arch@/platform/onboard/host/aicpu_affinity_select.cpp
     ${NATIVE_ADMISSION_SHARED_HOST}
     ${SIMPLER_SRC}/@arch@/platform/shared/host/pmu_collector.cpp
     ${SIMPLER_SRC}/@arch@/platform/sim/host/profiling_copy.cpp
@@ -913,6 +1027,7 @@ set(NATIVE_ADMISSION_SOURCES
 set(NATIVE_ADMISSION_INCLUDES
     ${CMAKE_SOURCE_DIR}/support/native_admission
     ${CMAKE_SOURCE_DIR}/support/kernel_args
+    ${SIMPLER_SRC}/@arch@/platform/onboard/host
     ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host
     ${SIMPLER_COMMON_PLATFORM_DIR}/sim/sim_context
     ${SIMPLER_SRC}/common/log
@@ -930,9 +1045,19 @@ hbg_case(test_native_admission.cpp
     INCLUDES_BEFORE ${NATIVE_ADMISSION_INCLUDES}
     DEFINES SIMPLER_RUNTIME_NAME="host_build_graph"
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    foreach(_arch IN ITEMS a2a3 a5)
+        target_sources(test_${_arch}_hbg_native_admission PRIVATE
+            ${CMAKE_SOURCE_DIR}/../py/support/prepare_release_faults.cpp)
+        target_compile_definitions(test_${_arch}_hbg_native_admission PRIVATE SIMPLER_TEST_LINKER_WRAP=1)
+        target_link_options(test_${_arch}_hbg_native_admission PRIVATE
+            "-Wl,--wrap=publish_run_image_impl" "-Wl,--wrap=release_run_bindings_impl")
+    endforeach()
+endif()
 if(TARGET test_a5_hbg_native_admission)
     target_sources(test_a5_hbg_native_admission PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/native_graph_plan.cpp)
+        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/graph_validation.cpp
+        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
 endif()
 tmr_case(test_native_admission.cpp
     SOURCES ${NATIVE_ADMISSION_SOURCES}
@@ -942,6 +1067,32 @@ tmr_case(test_native_admission.cpp
     INCLUDES_BEFORE ${NATIVE_ADMISSION_INCLUDES}
     DEFINES SIMPLER_RUNTIME_NAME="tensormap_and_ringbuffer"
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
+
+add_library(native_observation_orch MODULE
+    ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp)
+foreach(_arch IN ITEMS a2a3 a5)
+    foreach(_rt IN ITEMS tmr hbg)
+        target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE
+            NATIVE_OBSERVATION_ORCH_PATH="$<TARGET_FILE:native_observation_orch>")
+        add_dependencies(test_${_arch}_${_rt}_native_admission native_observation_orch)
+    endforeach()
+endforeach()
+
+# Native capture lifetime cases drive the real PMU lease through exported fake driver symbols.
+foreach(_arch IN ITEMS a2a3 a5)
+    foreach(_rt IN ITEMS tmr hbg)
+        set_target_properties(test_${_arch}_${_rt}_native_admission PROPERTIES ENABLE_EXPORTS ON)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_link_options(test_${_arch}_${_rt}_native_admission PRIVATE -Wl,--wrap=_ZnwmSt11align_val_t)
+        endif()
+        if(_arch STREQUAL "a5")
+            target_compile_definitions(test_${_arch}_${_rt}_native_admission PRIVATE CONTEXT_ARCH_A5=1)
+        else()
+            target_sources(test_${_arch}_${_rt}_native_admission PRIVATE
+                ${SIMPLER_SRC}/a2a3/platform/onboard/host/aicpu_topology_probe.cpp)
+        endif()
+    endforeach()
+endforeach()
 
 # The lease's own case. Declared apart from the bulk list below because it needs
 # the implementation compiled in, and because it resolves the driver's prof
@@ -966,6 +1117,7 @@ simpler_ut_cases(platform_single_case
     test_arena_replacement_transaction.cpp
     test_auto_admission.cpp
     test_caller_device_buffers.cpp
+    test_native_invocation_completion.cpp
     test_context_lifecycle.cpp
     test_device_fault_monitor.cpp
     test_device_health_state.cpp
@@ -974,10 +1126,12 @@ simpler_ut_cases(platform_single_case
     test_host_api.cpp
     test_kernel_entry_validation.cpp
     test_queued_stream_waits.cpp
+    test_prepared_run_resources.cpp
     test_retained_scheduler_storage.cpp
     test_retained_temp_bump.cpp
     test_run_caller_order.cpp
     test_run_completion_fence.cpp
+    test_scratch_pool.cpp
     test_run_drain_decision.cpp
     test_run_drain_result_separation.cpp
     test_run_outcome_decision.cpp
@@ -1033,5 +1187,76 @@ platform_single_case(test_module_thread_value_lifetime.cpp
     DEFINES TEST_MODULE_THREAD_VALUE_PATH="$<TARGET_FILE:module_thread_value_consumer>"
         TEST_MODULE_THREAD_VALUE_PEER_PATH="$<TARGET_FILE:module_thread_value_peer>"
     LINK ${CMAKE_DL_LIBS} DEPENDS module_thread_value_consumer module_thread_value_peer)
+
+platform_single_case(test_aicpu_entry_gate.cpp
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp)
+platform_single_case(test_aicpu_filter_entry_gate.cpp
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/platform_aicpu_affinity.cpp)
+
+set_tests_properties(test_aicpu_entry_gate test_aicpu_filter_entry_gate PROPERTIES TIMEOUT 15)
+
+platform_single_case(test_native_invocation_entry.cpp
+    SOURCES
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp)
+set_tests_properties(test_native_invocation_entry PROPERTIES TIMEOUT 15)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    platform_single_case(test_aicpu_affinity_tls.cpp
+        SOURCES ${SIMPLER_SRC}/common/platform/onboard/aicpu/platform_aicpu_affinity.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp)
+    target_link_options(test_aicpu_affinity_tls PRIVATE
+        -Wl,--wrap=pthread_setspecific -Wl,--wrap=pthread_key_create)
+    set_tests_properties(test_aicpu_affinity_tls PROPERTIES TIMEOUT 20)
+    simpler_ut_add_target(NAME test_aicpu_affinity_tls_sim
+        SOURCES test_aicpu_affinity_tls.cpp
+            ${SIMPLER_SRC}/common/platform/sim/aicpu/platform_aicpu_affinity.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+            ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
+        INCLUDES ${SIMPLER_SRC}/common/platform/include ${SIMPLER_SRC}/common/log/include
+        LINK a2a3_ut_support
+        LINK_OPTIONS -Wl,--wrap=pthread_setspecific -Wl,--wrap=pthread_key_create
+        TIMEOUT 20 LABEL no_hardware)
+
+else()
+    simpler_ut_exclude_case(test_aicpu_affinity_tls.cpp)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+platform_case(test_abort_aicore_startup.cpp PER_ARCH PER_RUNTIME
+    SOURCES
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_SRC}/@arch@/platform/shared/aicpu/platform_regs.cpp
+        ${SIMPLER_SRC}/@arch@/platform/sim/aicpu/inner_platform_regs.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
+        ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
+        ${SIMPLER_SRC}/common/platform/onboard/aicpu/platform_aicpu_affinity.cpp
+    INCLUDES ${SIMPLER_SRC}/@arch@/runtime/@runtime@/runtime
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/common
+        ${SIMPLER_SRC}/@arch@/platform/sim/aicore
+        ${SIMPLER_SRC}/common/platform/sim/aicpu)
+foreach(arch a2a3 a5)
+    foreach(tag hbg tmr)
+        simpler_runtime_from_tag("${tag}" runtime)
+        set(aicore_dir ${SIMPLER_SRC}/${arch}/runtime/${runtime}/aicore)
+        if(arch STREQUAL "a5" AND tag STREQUAL "hbg")
+            target_sources(test_a5_hbg_abort_aicore_startup PRIVATE
+                ${aicore_dir}/entry.cpp
+                ${aicore_dir}/unprofiled.cpp
+                ${aicore_dir}/profiled.cpp
+                ${aicore_dir}/task_profiled.cpp)
+            target_compile_definitions(test_a5_hbg_abort_aicore_startup PRIVATE TEST_CALENDAR_STARTUP=1)
+        else()
+            target_sources(test_${arch}_${tag}_abort_aicore_startup PRIVATE ${aicore_dir}/aicore_executor.cpp)
+        endif()
+        target_link_options(test_${arch}_${tag}_abort_aicore_startup PRIVATE
+            -Wl,--wrap=pthread_setspecific -Wl,--wrap=_Z29platform_aicore_exit_deadlinev)
+        set_tests_properties(test_${arch}_${tag}_abort_aicore_startup PROPERTIES TIMEOUT 30)
+    endforeach()
+endforeach()
+else()
+    simpler_ut_exclude_case(test_abort_aicore_startup.cpp)
+endif()
 
 simpler_ut_glob_cases(platform_case_without_axes)

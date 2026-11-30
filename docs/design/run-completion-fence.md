@@ -1,30 +1,55 @@
 # Run completion fences
 
+A5 Scalar-side publication follows the [shared hardware and scheduling premises](../zh-cn/design/a5-hbg-graph-task/build-execute-separation.md#a5-hardware-principles), including explicit DSB at dependent ld/st and atomic boundaries. A future STARS task notification is not a replacement for the run-completion and resource-retirement proofs defined here; mapped SPR storage alone cannot supply a general event lifetime.
+
 How an onboard run's completion is established, who owns the resources that
 establish it, and what runs queued on the same streams may rely on.
 
 ## Initial publication of the run-result region
 
-Each live call retains its original 280-byte result region through observation.
-An idle slot allocation is reused for an ordinary finalized call; a call that
-reuses an execution slot while its predecessor remains unobserved takes another
-allocation. Preparation snapshots a zero
-`published` marker into the existing launch metadata batch, without copying to
-device. Launch publishes the batch from slot-owned pinned memory on the AICPU
-stream before the entry fork and either kernel. Only a successful publication
-marks the allocation initialized; an error-detail read follows strong observation. The pinned source
-stays live through retirement or quarantine, including failed enqueue attempts.
+Each live call retains its epoch's result region through observation,
+independently of its reusable execution slot. `RunResultStorage` keeps the call's
+read state and a `ReportedPool` lease: the run's finalize ends its internal
+lease, an external retain adds one, and the pool releases the region only when
+both are gone. Late observers never read the successor's result address.
+Sequential finalized calls can reuse the idle region, while overlapping
+observations or model references keep their own pool allocation until the last
+lease ends.
 
-A failed or skipped initial publication leaves the allocation untrusted. Even
-allocator bytes equal to the requested epoch cannot produce a certified read or
-terminal result. Explicit waits use the RTS stream verdict for TMR, legacy HBG,
-and resident HBG. Optional private diagnostics never establish normal success.
-A failure after any async enqueue attempt is Partial and prevents kernel launch.
-Preparation abort discards its unpublished snapshot, and a later attempt stages
-a fresh marker. Once initialized, ordinary slot reuse needs no marker copy:
-per-run epochs distinguish the device's results. This adds eight bytes to an
-uninitialized slot's pinned publication source, with no warm-run transfer or
-latency claim. Cold allocation and other initialization remain outside capture.
+Program execution retains its structured result record. Kernel execution
+requests that record when any diagnostic in its own `CallConfig` is enabled;
+DFX-off eager and captured Kernel calls have no private record. Their existing
+nonzero run epoch still identifies the invocation and Core reports. A zero
+result address means no private publication, independently of that identity.
+Required terminal handoff, signed callback errors and explicit RTS observation
+remain part of execution without a private record.
+
+Kernel context initialization reserves mandatory execution resources before
+warming the initial granted result caches. Only an allocation returning the
+explicit out-of-memory status with no address may leave an optional cache
+missing; other allocation and initialization-copy errors still fail init.
+A requested capture preparation requires initialized backing and refuses before
+publication when it is unavailable. Program and requested eager preparation
+retain strict lazy initialization. No request silently falls back to no record.
+
+For a requested record, cold preparation initializes
+`NativeInvocationResultStorage` once, including its result prefix and private
+replay-evidence tail. Device entry invalidates the current publication before
+every execution. This does not add a host reset task to the captured sequence
+or erase evidence on replay. A failed cold copy retains the original allocation
+for checked cleanup.
+
+Kernel result allocation failures retain the platform's original status.
+Program preserves its existing INTERNAL allocation-failure result and lazy
+record allocation. Initialization-copy and checked-free failures retain their
+original status in both modes; a failed allocation's nonnull output remains
+owned but unusable until checked free succeeds.
+
+Execution progress and normal successful observation perform no private-result
+D2H. An SDK error can request the original call's optional structured detail;
+that detail cannot override the SDK verdict. Only requested result backing admitted for recording
+requires the separate replay-evidence read at external-use cleanup. That read
+never becomes an eager progress or ordinary result-observation prerequisite.
 
 ## The question a stream cannot answer
 
@@ -107,11 +132,15 @@ or replace a stream.
 
 On an execution failure, an owned Program context keeps its bounded device drain
 and reset policy. A borrowed kernel context is poisoned without a device-wide
-drain or reset; the caller owns device recovery. The native eager entry
+drain or reset; the caller owns device recovery. The native entry
 `simpler_launch_run_on_stream` binds a borrowed caller stream to an already
 prepared run. Public `Worker.init(borrowed_context_generation=...)` and
-`Worker.submit(..., caller_stream=...)` use this same native path. Capture/replay
-is rejected by the eager entry.
+`Worker.submit(..., caller_stream=...)` use this same native path. Caller-owned
+Kernel submissions use `simpler_prepare_caller_run` and
+`simpler_submit_run_on_stream` over the common preparation and launch machinery,
+retaining the original run through all model uses when recorded.
+Program has no eager/capture mode selection. The [capture execution contract](native-capture-common-contract.md)
+specifies preparation purpose, recording behavior and support limits.
 
 ## Borrowed caller ordering
 
@@ -194,9 +223,10 @@ keeps references quarantined; borrowed execution never resets or synchronizes
 the whole device. Launch failure does not establish the exit dependency, so
 callers cannot consume output merely because launch returned an error.
 
-This entry is eager-only. It validates the current borrowed RTS context and
-rejects an active caller capture before launch metadata publication. Preparation
-and callable registration take place outside capture. The common eager launch
+The entry validates the current borrowed RTS context. Caller-owned Kernel
+preparation checks read-only HOST controls before orchestration. The original
+run holds live resources until the last use on any execution stream. Program
+capture is refused before changing caller or claim state. The common eager launch
 publishes its Runtime descriptor asynchronously on the actual AICPU stream;
 its entry fork orders the AICore reader behind that copy. The slot retains a
 pinned immutable source through run retirement. A copy attempt marks Partial
@@ -206,7 +236,8 @@ work requires bounded private-stream discharge or quarantine. Bulk HBG arena
 publication and DFX writes retain their own synchronization. The compatibility
 `simpler_kernel_mode_launch` stub and capability bit remain closed; public Worker
 eager uses the shared native lane. Native completion events and their caller
-references are not a captured-graph lifetime contract.
+references remain distinct from a captured-graph lifetime contract. A successful caller-owned submission returns its slot immediately.
+The caller finalizes the original run after ending model and in-flight uses.
 
 A direct L2 Python `Worker` owns the native `_ChipWorker` itself. Its callable
 handles, argument imports, source uses and close journal belong to `Worker`;
@@ -795,5 +826,16 @@ orchestration view before clearing the storage.
 The first descriptor publication still initializes its complete handshake
 prefix. Program descriptor and launch-envelope routes retain their behavior;
 kernel packets require permitted launch transport and cannot silently fall back
-to unvalidated descriptor values. Active capture remains rejected by the eager
-entry. These per-run resources do not provide captured-graph lifetime.
+to unvalidated descriptor values. A caller-owned run keeps its bindings through model destruction
+under the [resource lifetime contract](native-hbg-prepared-lifetime.md).
+
+### Native terminal publication contract
+
+Native completion distinguishes a published private record, a valid unrequested
+record, and invalid producer state. `NotRequested` does not gate normal success;
+`InvalidState` converts success to INTERNAL but never replaces a known functional
+error. Optional diagnostic payload is not required to report that error. The
+actual publisher rejects malformed bindings or records; it does not return an
+RTS DMA failure status. A missing required runtime terminal remains an unknown
+functional outcome, distinct from missing private detail. Physical retirement
+and strong caller-stream observation retain their separate contracts above.

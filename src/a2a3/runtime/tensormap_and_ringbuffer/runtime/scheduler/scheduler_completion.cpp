@@ -114,10 +114,30 @@ void SchedulerContext::complete_slot_task(
         volatile DeferredCompletionSlab *deferred_slab = &deferred_slab_per_core_[core_id][expected_reg_task_id & 1];
         int32_t slab_err = deferred_slab->error_code;
         if (slab_err != SIMPLER_ERROR_NONE) {
+            // Publish the primary fatal before diagnostics: a concurrent tensor
+            // timeout must not win after this completion has reported failure.
+            // Preserve a scheduler error that was already observed before us.
+            const int32_t prior_sched_error = sched_->sm_header->sched_error_code.load(std::memory_order_acquire);
+            const int32_t primary_error = prior_sched_error == SIMPLER_ERROR_NONE ? slab_err : prior_sched_error;
             int32_t expected = SIMPLER_ERROR_NONE;
-            sched_->sm_header->sched_error_code.compare_exchange_strong(
-                expected, slab_err, std::memory_order_acq_rel, std::memory_order_acquire
-            );
+            if (sched_->sm_header->orch_error_code.compare_exchange_strong(
+                    expected, primary_error, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                LOG_ERROR(
+                    "Kernel failure: code=%d task=0x%llx func=%d block=%d core=%d primary_code=%d", slab_err,
+                    (unsigned long long)TaskId::to_uint64(slot_state.task->task_id),
+                    slot_state.task->kernel_id[static_cast<int32_t>(subslot)],
+                    payload_per_core_[core_id][expected_reg_task_id & 1].local_context.block_idx, core_id, primary_error
+                );
+            }
+            // Keep the scheduler channel's own first code/thread diagnostic.
+            // The Host primary is the common fatal-channel CAS winner above.
+            expected = SIMPLER_ERROR_NONE;
+            if (sched_->sm_header->sched_error_code.compare_exchange_strong(
+                    expected, slab_err, std::memory_order_acq_rel, std::memory_order_acquire
+                )) {
+                sched_->sm_header->sched_error_thread.store(thread_idx, std::memory_order_relaxed);
+            }
             completed_.store(true, std::memory_order_release);
             return;
         }
@@ -145,6 +165,23 @@ void SchedulerContext::complete_slot_task(
                 while (!mailbox->try_push_condition(
                     token, e->addr, e->backend_cookie, e->expected_value, e->engine, e->completion_type
                 )) {
+                    if (completed_.load(std::memory_order_acquire)) {
+                        // The consumer may already have stopped. Keep only the
+                        // unforwarded suffix for error-path drain after every
+                        // producer joins; the prefix is now owned by the mailbox.
+                        for (uint32_t j = i; j < cond_count; ++j) {
+                            const volatile auto &source = deferred_slab->entries[j];
+                            volatile auto &target = deferred_slab->entries[j - i];
+                            target.addr = source.addr;
+                            target.backend_cookie = source.backend_cookie;
+                            target.expected_value = source.expected_value;
+                            target.engine = source.engine;
+                            target.completion_type = source.completion_type;
+                            target._pad = 0;
+                        }
+                        deferred_slab->count = cond_count - i;
+                        return;
+                    }
                     sched_->async_wait_list.mpsc_skipped_count.fetch_add(1, std::memory_order_relaxed);
                     SPIN_WAIT_HINT();
                 }
@@ -171,6 +208,7 @@ void SchedulerContext::complete_slot_task(
         // Some subtask of this task registered conditions; finish the
         // registration by handing the slot_state off to the consumer.
         while (!mailbox->try_push_normal_done(slot_state.task->task_id, reinterpret_cast<uint64_t>(&slot_state))) {
+            if (completed_.load(std::memory_order_acquire)) return;
             sched_->async_wait_list.mpsc_skipped_count.fetch_add(1, std::memory_order_relaxed);
             SPIN_WAIT_HINT();
         }

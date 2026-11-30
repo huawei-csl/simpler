@@ -6,22 +6,53 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Domain configuration and production A5 host resource ownership (no device)."""
+"""Communication domain configuration and workspace selection."""
 
-import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
+from simpler import CcuConfig, RdmaConfig, SdmaConfig, UrmaConfig
+from simpler.buffer import AddressSpace
 from simpler.comm_domain import DomainConfig
-
-from simpler_setup.pto_isa import ensure_pto_isa_root
 
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def test_ccu_workspace_mapping_uses_same_configuration_as_name_sequence():
+    named = DomainConfig.capture([0, 1], 4096, [], True, (), ("ccu",))
+    mapped = DomainConfig.capture([0, 1], 4096, [], True, (), {"ccu": CcuConfig()})
+    assert named == mapped
+    assert mapped.workspace_mask() == 8
+    assert mapped.ccu_config().mode == "sched"
+
+
+def test_ccu_mode_is_immutable_and_part_of_domain_reuse_identity():
+    engines = {"ccu": CcuConfig(mode="ms")}
+    saved = DomainConfig.capture([0, 1], 4096, [], True, (), engines)
+    engines["ccu"] = CcuConfig()
+    replacement = DomainConfig.capture([0, 1], 4096, [], True, (), engines)
+    assert saved.ccu_config().mode == "ms"
+    assert saved.difference(replacement).startswith("workspace_configs:")
+    with pytest.raises(AttributeError):
+        saved.ccu_config().mode = "sched"
+
+
+@pytest.mark.parametrize("mode", ["", "MS", "CCU_SCHED", "auto"])
+def test_invalid_ccu_mode_is_rejected_before_allocation(mode):
+    with pytest.raises(ValueError, match="CCU mode"):
+        CcuConfig(mode=mode)
+
+
+@pytest.mark.parametrize("mode", [None, 5, 6, True, []])
+def test_ccu_mode_requires_a_string(mode):
+    with pytest.raises(TypeError, match="CCU mode"):
+        CcuConfig(mode=mode)
+
+
 @pytest.mark.parametrize(
-    "engines,mask", [((), 0), ([], 0), (["sdma"], 1), (["urma"], 2), (["urma", "sdma"], 3), (["rdma"], 4)]
+    "engines,mask", [((), 0), ([], 0), (["sdma"], 1), (["urma"], 2), (["ccu", "sdma"], 9), (["rdma"], 4), (["ccu"], 8)]
 )
 def test_domain_workspace_selection_is_part_of_configuration(engines, mask):
     config = DomainConfig.capture([0, 1], 4096, [], True, (), engines)
@@ -37,7 +68,18 @@ def test_domain_workspace_selection_is_part_of_configuration(engines, mask):
         assert not config.difference(synchronous)
 
 
-@pytest.mark.parametrize("engines", [["unknown"], ["sdma", "sdma"], ["rdma", "sdma"], ["rdma", "urma"]])
+@pytest.mark.parametrize(
+    "engines",
+    [
+        ["unknown"],
+        ["sdma", "sdma"],
+        ["rdma", "sdma"],
+        ["rdma", "urma"],
+        ["sdma", "urma"],
+        ["urma", "ccu"],
+        ["mte", "urma"],
+    ],
+)
 def test_invalid_workspace_requests_are_rejected_before_allocation(engines):
     with pytest.raises(ValueError):
         DomainConfig.capture([0], 4096, [], False, (), engines)
@@ -47,98 +89,6 @@ def test_invalid_workspace_requests_are_rejected_before_allocation(engines):
 def test_workspace_names_require_a_sequence(engines):
     with pytest.raises(TypeError, match="sequence"):
         DomainConfig.capture([0], 4096, [], False, (), engines)
-
-
-@pytest.mark.parametrize("rdma", [False, True])
-def test_a5_host_options_select_rdma(tmp_path, rdma):
-    source = (ROOT / "src/a5/platform/onboard/host/CMakeLists.txt").read_text()
-    selection = source[: source.index("# Pin-resolved checkout path")]
-    (tmp_path / "CMakeLists.txt").write_text(
-        selection + '\nfile(WRITE "${CMAKE_BINARY_DIR}/selected" "${SIMPLER_ENABLE_PTO_RDMA_WORKSPACE}")\n'
-    )
-    subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(tmp_path),
-            "-B",
-            str(tmp_path / "build"),
-            f"-DSIMPLER_CMAKE_DIR={ROOT / 'cmake'}",
-            f"-DCUSTOM_INCLUDE_DIRS={ROOT / 'src/common'}",
-            f"-DSIMPLER_ENABLE_PTO_RDMA_WORKSPACE={'ON' if rdma else 'OFF'}",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert (tmp_path / "build/selected").read_text() == ("ON" if rdma else "OFF")
-
-
-@pytest.fixture(scope="module", params=[False, True])
-def host_resource_binary(request, tmp_path_factory):
-    build = tmp_path_factory.mktemp("comm_workspace_host")
-    cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/cann"))
-    if not (cann / "include/hccl/hccl_comm.h").exists():
-        pytest.skip("production host ownership fixture requires CANN headers, no device")
-    for engine in ("sdma", "urma", "rdma"):
-        header = build / f"pto/comm/async/{engine}/{engine}_workspace_manager.hpp"
-        header.parent.mkdir(parents=True)
-        header.write_text('#include "comm_workspace_managers.h"\n')
-    log = build / "common/unified_log.h"
-    log.parent.mkdir()
-    log.write_text(
-        "#pragma once\n"
-        + "".join(f"#define LOG_{level}(...) ((void)0)\n" for level in ("ERROR", "WARN", "INFO", "DEBUG"))
-    )
-    rdma = request.param
-    defines = []
-    if rdma:
-        defines.append("-DSIMPLER_ENABLE_PTO_RDMA_WORKSPACE=1")
-    isa = Path(ensure_pto_isa_root())
-    binary = build / "host_resources"
-    subprocess.run(
-        [
-            "c++",
-            "-std=c++17",
-            "-UNDEBUG",
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-Wl,--gc-sections",
-            *defines,
-            f"-I{build}",
-            f"-I{isa}/include",
-            f"-I{cann}/include",
-            f"-I{cann}/pkg_inc/base",
-            f"-I{ROOT}/src/a5/platform/include",
-            f"-I{ROOT}/src/common/platform/include",
-            f"-I{ROOT}/src/common",
-            f"-I{ROOT}/src/common/task_interface",
-            f"-I{ROOT}/src/a5/platform/onboard/host",
-            f"-I{ROOT}/tests/ut/py/support",
-            str(ROOT / "tests/ut/py/support/comm_workspaces_host.cpp"),
-            "-ldl",
-            "-o",
-            str(binary),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return binary
-
-
-def test_workspace_domains_keep_resources_isolated_and_rollback_failures(host_resource_binary):
-    subprocess.run([str(host_resource_binary)], check=True, timeout=20)
-
-
-@pytest.mark.parametrize("scenario", ["sdma_destroy", "urma_release", "urma_destroy", "destroy_exception"])
-def test_workspace_cleanup_failure_retains_owner(host_resource_binary, scenario):
-    subprocess.run([str(host_resource_binary), scenario], check=True, timeout=20)
-
-
-@pytest.mark.parametrize("host_resource_binary", [True], indirect=True)
-def test_rdma_workspace_free_failure_retains_owner(host_resource_binary):
-    subprocess.run([str(host_resource_binary), "rdma_release"], check=True, timeout=20)
 
 
 @pytest.mark.parametrize("kind", ["CommWorkspaceKind::COUNT", "static_cast<CommWorkspaceKind>(UINT32_MAX)"])
@@ -158,31 +108,39 @@ def test_invalid_static_workspace_kind_is_rejected_by_compiler(tmp_path, kind):
     assert "invalid communication workspace kind" in result.stderr
 
 
-@pytest.mark.parametrize("ambient", [None, "ON", "OFF"])
-def test_a5_urma_has_no_build_selection(ambient, monkeypatch):
-    from simpler_setup.runtime_builder import _a5_async_workspace_overlay_defines  # noqa: PLC0415
-
-    if ambient is None:
-        monkeypatch.delenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", raising=False)
-    else:
-        monkeypatch.setenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", ambient)
-    assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in _a5_async_workspace_overlay_defines()
-
-
 @pytest.mark.parametrize(
-    "platform,runtime,members,message",
+    "platform,runtime,message",
     [
-        ("a2a3sim", "tensormap_and_ringbuffer", [0, 1], "requires A5"),
-        ("a5", "host_build_graph", [0, 1], "tensormap_and_ringbuffer"),
-        ("a5", "tensormap_and_ringbuffer", [1, 0], "dense prefix"),
+        ("a2a3sim", "tensormap_and_ringbuffer", "requires A5"),
+        ("a5sim", "tensormap_and_ringbuffer", "requires A5"),
+        ("a5", "host_build_graph", "tensormap_and_ringbuffer"),
     ],
 )
-def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime, members, message):
+def test_unsupported_urma_domains_are_rejected_before_control(platform, runtime, message):
     from simpler.worker import Worker  # noqa: PLC0415
 
     worker = Worker(level=3, platform=platform, runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
     with pytest.raises(ValueError, match=message):
-        worker._domain_config(members, 4096, [], False, ("urma",))
+        worker._domain_config([0, 1], 4096, [], False, ("urma",))
+
+
+@pytest.mark.parametrize("members", [(1, 2), (2, 1)])
+def test_device_urma_configuration_preserves_ordered_members(members):
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[1, 2, 3], num_sub_workers=0)
+    config = worker._domain_config(members, 4096, [], False, ("urma",))
+    assert config.members == members
+    assert config.workspace_engines == ("urma",)
+
+
+def test_host_urma_configuration_keeps_dense_prefix_requirement():
+    from simpler.task_interface import AddressSpace  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0)
+    with pytest.raises(ValueError, match="dense prefix"):
+        worker._domain_config([1, 0], 4096, [], False, ("urma",), AddressSpace.HOST)
 
 
 def test_single_rank_urma_configuration_is_delegated_to_provider():
@@ -192,3 +150,81 @@ def test_single_rank_urma_configuration_is_delegated_to_provider():
     config = worker._domain_config([0], 4096, [], False, ("urma",))
     assert config.members == (0,)
     assert config.workspace_engines == ("urma",)
+
+
+@pytest.mark.parametrize(
+    "names,configs",
+    [
+        (("sdma",), {"sdma": SdmaConfig()}),
+        (("urma",), {"urma": UrmaConfig()}),
+        (("rdma",), {"rdma": RdmaConfig()}),
+        (("ccu", "sdma"), {"sdma": SdmaConfig(), "ccu": CcuConfig()}),
+    ],
+)
+def test_default_engine_configurations_equal_legacy_names(names, configs):
+    legacy = DomainConfig.capture([0, 1], 4096, [], True, (), names)
+    configured = DomainConfig.capture([0, 1], 4096, [], True, (), configs)
+    assert configured == legacy
+    assert configured.difference(legacy) == ""
+
+
+@pytest.mark.parametrize("memory_source", [AddressSpace.DEVICE, AddressSpace.HOST])
+def test_engine_configuration_is_snapshotted_and_changes_reuse_identity(memory_source):
+    engines = {"urma": UrmaConfig(jetties_per_aiv=2, sq_depth=512)}
+    saved = DomainConfig.capture([0, 1], 4096, [], True, (), engines, memory_source)
+    engines["urma"] = UrmaConfig()
+    replacement = DomainConfig.capture([0, 1], 4096, [], True, (), engines, memory_source)
+    assert saved.urma_config() == UrmaConfig(jetties_per_aiv=2, sq_depth=512)
+    assert saved.difference(replacement).startswith("workspace_configs:")
+    with pytest.raises(AttributeError):
+        saved.urma_config().sq_depth = 1024
+
+
+@pytest.mark.parametrize(
+    "engines",
+    [
+        {"urma": SdmaConfig()},
+        {"sdma": UrmaConfig()},
+        {"rdma": None},
+        {"urma": {"jetties_per_aiv": 2}},
+    ],
+)
+def test_engine_configuration_type_must_match_name(engines):
+    with pytest.raises(TypeError, match="requires"):
+        DomainConfig.capture([0, 1], 4096, [], True, (), engines)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"jetties_per_aiv": 0},
+        {"jetties_per_aiv": 9},
+        {"jetties_per_aiv": -1},
+        {"sq_depth": -1},
+        {"sq_depth": 3},
+        {"sq_depth": 2**31},
+    ],
+)
+def test_invalid_urma_queue_sizes_fail_before_domain_allocation(kwargs):
+    with pytest.raises(ValueError):
+        UrmaConfig(**kwargs)
+
+
+@pytest.mark.parametrize("kwargs", [{"jetties_per_aiv": True}, {"jetties_per_aiv": 2.5}, {"sq_depth": "512"}])
+def test_urma_queue_sizes_require_integers(kwargs):
+    with pytest.raises(TypeError):
+        UrmaConfig(**kwargs)
+
+
+def test_engine_configs_are_available_when_native_bindings_are_missing():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.modules['_task_interface'] = None; "
+            "from simpler import UrmaConfig, SdmaConfig, RdmaConfig; "
+            "assert UrmaConfig().jetties_per_aiv == 1; SdmaConfig(); RdmaConfig(); "
+            "assert sys.modules['_task_interface'] is None",
+        ],
+        check=True,
+    )

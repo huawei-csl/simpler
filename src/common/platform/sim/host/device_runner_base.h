@@ -23,6 +23,7 @@
  */
 
 #pragma once
+#include "host/aligned_image_storage.h"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -54,6 +55,7 @@
 #include "common/kernel_args.h"
 #include "common/device_phase.h"
 #include "common/device_run_result.h"
+#include "common/native_invocation_evidence.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/dma_workspace.h"
 #include "common/platform_config.h"
@@ -223,11 +225,6 @@ public:
      */
     virtual DrainOutcome drain_execution(ActiveExecution &active) = 0;
     virtual int finalize() = 0;
-    // Arms this thread's host-side dep_gen capture from the run's own config,
-    // before it binds. a2a3 and a5 both override; an arch without dep_gen leaves
-    // the no-op. See the onboard base for why it is not part of
-    // apply_call_config().
-    virtual void arm_host_dep_gen_capture(bool /*enable*/) {}
 
     /**
      * Cross-run retention for the DepGen collector, which lives on the arch
@@ -236,8 +233,7 @@ public:
      * The base owns the latch, the flush and the teardown, so it reaches that
      * collector through these. Defaults are no-ops, so a runner without a
      * DepGen collector inherits today's behaviour and a runtime that captures
-     * its graph on the host is unaffected. Same ownership split as
-     * `arm_host_dep_gen_capture` above.
+     * its graph on the host is unaffected.
      */
     virtual void configure_dep_gen_retention(bool /*enabled*/, std::size_t /*budget_bytes*/) {}
     virtual bool dep_gen_retains_runs() const { return false; }
@@ -317,7 +313,14 @@ public:
 
     // --- Shared methods --------------------------------------------------
 
-    int setup_static_arena(uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size);
+    int setup_static_arena(
+        RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool fixed_heap = false
+    );
+    int setup_static_arena(uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
+        return setup_static_arena(
+            RegionBanks{arena_bank, arena_bank, arena_bank}, gm_heap_size, gm_sm_size, runtime_arena_size
+        );
+    }
 
     void *acquire_pooled_gm_heap(uint32_t arena_bank);
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
@@ -397,6 +400,8 @@ public:
      * "no region" exactly as it did before one existed.
      */
     uint64_t run_result_region_base(uint32_t pipeline_slot);
+    int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
+    int peer_cancel_wait_timeout_ms() const { return -1; }
 
     /**
      * That run's published diagnostic payload, or null when it published none.
@@ -486,6 +491,7 @@ public:
         std::vector<ArgDirection> signature
     );
     int unregister_callable(int32_t callable_id);
+    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)());
     bool has_callable(int32_t callable_id) const;
 
     /**
@@ -550,6 +556,7 @@ public:
     // last_device_wall_ns(). 0 for a phase that was never stamped. Used to emit
     // device-phase trace markers from the sim c_api, mirroring onboard.
     uint64_t last_device_phase_ns(AicpuPhase phase) const { return device_phase_ns_[static_cast<int>(phase)]; }
+    uint64_t last_aicore_wall_ns() const { return aicore_wall_ns_; }
     // Per-phase start offset (ns) on a common device-clock timeline (origin =
     // earliest sub-phase start), so device spans carry a device-domain `ts` and
     // the orch∪sched "Effective" window is computable. 0 for RunWall / unstamped.
@@ -1012,10 +1019,7 @@ protected:
     // std::vector: `resize` would zero every page of a capacity the caller writes
     // a fraction of, and would copy the old bytes on growth for a buffer whose
     // contents mean nothing between binds.
-    struct RetainedSmMirror {
-        std::unique_ptr<std::byte[]> storage;
-        size_t capacity{0};
-    };
+    using RetainedSmMirror = AlignedImageStorage;
     RunResourceSlots<std::shared_ptr<void>> orchestration_scratch_;
     RunResourceSlots<RetainedSmMirror> sm_mirrors_;
 
@@ -1079,7 +1083,7 @@ protected:
         RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;
         RunResourceSlots<std::unique_ptr<ArenaBank>>::Storage arena_banks;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
-        RunResourceSlots<DeviceRunResultRegion>::Storage device_run_results;
+        RunResourceSlots<NativeInvocationResultStorage>::Storage device_run_results;
     };
 
     /** Allocate every per-set resource for `granted`; publishes nothing. */
@@ -1107,6 +1111,7 @@ protected:
     void *device_wall_dev_ptr_{nullptr};
     uint64_t device_wall_ns_{0};
     uint64_t device_phase_ns_[NUM_AICPU_PHASES] = {0};
+    uint64_t aicore_wall_ns_{0};
     // Per-phase start offset (ns) from the earliest sub-phase start; see
     // last_device_phase_start_ns().
     uint64_t device_phase_start_ns_[NUM_AICPU_PHASES] = {0};
@@ -1155,6 +1160,7 @@ protected:
         // hbg path
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        std::shared_ptr<void> calendar_cache;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -1233,7 +1239,7 @@ protected:
      * publishing run's epoch, so a slot still holding an earlier run's record
      * fails the epoch comparison rather than being mistaken for this run's.
      */
-    RunResourceSlots<DeviceRunResultRegion> device_run_results_;
+    RunResourceSlots<NativeInvocationResultStorage> device_run_results_;
     mutable std::mutex retained_result_mu_;
     std::unordered_map<uint64_t, DeviceRunResultRegion> retained_run_results_;
     ArgsDumpCollector dump_collector_;
@@ -1299,7 +1305,7 @@ protected:
 namespace simpler::common::sim_host {
 
 // Shared utility used by ensure_binaries_loaded() / upload_chip_callable_buffer()
-// to materialize an in-memory DSO into /tmp so dlopen can pick it up. mkstemp +
+// to materialize an in-memory DSO into a temporary file for dlopen. mkstemp +
 // fchmod 0755 + write_all + close; on success out_path receives the path.
 bool create_temp_so_file(const std::string &path_template, const uint8_t *data, size_t size, std::string *out_path);
 

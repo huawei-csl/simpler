@@ -44,26 +44,36 @@ def discover_platforms() -> list[str]:
 
 
 def discover_runtimes_for_arch(arch: str) -> list[str]:
-    """Scan src/{arch}/runtime/*/build_config.py for available runtimes."""
-    runtime_dir = PROJECT_ROOT / "src" / arch / "runtime"
-    if not runtime_dir.exists():
+    """The runtimes an unqualified run of this suite covers.
+
+    The default build set, not every runtime under src/{arch}/runtime: the
+    cases parametrized over this list build the runtime they name on demand,
+    so one left out of that set has to be left out here too -- otherwise a
+    suite that builds nothing of it still compiles it, once per platform, to
+    look at the binaries. Naming such a runtime is how it gets built, and a
+    suite that covers it is that runtime's own to add.
+    """
+    if not (PROJECT_ROOT / "src" / arch / "runtime").exists():
         return []
-    return [
-        item.name for item in sorted(runtime_dir.iterdir()) if item.is_dir() and (item / "build_config.py").exists()
-    ]
+    from simpler_setup.platform_info import default_build_runtimes  # noqa: PLC0415
+
+    return default_build_runtimes(arch)
 
 
 @pytest.fixture
 def default_test_platform(request):
     """Provide the default platform for discovery tests.
 
-    Returns the platform specified via --platform, or defaults to a2a3sim.
+    Honor --platform, then use a selected UT simulator. The default is a2a3sim.
     """
     platform = request.config.getoption("--platform")
     if platform:
         return platform
 
-    # Default to a2a3sim for backward compatibility
+    arches = request.config.getoption("--ut-arches")
+    if arches:
+        # Match the stable discovery order when more than one architecture is selected.
+        return next(p for p in discover_platforms() if p.endswith("sim") and arch_from_platform(p) in arches)
     return "a2a3sim"
 
 
@@ -96,15 +106,18 @@ def pytest_generate_tests(metafunc):
             runtimes = discover_runtimes_for_arch(arch)
 
             for runtime in runtimes:
-                # Mark hardware platforms (non-sim) as requiring Ascend
+                # These integration cases compile binaries. Onboard targets need
+                # CANN on the host, while simulator targets use a host compiler.
                 marks = []
                 if not platform.endswith("sim"):
-                    marks.append(
+                    marks = [
+                        pytest.mark.requires_toolkit,
+                        pytest.mark.platforms([platform]),
                         pytest.mark.skipif(
                             not os.getenv("ASCEND_HOME_PATH"),
                             reason=f"ASCEND_HOME_PATH not set; Ascend toolkit required for {platform}",
-                        )
-                    )
+                        ),
+                    ]
 
                 test_params.append(pytest.param(platform, runtime, marks=marks, id=f"{platform}-{runtime}"))
 

@@ -59,8 +59,7 @@
  * copied, or used for overlapping runs while it contains a prepared run. The
  * caller must serialize phase functions for a given context/storage pair;
  * poll/wait/finalize are not concurrent operations on the same run.
- * Error codes: 0 = success, negative = error — see the two disjoint negative
- * bands documented on the PTO_RUNTIME_ERR_* enum below.
+ * Status codes and the meaning of nonterminal wait results are defined in runtime_status/error_codes.h.
  */
 
 #pragma once
@@ -69,6 +68,7 @@
 #include <stdint.h>
 
 #include "device_memory_info.h"
+#include "../runtime_status/error_codes.h"
 
 // simpler_run takes a pointer to the C++ CallConfig POD (task_interface/
 // call_config.h). Forward-declared so this C-linkage header needn't pull the
@@ -86,102 +86,39 @@ typedef void *RuntimeHandle;
 /** Opaque simpler runner handle, not an ACL/RTS current-context handle. */
 typedef void *DeviceContextHandle;
 
-/**
- * Host-side status codes, and the band they are confined to.
- *
- * A negative return from any entry point below names one of two mechanisms, and
- * a caller must be able to tell which from the number alone:
- *
- *   - a **device-latched** runtime code, reported as its own value negated.
- *     Orchestration codes occupy 1..99 and scheduler codes 100 upwards, so the
- *     latched band is -1..-PTO_RUNTIME_LATCHED_CODE_MAX (the codes themselves
- *     are SIMPLER_ERROR_* in src/{arch}/runtime/{runtime}/common/runtime_status.h;
- *     the per-code triage tables are in
- *     docs/troubleshooting/device-error-codes.md).
- *   - a **host-side** code from this enum, at or below PTO_RUNTIME_ERR_BASE.
- *
- * The two bands are disjoint, and a static_assert in each runtime's
- * runtime_maker.cpp holds them apart. So a host-side failure never reports -1
- * (which is SCOPE_DEADLOCK) or -3 (FLOW_CONTROL_DEADLOCK): it reports
- * PTO_RUNTIME_ERR_INTERNAL, or a more specific code from this band.
- */
 enum {
-    /* Ceiling on a device-latched code, and therefore the floor of the latched
-       band once negated. */
-    PTO_RUNTIME_LATCHED_CODE_MAX = 999,
-    /* Highest host-side code; the band descends from here. */
-    PTO_RUNTIME_ERR_BASE = -(PTO_RUNTIME_LATCHED_CODE_MAX + 1),
-    /* A host-side failure whose diagnosis is the log line that preceded it. */
-    PTO_RUNTIME_ERR_INTERNAL = PTO_RUNTIME_ERR_BASE,
-    /* The request names a capability this platform/runtime does not implement. */
-    PTO_RUNTIME_ERR_UNSUPPORTED = PTO_RUNTIME_ERR_BASE - 1,
-    PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE = PTO_RUNTIME_ERR_BASE - 2,
-    /* The call is structurally valid but conflicts with the context's
-       execution mode or lifecycle (e.g. launch before kernel initialization). */
-    PTO_RUNTIME_ERR_INVALID_STATE = PTO_RUNTIME_ERR_BASE - 3,
-    /* A caller supplied an invalid pointer, id, size, or other argument. */
-    PTO_RUNTIME_ERR_INVALID_ARGUMENT = PTO_RUNTIME_ERR_BASE - 4,
-    /* BASE - 5 is reserved for diagnostic collector capacity refusal. */
-    /* A prepare could not take the device resources it needs now, and a
-       consumer that still holds some of them has a retirement this context will
-       reach. The plan is kept and retried once that consumer finishes, so this
-       is a wait rather than a failure and the caller must not discard the run. */
-    SIMPLER_RUNTIME_ERR_RESOURCE_WAIT = PTO_RUNTIME_ERR_BASE - 6,
-    /* A prepare could not take the device resources it needs and no consumer
-       remains whose retirement could supply them: either none ever held any, or
-       this plan has already waited for every one that did. Terminal. */
-    SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE = PTO_RUNTIME_ERR_BASE - 7,
-    /* Reserved for simpler_wait_run: this wait did not observe the result.
-       The run remains live and may be waited/finalized again. Never store this
-       operation result as the execution's terminal error. */
-    SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
-};
-
-/**
- * A launch result that is not a failure of the run.
- *
- * Every diagnostic output slot or terminal bank some enabled owner needs is
- * still held by a run ahead. Nothing was submitted and nothing was admitted:
- * the run keeps its prepared state and may be launched again, unchanged, once
- * `simpler_diagnostic_credit_generation_ctx` advances. A caller that treats it
- * as a failure turns a run that is merely waiting into one that is lost.
- *
- * It takes a value in the host-side band so it cannot collide with a latched
- * device code, and sits in its own enum because the band's other members are
- * externally-contracted legacy names this one does not join.
- */
-enum {
-    SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL = PTO_RUNTIME_ERR_BASE - 5,
-};
-
-/** Return values from simpler_poll_run(). */
-enum {
-    SIMPLER_NATIVE_RUN_POLL_ERROR = PTO_RUNTIME_ERR_INTERNAL,
-    SIMPLER_NATIVE_RUN_POLL_NOT_READY = 0,
-    SIMPLER_NATIVE_RUN_POLL_COMPLETE = 1,
-};
-
-enum {
-    PTO_PIPELINE_CONTRACT_ABI_VERSION = 1,
+    PTO_PIPELINE_CONTRACT_ABI_VERSION = 2,
     PTO_PIPELINE_MAX_RESOURCES = 8,
 };
 
 /**
- * How a resource behaves across the KernelLaunch boundary, which is what
- * decides its copy count: HOST_PER_RUN needs one instance per in-flight run
- * (`pipeline_depth`); DEVICE_SCRATCH and EXEC_HANDLE need exactly one.
+ * How a resource moves across the KernelLaunch boundary. The disposition is
+ * decided by the data flow, not by who populates the region: whether its
+ * content must arrive on every run, and whether the host must read back what
+ * the device wrote.
  */
 typedef enum PipelineResourceClass {
-    /* Carries this run's own content, so the device is still reading the
-       previous run's content while the next run is prepared. */
-    PTO_PIPELINE_HOST_PER_RUN = 0,
-    /* Not rewritten per run: whoever populates it does so once, and device ops
-       run one at a time, so a single instance is reused across runs. */
-    PTO_PIPELINE_DEVICE_SCRATCH = 1,
-    /* Execution context (stream) a run owns while its op runs and is reaped.
-       One instance serves every run: a role is declared once and the platform
-       holds that stream for the runner's lifetime. */
+    /* This run's own content must arrive, so the device may still be reading
+       the previous run's copy while the next run is prepared. One copy per
+       in-flight run, selected by the lease's slot. */
+    PTO_PIPELINE_DELIVERED = 0,
+    /* Neither delivered per run nor read back by the host: whoever populates it
+       does so once, and device ops run one at a time, so one instance is
+       reused across runs. */
+    PTO_PIPELINE_SCRATCH = 1,
+    /* Execution context (stream) a run uses while its op runs and is reaped.
+       One instance per execution role: the platform holds the stream for the
+       runner's lifetime. Not selected by a pipeline slot. */
     PTO_PIPELINE_EXEC_HANDLE = 2,
+    /* The device writes it and the host must read it back at an address it
+       knows. Keyed by run epoch rather than pipeline slot, so an unobserved
+       result is not overwritten by a successor. Declared here to reserve the
+       value; no runtime declares it yet. */
+    PTO_PIPELINE_REPORTED = 3,
+    /* Shared scratch sized by host orchestration. The platform leases the
+       GM heap from its heap pool and the writable runtime image from its
+       runtime arena. Launches sharing a backing must execute in order. */
+    PTO_PIPELINE_POOLED_SCRATCH = 4,
 } PipelineResourceClass;
 
 typedef enum PipelineResourceKind {
@@ -200,9 +137,11 @@ typedef enum PipelineResourceKind {
 typedef struct PipelineResource {
     uint32_t kind;
     uint32_t resource_class;
-    /* Program: must be 0. Kernel: DEVICE_SCRATCH states nonzero required
-       usable bytes per copy; HOST_PER_RUN may state 0 when host orchestration
-       determines its size at bind time. EXEC_HANDLE states 0.
+    /* Program: must be 0. Kernel: SCRATCH states nonzero required usable bytes
+       per copy; DELIVERED may state 0 when host orchestration determines its
+       size at bind time; EXEC_HANDLE states 0; REPORTED states 0 until its
+       pool decides the size at acquire time. POOLED_SCRATCH states 0 in both
+       modes; host orchestration determines its required size before acquire.
        The number is a per-copy requirement for the resource named by `kind`:
        it is neither committed HBM nor a capacity budget, and the declared
        resources are not a complete manifest of what a context commits. */
@@ -212,11 +151,11 @@ typedef struct PipelineResource {
 /**
  * Runtime-owned declaration of resources that cross KernelLaunch.
  *
- * `pipeline_depth` is the only replication count: a resource needs
- * `pipeline_depth` copies unless its class is DEVICE_SCRATCH, which needs one.
- * Per-resource copy counts stay derivable from the class, so a runtime that
- * wants a cheap resource replicated and an expensive one shared says so by
- * classifying them, not by carrying a second global count.
+ * `pipeline_depth` is the only replication count: DELIVERED needs one copy per
+ * in-flight run; SCRATCH, REPORTED and EXEC_HANDLE need one. Per-resource copy
+ * counts stay derivable from the class, so a runtime that wants a cheap
+ * resource replicated and an expensive one shared says so by classifying them,
+ * not by carrying a second global count.
  */
 typedef struct PipelineContract {
     uint32_t abi_version;
@@ -253,10 +192,11 @@ typedef struct NativeRunProvenance {
 /**
  * Ownership token for one pipeline resource slot.
  *
- * `slot_id` selects the per-run/exec-handle copies. `generation` changes every
- * time that slot is leased, so delayed completion or cleanup from an older run
- * cannot mutate resources now owned by its successor. Generation zero is
- * reserved for an invalid/uninitialised lease.
+ * `slot_id` selects the delivered copies; a scratch or reported resource is not
+ * indexed by it. `generation` changes every time that slot is leased, so
+ * delayed completion or cleanup from an older run cannot mutate resources now
+ * owned by its successor. Generation zero is reserved for an invalid or
+ * uninitialised lease.
  */
 typedef struct PipelineSlotLease {
     uint32_t slot_id;
@@ -321,6 +261,8 @@ typedef struct NativeRunDescriptor {
     uint32_t joinable_boundary;
     /** Where this dispatch came from, for diagnostic attribution only. */
     NativeRunProvenance provenance;
+    /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
+    uint64_t ccu_workspace_addr;
 } NativeRunDescriptor;
 
 /**
@@ -603,6 +545,17 @@ size_t get_runtime_alignment(void);
  * context allocates for itself does not come through here and is not nameable by a run.
  */
 void *device_malloc_ctx(DeviceContextHandle ctx, size_t size);
+/** Return zero after releasing storage and its metadata; nonzero leaves the allocation retained. */
+typedef int (*CallerStorageReleaseFn)(void *storage, void *base);
+
+/**
+ * Adopt a fresh allocation. Ownership of storage transfers only on success.
+ * logical_bytes bounds views; physical_bytes includes padding and controls HBM accounting.
+ */
+int device_adopt_caller_buffer_ctx(
+    DeviceContextHandle ctx, void *base, size_t logical_bytes, size_t physical_bytes,
+    CallerStorageReleaseFn release_storage, void *storage
+);
 
 /** Free device memory previously allocated in the given device context. */
 void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr);
@@ -615,9 +568,7 @@ void device_free_ctx(DeviceContextHandle ctx, void *dev_ptr);
  * question and its release cannot be missed.
  *
  * @return 0 when the allocation is gone, PTO_RUNTIME_ERR_INVALID_STATE when a borrow still holds
- *         it — in which case nothing changed. Nothing else: the platform free underneath reports
- *         no status, so 0 means this path did not refuse rather than that the pages are provably
- *         returned.
+ *         it — in which case nothing changed — or the allocator error when storage release fails.
  */
 int device_free_caller_buffer_ctx(DeviceContextHandle ctx, void *dev_ptr);
 
@@ -662,6 +613,14 @@ size_t committed_device_memory_ctx(DeviceContextHandle ctx);
  * Unsupported backends return PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
+
+/**
+ * Optional for platforms whose caller memory is fixed for the device context's lifetime.
+ * A nonnegative core_id selects its application window; -1 selects device-global storage.
+ * On success publish a device address and extent in bytes. A configured device without the
+ * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
+ */
+int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
 
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at
@@ -1079,9 +1038,11 @@ int simpler_run(
  * Build and bind one run into caller-owned opaque storage without launching it.
  * A successful prepare must be paired with simpler_finalize_run(), even when
  * launch is abandoned or fails. The `args` container itself is consumed during
- * prepare and need not remain alive afterward, but every tensor backing buffer
- * referenced by it must remain valid through finalize (which may copy results
- * back to those addresses). See the storage size/alignment/lifetime contract at
+ * prepare and need not remain alive afterward. Tensor backing buffers
+ * must remain valid through finalize, including Program output delivery. Caller-owned
+ * preparation consumes read-only HOST/NONE controls. The caller keeps borrowed
+ * device tensors and the execution environment alive until finalizing the original run.
+ * See the storage size/alignment/lifetime contract at
  * the top of this header. `descriptor` is required and copied before this
  * function returns. A non-null acceptance sink in the descriptor must remain
  * valid until launch returns or the prepared run is finalized without launch.
@@ -1108,8 +1069,17 @@ int simpler_run(
  * sinks. The outer prepare remains owned until it returns or unwinds; a later
  * sequential call is permitted. This guard does not serialize different
  * threads, which remain subject to the context's native reservation rules.
+ *
  */
 int simpler_prepare_run(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+);
+
+/** Prepare a Kernel run for caller-owned submission. Reject writable HOST controls
+ * before orchestration. The caller keeps the original handle, stream and device
+ * tensors through the final execution and retries finalization on cleanup failure. */
+int simpler_prepare_caller_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
     const NativeRunDescriptor *descriptor
 );
@@ -1124,12 +1094,14 @@ int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx);
  * Launch a prepared run. Returns only after the platform has published its
  * real kernel-launch marker, or after execution terminates before that marker.
  * The acceptance sink captured by prepare is published at that marker; an
- * execution failure before the marker leaves it unchanged.
+ * execution failure before the marker leaves it unchanged. Kernel runs may use a caller stream via
+ * simpler_launch_run_on_stream.
  */
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
- * Check the execution environment and reject capture before per-call preparation.
+ * Check the execution environment before per-call preparation. Program mode
+ * also rejects capture. Kernel mode leaves stream submission to RTS.
  * No run is admitted or published. A successful check does not reserve the stream;
  * the caller serializes capture changes and keeps it live through finalization.
  */
@@ -1144,19 +1116,23 @@ int simpler_validate_execution_context(DeviceContextHandle ctx);
 
 /**
  * Submit a prepared native run between the caller stream's preceding and
- * following work. The caller retains its stream and external tensor storage
- * through run finalization. Prepare is a host operation performed outside
- * capture; this eager launch rejects an active/invalidated capture before
- * publication. `predecessor`, when non-null, has the joined-launch contract.
+ * following work. Kernel submission does not query RTS capture status.
+ * The caller keeps its stream, original run and external tensors alive through
+ * finalization, including all uses by a model recorded on the stream. A non-null predecessor
+ * follows the joined-launch contract.
  *
- * Both owned and borrowed contexts use the same native run. A borrowed context
- * requires this explicit stream entry. Poll/wait/finalize retain the run and
- * its event references through the caller's exit wait. A partial enqueue
- * failure poisons the execution domain; it is not a rollback permission.
+ * Host recording support does not qualify the runtime's device replay reset
+ * protocol; repeated hardware replay still requires that implementation.
  */
 int simpler_launch_run_on_stream(
     DeviceContextHandle ctx, RuntimeHandle runtime, void *caller_stream, RuntimeHandle predecessor
 );
+
+/** Submit a run prepared by simpler_prepare_caller_run. Its caller keeps the original handle and
+ * device inputs through its last use. Success releases its submission slot.
+ * Finalize after all uses end, including work on other streams. A failed
+ * submission still requires finalization. Writable host outputs are unsupported. */
+int simpler_submit_run_on_stream(DeviceContextHandle ctx, RuntimeHandle runtime, void *caller_stream);
 
 /**
  * Return nonzero when this context can order one prepared run's native
@@ -1218,6 +1194,13 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
  */
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
+/** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */
+int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
+/** Bind a parent-owned cancellation word before launch. The word must remain
+ * mapped until this native run is finalized; only its parent publishes 0 -> 1.
+ * Unsupported backends leave the run unchanged. */
+int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, const int32_t *request);
+
 /**
  * Internal blocking physical progress under the runtime's existing timeout.
  * Zero proves own boundaries and queued-wait consumption, and retires execution
@@ -1244,6 +1227,8 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * leaves its epoch release marker after successful cleanup. A returned
  * NotStarted transaction supplies that fact; a backend exception or an absent
  * ActiveExecution alone does not. The original launch error remains observable.
+ * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
+ * returned copyback is not repeated and the carrier cannot be launched again.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
@@ -1255,6 +1240,13 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * caller. This operation is required before a worker accepts any run.
  */
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs);
+
+// Internal same-build framework owner operations. Transfer requires independently
+// retired eager DEVICE/NONE work without requested diagnostics/model references.
+// Observation acknowledges a stored original pair only on a returned zero.
+// A prior error remains the return verdict even after all_observed becomes one.
+int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime);
+int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_observed);
 
 /**
  * Committed GM heap base of one arena bank, or 0 when that bank has never been
@@ -1402,14 +1394,15 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * which init entry runs first. simpler_init latches program mode — the
  * exclusive-device path driven through the prepared-run family
  * above. simpler_kernel_mode_init latches kernel mode, which borrows the
- * caller's already-current device. Native eager uses simpler_prepare_run,
- * simpler_launch_run_on_stream, and the shared poll/wait/finalize family.
+ * caller's already-current device. Native calls use the prepared-run family
+ * above. Caller-owned runs use simpler_prepare_caller_run and
+ * simpler_submit_run_on_stream for ordinary submission and graph recording.
  * Its caller edges order the whole operator on the explicitly supplied stream.
  * No borrowed path resets or synchronizes the whole device. Cold-path bring-up
  * and registration synchronize a context-owned stream; partial enqueue cleanup
  * may synchronize the bound caller and private streams to prove references are
- * consumed. Capture/replay and the legacy simpler_kernel_mode_launch entry
- * remain unsupported.
+ * consumed. The caller retains a recorded run through all model uses before
+ * finalization. The legacy simpler_kernel_mode_launch entry is unsupported.
  *
  * Identity is a write-once property of the context, not a state that evolves:
  * ExecutionModeLatch on the platform runner holds it, the first init entry to
@@ -1423,13 +1416,17 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * PTO_RUNTIME_ERR_INVALID_STATE.
  *
  * Each call supplies its own config. TMR init validates config-derived scratch
- * sizes; HBG declares per-run banks whose sizes are determined at bind time.
- * Neither declaration commits those arenas. Native eager calls reuse an arena
- * while its capacity suffices and transactionally replace it when more is
- * needed. Native-run admission protects a shared bank; HBG per-run banks may
- * prepare independently. Failed staging preserves the committed regions.
- * Capture/replay remains unsupported; graph retention of arena addresses is
- * not provided by this eager resource lifecycle.
+ * sizes. HBG uses a fixed GM heap: ring_heap[0] selects its capacity, with zero
+ * selecting 256 MiB. The first successful allocation fixes capacity and address
+ * for the context; later calls must request the same capacity, and preparation
+ * rejects graphs exceeding it. The separate execution arena may grow while
+ * retained runs keep the backing they reference. Failed staging preserves
+ * committed regions. Ordered HBG runs share heap and writable execution storage
+ * but retain their own initial images. Concurrent Host preparation does not
+ * permit overlapping device use of shared scratch; launches and model replays
+ * must preserve the context's execution order.
+ * Caller-owned runs retain the backing named by their prepared resources until
+ * finalization, including while recorded models can still use those addresses.
  *
  * Every host_runtime.so exports all four entries below, so a consumer resolves
  * them unconditionally like the rest of the uniform ABI; supported answers the
@@ -1545,17 +1542,7 @@ int simpler_kernel_mode_prepare_callable(
 
 /**
  * Reserved legacy single-call entry; currently a rejecting stub.
- * Native eager callers use simpler_prepare_run and simpler_launch_run_on_stream.
- *
- * The intended single-call contract is:
- *
- * `args` points to a ChipStorageTaskArgs POD whose tensor addresses are
- * caller-owned device addresses; they are passed through without ever being
- * dereferenced on the host. A launch performs no device malloc/free, no
- * tensor staging, no synchronize, no capture-state query, and no
- * stream-to-model attachment — keeping those out of the launch path is the
- * implementation's obligation. A return of 0 means the sequence was enqueued;
- * device execution may still be in flight and may still fail asynchronously.
+ * Native callers use the prepared-run and caller-stream entries above.
  */
 int simpler_kernel_mode_launch(DeviceContextHandle ctx, int32_t callable_id, const void *args, void *caller_stream);
 

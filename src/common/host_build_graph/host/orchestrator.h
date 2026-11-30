@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -106,9 +107,8 @@ struct OrchestratorState final {
 
     // Hidden alloc tasks complete synchronously inside the orchestrator and
     // therefore bypass the executor's normal worker-completion counter path.
-    // rt_orchestration_done publishes this into RuntimeContext, which is the copy
-    // the device-side executor adds into its completed_tasks_ progress counter
-    // so shutdown/profiling totals remain closed.
+    // Full-arena makers copy this into their device RuntimeContext so the
+    // AICPU executor can include it in shutdown/profiling progress totals.
     int64_t inline_completed_tasks{0};
 
     // Host-only, like everything else here.
@@ -176,14 +176,20 @@ struct OrchestratorState final {
     TaskOutputTensors submit_task(const MixedKernels &mixed_kernels, const CoreTaskArgs &args);
     TaskOutputTensors submit_dummy_task(const CoreTaskArgs &args);
     TaskOutputTensors alloc_tensors(const CoreTaskArgs &args);
-    GraphScopeResult graph_begin(uint64_t graph_key, const GraphTaskArgs &args);
+    GraphScopeResult graph_begin(
+        uint64_t graph_key, const GraphTaskArgs &args,
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint = {}
+    );
     bool graph_prepare(void *recording_handle, const GraphTaskArgs &args);
     void graph_abort(void *recording_handle);
     bool graph_end();
     void graph_commit();
     // Bodies of the two above. Both have several early returns, so the phase
     // record that measures them wraps the call instead of every exit.
-    GraphScopeResult graph_begin_inner(uint64_t graph_key, const GraphTaskArgs &args);
+    GraphScopeResult graph_begin_inner(
+        uint64_t graph_key, const GraphTaskArgs &args,
+        const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint
+    );
     void graph_commit_inner();
     void mark_done();
 };
@@ -218,7 +224,6 @@ static_assert(
 
 struct OrchOps;
 class HostTensorAccessor;
-struct RuntimeContext;
 
 /**
  * What one orchestration call runs against.
@@ -244,10 +249,7 @@ struct OrchContext {
     // caller registered none, which makes get_tensor_data / set_tensor_data fail
     // closed rather than dereference one.
     HostTensorAccessor *tensor_access;
-
-    // The device-side state this call feeds. Reached only where an op genuinely
-    // has to publish into the uploaded image.
-    RuntimeContext *rt;
+    bool retain_graph_config_id{false};
 };
 
 // The .so compiles against the ops-pointer partial definition in orchestration_api.h

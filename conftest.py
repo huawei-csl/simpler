@@ -55,8 +55,10 @@ if sys.platform == "darwin":
 import pytest  # noqa: E402
 
 from simpler_setup import parallel_scheduler as _ps  # noqa: E402
+from simpler_setup import test_coverage as _test_coverage  # noqa: E402
 from simpler_setup import test_environments as _test_environments  # noqa: E402
 from simpler_setup.log_config import DEFAULT_LOG_LEVEL, configure_logging  # noqa: E402
+from simpler_setup.platform_info import ARCHS  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
 from simpler_setup.scene_test import SceneTestLevel, clear_compile_cache, is_manual_for_platform  # noqa: E402
 
@@ -227,8 +229,34 @@ def drain_host_log(tmp_path_factory):
     return _drain
 
 
+def _parse_ut_arches(value):
+    arches = frozenset(arch.strip() for arch in value.split(","))
+    if not arches.issubset(ARCHS):
+        raise argparse.ArgumentTypeError("--ut-arches expects a comma-separated subset of " + ", ".join(ARCHS))
+    return arches
+
+
 def pytest_addoption(parser):
     """Register CLI options."""
+    parser.addoption(
+        "--ut-arches",
+        type=_parse_ut_arches,
+        help="Run shared Python unit tests plus tests for these comma-separated architectures (default: all).",
+    )
+    parser.addoption(
+        "--environment-receipts", action="store_true", help="Verify default-environment execution receipts"
+    )
+    parser.addoption("--environment-parent-plan", default=None, help=argparse.SUPPRESS)
+    parser.addoption("--environment-retry-case", action="append", default=[], help=argparse.SUPPRESS)
+    parser.addoption("--environment-shard-case", action="append", default=[], help=argparse.SUPPRESS)
+    parser.addoption("--require-execution-mode", action="append", default=[])
+    parser.addoption("--verify-feature-coverage", action="store_true", help="Check declared feature obligations")
+    parser.addoption(
+        "--coverage-partition",
+        choices=("main", "sdma", "sdma_fault", "all"),
+        default="all",
+        help="Coverage partition selected by this invocation; CI passes it explicitly",
+    )
     parser.addoption("--platform", action="store", default=None, help="Target platform (e.g., a2a3sim, a2a3)")
     parser.addoption("--device", action="store", default="0", help="Device ID or range (e.g., 0, 4-7)")
     parser.addoption(
@@ -604,10 +632,27 @@ def _validate_level_filters(config) -> None:
         raise pytest.UsageError("--level and --exclude-level cannot be used together")
 
 
+def _configure_ascend_logs(config) -> None:
+    """Keep A5 process/device logs with the JUnit artifacts, including child processes."""
+    report = getattr(config, "_environment_xmlpath", config.getoption("xmlpath", default=None))
+    if config.getoption("--platform", default=None) != "a5" or not report:
+        return
+    if os.environ.get("ASCEND_PROCESS_LOG_PATH"):
+        return
+    log_dir = Path(report).resolve().parent / "ascend"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    patch = pytest.MonkeyPatch()
+    patch.setenv("ASCEND_PROCESS_LOG_PATH", str(log_dir))
+    config.add_cleanup(patch.undo)
+
+
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Register custom markers and apply global config."""
-    config.addinivalue_line("markers", "platforms(list): supported platforms for standalone ST functions")
-    config.addinivalue_line("markers", "requires_hardware: test needs Ascend toolchain and real device")
+    config.addinivalue_line("markers", "platforms(list): supported execution platforms")
+    config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
+    config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
+    config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
     config.addinivalue_line("markers", "device_count(n): number of NPU devices needed")
     config.addinivalue_line(
         "markers", "manual(platforms=None): test runs only when --manual is include or only on selected platforms"
@@ -646,15 +691,23 @@ def pytest_configure(config):
     )
 
     config.addinivalue_line("markers", "test_environment(name): required registered test environment")
+    config.addinivalue_line("markers", "execution_mode(name): Kernel eager or capture_replay")
+    config.addinivalue_line("markers", "runtime_product(name): Kernel or auxiliary product; Program is the default")
+    config.addinivalue_line("markers", "coverage_runtime(name): feature runtime without changing runtime selection")
+    config.addinivalue_line("markers", "coverage_skip(reason, platforms): scoped optional skip exception")
+    if config.getoption("--verify-feature-coverage") and not config.getoption("--environment-receipts"):
+        raise pytest.UsageError("Feature verification requires --environment-receipts")
     try:
         _test_environments.select_environment([], config.getoption("--test-environment"))
         _test_environments.validate_execution(config)
+        _test_environments.claim_result_output(config)
     except ValueError as error:
         raise pytest.UsageError(str(error)) from error
 
     _validate_level_filters(config)
     _validate_diagnostic_flags(config)
     _configure_sanitizer(config)
+    _configure_ascend_logs(config)
 
     # Configure logging unconditionally (not only when --log-level is passed) so
     # simpler's own WARNINGs — e.g. the device-log-timing "no device log written"
@@ -778,6 +831,11 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
         environment_items, environment_deselected = _test_environments.select_environment(
             items, config.getoption("--test-environment", default="default")
         )
+        for option in ("--environment-shard-case", "--environment-retry-case"):
+            assigned = config.getoption(option, default=[])
+            if assigned:
+                environment_deselected.extend(item for item in environment_items if item.nodeid not in assigned)
+                environment_items = [item for item in environment_items if item.nodeid in assigned]
     except ValueError as error:
         raise pytest.UsageError(str(error)) from error
     keep: list = []
@@ -793,6 +851,10 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
         cls = getattr(item, "cls", None)
 
         item_level = _item_scene_level(item)
+        platforms_marker = item.get_closest_marker("platforms")
+        if platform and platforms_marker and platform not in platforms_marker.args[0]:
+            deselected.append(item)
+            continue
 
         if cls is not None and hasattr(cls, "CASES") and isinstance(cls.CASES, list):
             # SceneTestCase class item.
@@ -826,14 +888,16 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
             deselected.append(item)
             continue
 
-        platforms_marker = item.get_closest_marker("platforms")
-        if platforms_marker:
-            if not platform:
+        if platforms_marker and not platform:
+            ut_arches = config.getoption("--ut-arches")
+            sdk_selected = (
+                item.get_closest_marker("requires_toolkit")
+                and ut_arches
+                and not ut_arches.isdisjoint(platforms_marker.args[0])
+            )
+            if not sdk_selected:
                 item.add_marker(pytest.mark.skip(reason="--platform required"))
                 keep.append(item)
-                continue
-            if platform not in platforms_marker.args[0]:
-                deselected.append(item)
                 continue
 
         # runtime-isolation filter for non-@scene_test tests: if the item
@@ -872,6 +936,10 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
         return (sdma_last, 0 if level >= 3 else 1, item.nodeid)
 
     items.sort(key=sort_key)
+    try:
+        _test_coverage.remember_candidates(config, items)
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from error
 
     # The automatic rankN/dN layout is scoped to one same-host L3 Worker. Every
     # level above NODE owns several L3 Workers, each of which numbers its local
@@ -1038,11 +1106,14 @@ def _collect_unclaimed_items(items, resource_specs, l2_runtimes):
 def _strip_value_options(args, options):
     stripped = []
     skip_next = False
-    for arg in args:
+    for index, arg in enumerate(args):
         if skip_next:
             skip_next = False
             continue
         text = str(arg)
+        if text == "--":
+            stripped.extend(args[index:])
+            break
         if text in options:
             skip_next = True
             continue
@@ -1114,6 +1185,7 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg):
     for selector in cfg.getoption("--case", default=None) or []:
         command.extend(["--case", str(selector)])
     command.extend(_resource_child_diagnostic_argv(cfg))
+    command.extend(_test_environments.child_receipt_argv(cfg, [spec.nodeid]))
     return command
 
 
@@ -1321,7 +1393,7 @@ def _emit_resource_failure_summary(
         print("  full output is in the Resource child group above", flush=True)
 
 
-def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
+def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
     """Run Resource → L2 → leftover phases.
 
     The Resource phase dispatches every item that needs a dedicated
@@ -1345,7 +1417,10 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
     manual_mode = cfg.getoption("--manual", default="exclude")
     max_parallel = _resolve_max_parallel(cfg, platform or "", device_ids)
 
-    base_args = _base_pytest_argv(session, strip_options=("--exclude-level", "--runtime", "--level"))
+    strip_options = ["--exclude-level", "--runtime", "--level"]
+    if getattr(cfg, "_environment_plan", None):
+        strip_options.extend(["--junitxml", "--junit-xml", "--environment-parent-plan"])
+    base_args = _base_pytest_argv(session, strip_options=strip_options)
     cwd = session.config.invocation_params.dir
 
     # ----- Phase 1: Resource (L3 classes + standalone resource functions) -----
@@ -1380,15 +1455,17 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
             tag = "PASS" if res.returncode == 0 else f"FAIL rc={res.returncode}"
             nodeid = res.nodeid or "<unknown>"
             header = f"{res.label} nodeid={nodeid} [{tag} {res.duration_s:.1f}s, devices={res.device_ids}]"
+            if res.returncode == 0:
+                print(header, flush=True)
+                return
             spooled = _spool_child_output(nodeid, res.output)
             _emit_group(header, _bounded_child_output(res.output, spooled))
-            if res.returncode != 0:
-                # Out-of-group summary so a reviewer scanning the collapsed
-                # log still sees the failure without having to expand.
-                print(
-                    f"*** FAIL: {nodeid} ({res.label}, devices={res.device_ids}) — expand group above ***",
-                    flush=True,
-                )
+            # Out-of-group summary so a reviewer scanning the collapsed
+            # log still sees the failure without having to expand.
+            print(
+                f"*** FAIL: {nodeid} ({res.label}, devices={res.device_ids}) — expand group above ***",
+                flush=True,
+            )
 
         print(
             f"\nResource phase: {len(jobs)} case(s), pool={device_ids}, max_parallel={max_parallel}",
@@ -1435,6 +1512,18 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
         )
     for rt in l2_runtimes:
         cmd = base_args + ["--resource-child", "--runtime", rt, "--level", "2"]
+        members = (
+            [
+                item.nodeid
+                for item in session.items
+                if getattr(getattr(item, "cls", None), "_st_runtime", None) == rt
+                and _item_scene_level(item) == SceneTestLevel.CHIP
+            ]
+            if getattr(cfg, "_environment_plan", None)
+            else []
+        )
+        receipt_args = _test_environments.child_receipt_argv(cfg, members)
+        cmd += receipt_args
         if xdist_active:
             cmd += xdist_options
         # Per-runtime sink for the in-process poison guards (issue #1110). Each
@@ -1468,11 +1557,14 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
         # guards registered, never from "outcome == skipped", so legitimate
         # skips are untouched.
         deferred = _read_l2_poison_sink(sink_path)
+        retry_base = base_args
+        if deferred and receipt_args:
+            retry_base = base_args + _test_environments.retry_receipt_argv(cfg, Path(sink_path), receipt_args[-1])
         try:
             os.unlink(sink_path)
         except FileNotFoundError:
             pass
-        if deferred and _l2_poison_retry(base_args, rt, deferred, cwd) != 0:
+        if deferred and _l2_poison_retry(retry_base, rt, deferred, cwd) != 0:
             l2_failed = True
             print(f"*** FAIL: L2 {rt} poison-retry — expand group above ***", flush=True)
             if fail_fast:
@@ -1528,10 +1620,101 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912
     return True  # returning True prevents default runtestloop
 
 
+def pytest_sessionstart(session):
+    _test_environments.configure_result_output(session.config)
+
+
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_collection_finish(session):
+    if session.config.getoption("--environment-parent-plan", default=None):
+        for name in ("lfplugin", "nfplugin"):
+            plugin = session.config.pluginmanager.get_plugin(name)
+            if plugin is not None:
+                session.config.pluginmanager.unregister(plugin)
     yield
     _test_environments.prepare_session(session)
+
+
+def _dispatch_direct_environment(session, devices, count):
+    """Partition direct tests without changing their execution or receipt format."""
+    cfg = session.config
+    plan, _ = session._test_environment_receipt
+    base = _base_pytest_argv(
+        session,
+        strip_options=[
+            "--device",
+            "-d",
+            "--max-parallel",
+            "--junitxml",
+            "--junit-xml",
+            "--basetemp",
+            "--environment-parent-plan",
+        ],
+    )
+    paths = []
+    jobs = []
+    stream_output = cfg.getoption("capture", default="fd") in {"no", "tee-sys"}
+    shard_root = Path(tempfile.mkdtemp(prefix=f"{plan.stem}-shards-", dir=plan.parent))
+    for index in range(count):
+        members = [item.nodeid for item in session.items[index::count]]
+        directory = shard_root / f"shard-{index}"
+        directory.mkdir(parents=True, exist_ok=True)
+        result = directory / "results.xml"
+        result.unlink(missing_ok=True)
+        paths.append((result, members))
+        label = f"framework shard {index} ({len(members)} cases)"
+
+        def build(ids, *, _members=members, _directory=directory, _result=result):
+            options = [
+                "--device",
+                str(ids[0]),
+                "--max-parallel",
+                "1",
+                "--environment-parent-plan",
+                str(plan),
+                "--basetemp",
+                str(_directory / "pytest"),
+                "--junitxml",
+                str(_result),
+            ]
+            options.extend(f"--environment-shard-case={nodeid}" for nodeid in _members)
+            command = list(base)
+            separator = command.index("--") if "--" in command else len(command)
+            command[separator:separator] = options
+            return command
+
+        jobs.append(
+            _ps.Job(
+                label=label,
+                device_count=1,
+                build_cmd=build,
+                cwd=str(cfg.invocation_params.dir),
+                isolated_process_group=True,
+                output_path=str(directory / "pytest.log"),
+            )
+        )
+
+    def completed(result):
+        print(f"[framework] {result.label}: rc={result.returncode}; devices={result.device_ids}", flush=True)
+        if result.returncode and not stream_output:
+            print(result.output, flush=True)
+
+    session._direct_environment_results = paths
+    previous_handler = signal.getsignal(signal.SIGTERM)
+
+    def terminate(signum, _frame):
+        state = _ps._active_state
+        if state is not None:
+            _ps._terminate_all(state)
+        os._exit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        results = _ps.run_jobs(jobs, devices, max_parallel=count, on_job_done=completed, stream_output=stream_output)
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
+    session.testsfailed = sum(result.returncode != 0 for result in results)
+    return True
 
 
 def pytest_runtestloop(session):
@@ -1550,6 +1733,24 @@ def pytest_runtestloop(session):
     # If there are no items, nothing to orchestrate.
     if not session.items:
         return
+
+    if session.config.getoption("--test-environment", default="default") == "torch_npu":
+        if session.config.getoption("--environment-parent-plan", default=None):
+            return
+        devices = _parse_device_range(session.config.getoption("--device"))
+        limit = _resolve_max_parallel(session.config, session.config.getoption("--platform") or "", devices)
+        logging_plugin = session.config.pluginmanager.get_plugin("logging-plugin")
+        if (
+            session.config.getoption("usepdb", default=False)
+            or session.config.getoption("trace", default=False)
+            or session.config.getoption("maxfail", default=0)
+            or session.config.getoption("stepwise", default=False)
+            or (logging_plugin is not None and logging_plugin.log_file_handler.baseFilename != os.devnull)
+        ):
+            return
+        count = min(len(devices), limit, len(session.items))
+        if count > 1:
+            return _dispatch_direct_environment(session, devices, count)
 
     # If only L2 items exist in a single runtime and no resource-dispatched
     # jobs (L3 classes or standalone resource functions) are collected, the
@@ -1582,6 +1783,7 @@ def pytest_sessionfinish(session, exitstatus):  # noqa: ARG001
     worker pool) lets those instances die while nanobind is still
     available.
     """
+    _test_environments.update_direct_cache(session)
     clear_compile_cache()
     yield
     _test_environments.finish_session(session)
@@ -1627,6 +1829,10 @@ _ST_CALL_EXCINFO = "_st_call_excinfo"
 # call.excinfo for the side effect and don't touch the result.
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
+    if call.when == "call":
+        for index, (key, _) in enumerate(item.user_properties):
+            if key == "simpler_executed":
+                item.user_properties[index] = (key, "true")
     yield
     # A fixture that depends on st_worker may dispatch during setup. Preserve
     # that error before st_worker's teardown finalizer decides whether its

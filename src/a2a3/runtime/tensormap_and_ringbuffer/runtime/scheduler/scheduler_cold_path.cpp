@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "kernel_error.h"
 #include "scheduler_context.h"
 
 #include "utils/fatal_shutdown_latch.h"
@@ -23,6 +24,7 @@
 #include "aicpu/device_time.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "common/native_invocation_evidence.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
@@ -82,6 +84,18 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
 LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime) {
     if (completed_.load(std::memory_order_acquire)) {
         return LoopAction::BREAK_LOOP;
+    }
+    const uint64_t result_base = get_platform_run_result_base();
+    const uint64_t epoch = get_platform_run_result_epoch();
+    if (result_base != 0 && epoch != 0) {
+        auto *storage = reinterpret_cast<NativeInvocationResultStorage *>(result_base);
+        cache_invalidate_range(&storage->peer_cancel_epoch, sizeof(storage->peer_cancel_epoch));
+        if (__atomic_load_n(&storage->peer_cancel_epoch, __ATOMIC_ACQUIRE) == epoch) {
+            latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_PEER_RUN_FAILED);
+            const int32_t prior = header->sched_error_code.load(std::memory_order_acquire);
+            int32_t expected = SIMPLER_ERROR_NONE;
+            header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
+        }
     }
     int32_t orch_err = header->orch_error_code.load(std::memory_order_acquire);
     if (orch_err != SIMPLER_ERROR_NONE) {
@@ -239,7 +253,7 @@ void SchedulerContext::log_owned_dispatch_records(int32_t thread_idx, StallDumpR
 void SchedulerContext::log_global_stall_diagnostics(
     int32_t trigger_thread_idx, int32_t idle_iterations, int32_t last_progress_count
 ) {
-    int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, submitted_in_ring = 0;
+    int32_t cnt_ready = 0, cnt_waiting = 0, cnt_running = 0, cnt_async_wait = 0, submitted_in_ring = 0;
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
         int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
@@ -291,6 +305,17 @@ void SchedulerContext::log_global_stall_diagnostics(
                 );
                 continue;
             }
+            if (slot_state.has_finished_deferred_subtasks()) {
+                cnt_async_wait++;
+                if (cnt_async_wait > STALL_DUMP_READY_MAX) continue;
+                LOG_WARN(
+                    "[STALL thread=%d idle_iterations=%d] TASK ring=%d task_id=0x%" PRIx64
+                    " state=ASYNC_WAIT fanin_refcount=%d/%d subtasks_done=%d/%d",
+                    trigger_thread_idx, idle_iterations, r, task_id, rc, fi,
+                    slot_state.completed_subtasks.load(std::memory_order_relaxed), slot_state.total_required_subtasks
+                );
+                continue;
+            }
             if (rc >= fi) {
                 cnt_ready++;
                 if (cnt_ready > STALL_DUMP_READY_MAX) continue;
@@ -314,9 +339,9 @@ void SchedulerContext::log_global_stall_diagnostics(
     int32_t c = completed_tasks_.load(std::memory_order_relaxed);
     LOG_WARN(
         "[STALL thread=%d idle_iterations=%d] SUMMARY completed=%d/%d last_progress_iteration=%d "
-        "scan_ready=%d scan_waiting=%d scan_running=%d",
+        "scan_ready=%d scan_waiting=%d scan_running=%d scan_async_wait=%d",
         trigger_thread_idx, idle_iterations, c, effective_total, last_progress_count, cnt_ready, cnt_waiting,
-        cnt_running
+        cnt_running, cnt_async_wait
     );
 }
 
@@ -396,7 +421,8 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
     StallClassification cls{};
     cls.stuck_task_id = TaskId::invalid();
     cls.stuck_core = -1;
-    int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0;
+    int32_t cnt_running = 0, cnt_ready = 0, cnt_waiting = 0, cnt_async_wait = 0;
+    TaskId async_task_id = TaskId::invalid();
     for (int r = 0; r < CHIP_MAX_RING_DEPTH; r++) {
         SharedMemoryRingHeader &ring = *sched_->ring_sched_states[r].ring;
         int32_t ring_task_count = ring.fc.current_task_index.load(std::memory_order_relaxed);
@@ -429,6 +455,14 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
                 cnt_running++;
                 continue;
             }
+            if (slot_state.has_finished_deferred_subtasks()) {
+                if (cnt_async_wait == 0) {
+                    TaskDescriptor *task_ptr = slot_state.task;
+                    async_task_id = task_ptr != nullptr ? task_ptr->task_id : TaskId::invalid();
+                }
+                cnt_async_wait++;
+                continue;
+            }
             int32_t rc = slot_state.fanin_refcount.load(std::memory_order_relaxed);
             int32_t fi = slot_state.fanin_count;
             if (rc >= fi) {
@@ -441,10 +475,12 @@ SchedulerContext::StallClassification SchedulerContext::classify_stall_reason() 
     cls.cnt_running = cnt_running;
     cls.cnt_ready = cnt_ready;
     cls.cnt_waiting = cnt_waiting;
+    cls.cnt_async_wait = cnt_async_wait;
     cls.completed = completed_tasks_.load(std::memory_order_relaxed);
     cls.total = total_tasks_;
     cls.orch_done = orchestrator_done_ ? 1 : 0;
-    cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cls.orch_done);
+    cls.detail = classify_stall_detail(cnt_running, cnt_ready, cnt_waiting, cnt_async_wait, cls.orch_done);
+    if (cls.detail == SIMPLER_STALL_DETAIL_ASYNC_WAIT) cls.stuck_task_id = async_task_id;
     return cls;
 }
 
@@ -459,10 +495,11 @@ int32_t SchedulerContext::handle_timeout_exit(
     StallClassification cls = classify_stall_reason();
     LOG_ERROR(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d sub_class=%s "
-        "completed=%d/%d running=%d ready=%d waiting=%d orch_done=%d stuck_task_id=0x%" PRIx64 " stuck_core=%d",
+        "completed=%d/%d running=%d ready=%d waiting=%d async_wait=%d orch_done=%d stuck_task_id=0x%" PRIx64
+        " stuck_core=%d",
         thread_idx, idle_iterations, idle_iterations, stall_detail_name(cls.detail), cls.completed, cls.total,
-        cls.cnt_running, cls.cnt_ready, cls.cnt_waiting, cls.orch_done, TaskId::to_uint64(cls.stuck_task_id),
-        cls.stuck_core
+        cls.cnt_running, cls.cnt_ready, cls.cnt_waiting, cls.cnt_async_wait, cls.orch_done,
+        TaskId::to_uint64(cls.stuck_task_id), cls.stuck_core
     );
     // Only the thread that wins the code-100 latch publishes the detail/locators,
     // keeping the host-visible sub-class consistent with the latched code.
@@ -472,6 +509,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         header->sched_stall_cnt_running.store(cls.cnt_running, std::memory_order_relaxed);
         header->sched_stall_cnt_ready.store(cls.cnt_ready, std::memory_order_relaxed);
         header->sched_stall_cnt_waiting.store(cls.cnt_waiting, std::memory_order_relaxed);
+        header->sched_stall_cnt_async_wait.store(cls.cnt_async_wait, std::memory_order_relaxed);
         header->sched_stall_orch_done.store(cls.orch_done, std::memory_order_relaxed);
         header->sched_stall_task_id.store(cls.stuck_task_id, std::memory_order_relaxed);
         header->sched_stall_core.store(cls.stuck_core, std::memory_order_relaxed);
@@ -667,7 +705,7 @@ void SchedulerContext::log_chip_swimlane_summary(int32_t thread_idx, [[maybe_unu
 int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
     const int32_t *cores = core_trackers_[thread_idx].core_ids();
     const int32_t core_num = core_trackers_[thread_idx].core_num();
-    if (core_num == 0) return 0;  // orchestrator threads own no core
+    if (core_num == 0) return retirement_error();  // orchestrator threads own no core
 
 #if SIMPLER_DFX
     // A fatal run ends in a host-side device reset, so counters read here would
@@ -682,7 +720,8 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
     }
 #endif
     LOG_INFO("Thread %d: retiring %d cores", thread_idx, core_num);
-    return retire_cores(runtime, cores, core_num);
+    const int32_t rc = retire_cores(runtime, cores, core_num);
+    return rc != 0 ? rc : retirement_error();
 }
 
 int32_t SchedulerContext::retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
@@ -749,7 +788,10 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
         const uint64_t reg_addr = core_exec_states_[core_id].reg_addr;
         if (reg_addr == 0) continue;
         claimed_ids[count] = core_id;
-        targets[count] = {reg_addr, &runtime->get_teardown_gates()[core_id]};
+        targets[count] = {
+            reg_addr, &runtime->get_teardown_gates()[core_id], &runtime->get_workers()[core_id].retired_epoch,
+            get_platform_run_result_epoch()
+        };
         ++count;
     }
     if (count == 0) return 0;
@@ -761,7 +803,17 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     // metadata before a unique retirement claimant can enter this helper.
     const uint64_t deadline = platform_aicore_exit_deadline();
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
+    for (size_t i = 0; i < count; ++i) {
+        if (!released[i]) continue;
+        Handshake *report = &runtime->get_workers()[claimed_ids[i]];
+        aicore_invalidate_retired_report(report);
+        cache_flush_range(report, sizeof(*report));
+        __atomic_fetch_or(&retirement_state_[claimed_ids[i]], RETIREMENT_RELEASED, __ATOMIC_RELEASE);
+    }
+    wmb();
     if (rc != 0) {
+        int32_t expected = 0;
+        retirement_error_.compare_exchange_strong(expected, rc, std::memory_order_acq_rel);
         // Naming the cores is the only signal an unreleased worker leaves: it
         // spins on a gate it cannot log about, and the host sees just a stream
         // timeout. See docs/troubleshooting/a2a3-worker-retirement.md.
@@ -785,6 +837,143 @@ int32_t SchedulerContext::retire_all_cores(Runtime *runtime) {
     return retire_cores(runtime, all, n);
 }
 
+void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result) {
+    result = {};
+    result.run_epoch = get_platform_run_result_epoch();
+    result.core = -1;
+    result.expected_cores = cores_total_num_;
+    result.core_error = retirement_error();
+    for (int32_t core = 0; core < cores_total_num_; ++core) {
+        if ((__atomic_load_n(&retirement_state_[core], __ATOMIC_ACQUIRE) & RETIREMENT_RELEASED) != 0) {
+            ++result.released_cores;
+        } else if (result.core == -1) {
+            result.core = core;
+        }
+    }
+    if (cores_total_num_ == 0 || result.core_error != 0 || result.released_cores != result.expected_cores) {
+        result.source = 1;
+        return;
+    }
+    if (sched_ == nullptr || rt_ == nullptr) {
+        result.async_error = SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
+        return;
+    }
+    const bool incomplete_tracking =
+        sched_->sm_header != nullptr && (is_async_tracking_error(sched_->sm_header->orch_error_code.load()) ||
+                                         is_async_tracking_error(sched_->sm_header->sched_error_code.load()));
+    // No completion or release callback is allowed here. The failed graph's
+    // dependencies stay unsatisfied while outstanding hardware readers finish.
+    auto retire = [&](CompletionCondition &condition, TaskId task, uint32_t source, int32_t core) {
+        const size_t alignment =
+            condition.completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD ? alignof(uint64_t) : alignof(uint32_t);
+        if (condition.engine != ASYNC_ENGINE_SDMA || condition.addr % alignment != 0) {
+            result.async_error = SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
+            result.task_token = TaskId::to_uint64(task);
+            result.source = source;
+            result.core = core;
+            return false;
+        }
+        while (true) {
+            if (condition.completion_type == COMPLETION_TYPE_COUNTER && condition.counter_addr != nullptr) {
+                cache_invalidate_range(const_cast<const uint32_t *>(condition.counter_addr), sizeof(uint32_t));
+            }
+            const CompletionPollResult poll = condition.test();
+            if (poll.state == CompletionPollState::READY) {
+                condition.satisfied = true;
+                condition.retire();
+                ++result.drained_conditions;
+                return true;
+            }
+            if (poll.state == CompletionPollState::FAILED || get_sys_cnt_aicpu() >= deadline) {
+                result.async_error =
+                    poll.state == CompletionPollState::FAILED ? poll.error_code : SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+                result.task_token = TaskId::to_uint64(task);
+                result.source = source;
+                result.core = core;
+                return false;
+            }
+            SPIN_WAIT_HINT();
+        }
+    };
+    auto retire_raw = [&](uint64_t addr, uint64_t cookie, uint32_t expected, uint32_t engine, int32_t type, TaskId task,
+                          uint32_t source, int32_t core) {
+        CompletionCondition condition{};
+        condition.addr = addr;
+        condition.backend_cookie = cookie;
+        condition.expected_value = expected;
+        condition.engine = static_cast<AsyncEngine>(engine);
+        condition.completion_type = type;
+        condition.counter_addr =
+            type == COMPLETION_TYPE_COUNTER ? reinterpret_cast<volatile uint32_t *>(addr) : nullptr;
+        return retire(condition, task, source, core);
+    };
+    auto &waits = sched_->async_wait_list;
+    for (int32_t i = 0; i < waits.count.load(std::memory_order_relaxed); ++i) {
+        auto &entry = waits.entries[i];
+        for (int32_t j = 0; j < entry.condition_count; ++j) {
+            if (!retire(entry.conditions[j], entry.task_token, 2, -1)) return;
+        }
+    }
+    if (rt_->aicore_mailbox != nullptr) {
+        AICoreCompletionMsgView msg{};
+        while (rt_->aicore_mailbox->try_pop(msg)) {
+            if (msg.kind == MSG_KIND_TASK_NORMAL_DONE) continue;
+            if (msg.kind != MSG_KIND_CONDITION || !retire_raw(
+                                                      msg.addr, msg.backend_cookie, msg.expected_value, msg.engine,
+                                                      msg.completion_type, msg.task_token, 3, -1
+                                                  )) {
+                if (result.async_error == 0) result.async_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+                return;
+            }
+        }
+        if (rt_->aicore_mailbox->has_pending()) {
+            result.async_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+            result.source = 3;
+            return;
+        }
+    }
+    for (int32_t core = 0; core < cores_total_num_; ++core) {
+        for (int32_t buffer = 0; buffer < 2; ++buffer) {
+            auto &slab = deferred_slab_per_core_[core][buffer];
+            // FIN/exit stopped this slab's writer. Preserve scheduler-owned
+            // suffix compaction: slab storage is already coherent on AICPU.
+            const uint32_t count = slab.count;
+            const TaskId task = payload_per_core_[core][buffer].local_context.async_ctx.task_token;
+            if (count > MAX_COMPLETIONS_PER_TASK || (count != 0 && !task.is_valid()) ||
+                (slab.error_code != 0 && !is_kernel_error(slab.error_code) &&
+                 !is_async_tracking_error(slab.error_code))) {
+                result.async_error = slab.error_code != 0 && !is_kernel_error(slab.error_code) ?
+                                         slab.error_code :
+                                         SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+                result.source = 4;
+                result.core = core;
+                result.task_token = TaskId::to_uint64(task);
+                return;
+            }
+            if (is_async_tracking_error(slab.error_code) && result.async_error == 0) {
+                // The recorded prefix is still drainable. A failed registration
+                // or malformed SDK event may have omitted other identities, so
+                // retaining their owners remains mandatory after this prefix.
+                result.async_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+                result.source = 4;
+                result.core = core;
+                result.task_token = TaskId::to_uint64(task);
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto &entry = slab.entries[i];
+                if (!retire_raw(
+                        entry.addr, entry.backend_cookie, entry.expected_value, entry.engine, entry.completion_type,
+                        task, 4, core
+                    ))
+                    return;
+            }
+        }
+    }
+    // A wait-list registration failure can lose an identity outside any slab.
+    if (incomplete_tracking && result.async_error == 0) result.async_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+    result.complete = result.async_error == 0 ? 1u : 0u;
+}
+
 // =============================================================================
 // Handshake a contiguous slice of AICore workers. Runs on every AICPU thread in
 // parallel (partitioned by tidx/nthreads); the leader's pre_handshake_init has
@@ -798,7 +987,7 @@ int32_t SchedulerContext::retire_all_cores(Runtime *runtime) {
 // landed, so the shared aic_count_/aiv_count_ are written by one thread only.
 // =============================================================================
 void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32_t nthreads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -936,7 +1125,7 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // ci % active_threads. Same protocol as handshake_partition, but over the owned
 // set instead of a contiguous slice.
 void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads) {
-    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->dev.workers);
+    Handshake *all_handshakes = reinterpret_cast<Handshake *>(runtime->get_workers());
     // This run's identity, latched from KernelArgs at AICPU entry. Non-zero on a
     // native program launch, so only a report stamped with it is this run's;
     // zero on a kernel/persistent launch, which keeps the aicore_done predicate.
@@ -1247,6 +1436,7 @@ int32_t SchedulerContext::pre_handshake_init(
     // Zero all per-core execution state before handshake
     memset(core_exec_states_, 0, sizeof(core_exec_states_));
     memset(retirement_state_, 0, sizeof(retirement_state_));
+    retirement_error_.store(0, std::memory_order_relaxed);
 
     // Wire thread/transition configuration that handshake/assign need to read.
     aicpu_thread_num_ = aicpu_thread_num;
@@ -1472,12 +1662,9 @@ void SchedulerContext::deinit() {
         INSTRUMENTATION_MARK_RESET(sched_thread_num_ + 1 + i);
     }
 
-    // Reset all per-core execution state
-    for (int32_t i = 0; i < RUNTIME_MAX_WORKER; i++) {
-        core_exec_states_[i] = {};
-        core_exec_states_[i].running_reg_task_id = AICPU_TASK_INVALID;
-        core_exec_states_[i].pending_reg_task_id = AICPU_TASK_INVALID;
-    }
+    // Per-core state is initialized by pre_handshake_init before any next-run
+    // consumer is released. All scheduler participants have retired before
+    // this cleanup; no per-core state is consumed until that initialization.
 
     // No per-core memset of payload_per_core_ / deferred_slab_per_core_ here
     // (~300 KB across all cores). They are re-initialized before they can be read:
@@ -1488,9 +1675,9 @@ void SchedulerContext::deinit() {
     // error_code = NONE) are all cleared once per run in init() — the slab is
     // thereafter re-cleared only by the completion path after a deferred task.
     // The consumer side cannot reach a stale slot either: the
-    // drain only services a core's running_reg_task_id, and the loop above
-    // already reset every core_exec_states_[].running/pending_reg_task_id to
-    // AICPU_TASK_INVALID — so no FIN for an undispatched slot is processed, and
+    // drain only services initialized cores: pre_handshake_init clears all
+    // states and handshake publishes INVALID running/pending IDs before dispatch.
+    // Thus no FIN for an undispatched slot is processed, and
     // the count-gated consumer never reads entries[] past the fresh count.
 
     // Reset sync-start drain coordination — a previous run that aborted mid-drain
@@ -1511,6 +1698,7 @@ void SchedulerContext::deinit() {
     orchestrator_done_.store(false, std::memory_order_release);
     completed_.store(false, std::memory_order_release);
     fatal_shutdown_started_.store(false, std::memory_order_release);
+    retirement_error_.store(0, std::memory_order_relaxed);
 
     // Reset core discovery and assignment state
     aic_count_ = 0;

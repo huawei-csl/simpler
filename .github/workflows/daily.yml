@@ -18,20 +18,18 @@ jobs:
     with:
       runs_on: '["macos-latest"]'
       setup_variant: github
-      python_version: "3.10"
 
   ut-macos:
     uses: ./.github/workflows/_ut-no-hardware.yml
     with:
       runs_on: '["macos-latest"]'
       setup_variant: github
-      python_version: "3.10"
 
   st-sim-a2a3:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     uses: ./.github/workflows/_st-sim-a2a3.yml
     with:
       runs_on: ${{ toJSON(matrix.os) }}
@@ -45,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-latest, macos-latest]
     uses: ./.github/workflows/_st-sim-a5.yml
     with:
       runs_on: ${{ toJSON(matrix.os) }}
@@ -56,15 +54,30 @@ jobs:
       session_timeout_seconds: 1800
       job_timeout_minutes: 60
 
-  st-framework-eager-a2a3:
-    uses: ./.github/workflows/_st-framework-eager.yml
+  st-sim-wse:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    uses: ./.github/workflows/_st-sim-wse.yml
+    with:
+      runs_on: ${{ toJSON(matrix.os) }}
+      setup_variant: github
+      include_dfx_smokes: true
+      manual_mode: include
+      scheduler_timeout_ms: "60000"
+      session_timeout_seconds: 1800
+      job_timeout_minutes: 60
+
+  st-framework-a2a3:
+    uses: ./.github/workflows/_st-framework.yml
     with:
       platform: a2a3
       runs_on: '["self-hosted","a2a3"]'
       manual_mode: include
 
-  st-framework-eager-a5:
-    uses: ./.github/workflows/_st-framework-eager.yml
+  st-framework-a5:
+    uses: ./.github/workflows/_st-framework.yml
     with:
       platform: a5
       runs_on: '["self-hosted","a5"]'

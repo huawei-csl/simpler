@@ -14,11 +14,13 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "pto/comm/async/urma/urma_types.hpp"
+#include "pto/comm/async_common/sdma_constants.hpp"
 
 namespace workspace_fixture {
 inline int started[3]{};
@@ -28,6 +30,10 @@ inline int zero_size_engine = -1;
 inline int throw_engine = -1;
 inline int invalid_addr_engine = -1;
 inline int invalid_size_engine = -1;
+inline void *last_workspace[3]{};
+inline uint32_t device_aiv_count = 2;
+inline uint32_t sized_jetties = 0, initialized_jetties = 0, initialized_sq_depth = 0;
+inline uint32_t sized_aivs = 0, initialized_aivs = 0;
 
 class Manager {
 public:
@@ -39,6 +45,7 @@ public:
         }
     }
     bool create(void *addr, uint64_t size) {
+        last_workspace[engine_] = addr;
         ++started[engine_];
         if (!addr || size < GetWorkspaceSize()) return false;
         addr_ = addr;
@@ -47,7 +54,9 @@ public:
         return fail_engine != engine_;
     }
     void *GetWorkspaceAddr() const { return invalid_addr_engine == engine_ ? nullptr : addr_; }
-    uint64_t GetWorkspaceSize() const { return invalid_size_engine == engine_ ? 0 : engine_ == 0 ? 16384 : 8192; }
+    uint64_t GetWorkspaceSize() const {
+        return invalid_size_engine == engine_ ? 0 : engine_ == 0 ? pto::comm::sdma::kSdmaWorkspaceBytes : 8192;
+    }
 
 private:
     int engine_;
@@ -66,7 +75,7 @@ public:
             *size = 0;
             return ACL_ERROR_INVALID_PARAM;
         }
-        *size = 16384;
+        *size = pto::comm::sdma::kSdmaWorkspaceBytes;
         return ACL_SUCCESS;
     }
     bool Init(void *addr, uint64_t size) { return create(addr, size); }
@@ -76,10 +85,23 @@ public:
 namespace pto::comm::urma {
 class UrmaWorkspaceManager : public workspace_fixture::Manager {
 public:
+    static inline bool fail_alloc = false;
+    static void *operator new(std::size_t size, const std::nothrow_t &) noexcept {
+        if (fail_alloc) return nullptr;
+        return ::operator new(size, std::nothrow);
+    }
+    static void operator delete(void *p, const std::nothrow_t &) noexcept { ::operator delete(p); }
+    static void operator delete(void *p) noexcept { ::operator delete(p); }
     UrmaWorkspaceManager() :
         Manager(1) {}
     using Manager::GetWorkspaceSize;
-    static aclError GetWorkspaceSize(uint32_t, uint64_t *size) {
+    static uint32_t QueryDeviceAivCount() { return workspace_fixture::device_aiv_count; }
+    static aclError GetWorkspaceSize(
+        uint32_t, uint64_t *size, UrmaLayout layout = UrmaLayout::PER_PEER, uint32_t aivs = kUrmaAutoAivCount,
+        uint32_t jetties = 1
+    ) {
+        workspace_fixture::sized_jetties = jetties;
+        workspace_fixture::sized_aivs = aivs;
         if (workspace_fixture::zero_size_engine == 1) {
             *size = 0;
             return ACL_ERROR_INVALID_PARAM;
@@ -87,18 +109,26 @@ public:
         *size = 8192;
         return ACL_SUCCESS;
     }
-    bool Init(void *, uint32_t, uint32_t ranks, void *, uint64_t, void *addr, uint64_t size) {
+    bool Init(
+        void *, uint32_t, uint32_t ranks, void *, uint64_t, void *addr, uint64_t size,
+        UrmaLayout layout = UrmaLayout::PER_PEER, uint32_t aivs = kUrmaAutoAivCount, uint32_t jetties = 1,
+        uint32_t depth = 0
+    ) {
+        workspace_fixture::initialized_jetties = jetties;
+        workspace_fixture::initialized_sq_depth = depth;
+        workspace_fixture::initialized_aivs = aivs;
         const bool ok = create(addr, size);
         auto *info = static_cast<UrmaInfo *>(GetWorkspaceAddr());
         if (info == nullptr) return ok;
         info->rankCount = ranks;
-        info->rowsPerPeer = 1;
-        info->jettyCount = ranks;
+        info->jettiesPerCore = jetties;
+        info->rowsPerPeer = (aivs == kUrmaAutoAivCount ? QueryDeviceAivCount() : aivs) * jetties;
+        info->jettyCount = ranks * info->rowsPerPeer;
         info->sqPtr = reinterpret_cast<uint64_t>(info + 1);
-        info->scqPtr = info->sqPtr + ranks * sizeof(UrmaWQCtx);
+        info->scqPtr = info->sqPtr + info->jettyCount * sizeof(UrmaWQCtx);
         auto *sq = reinterpret_cast<UrmaWQCtx *>(info->sqPtr);
         auto *cq = reinterpret_cast<UrmaCqCtx *>(info->scqPtr);
-        for (uint32_t row = 0; row < ranks; ++row) {
+        for (uint32_t row = 0; row < info->jettyCount; ++row) {
             sq[row].headAddr = sq[row].tailAddr = reinterpret_cast<uint64_t>(&sq[row].submittedWqeCount);
             cq[row].tailAddr = sq[row].headAddr;
         }
@@ -108,7 +138,7 @@ public:
 }  // namespace pto::comm::urma
 
 namespace pto::comm::rdma {
-enum class WorkspaceInitResult { READY, FAILED };
+enum class WorkspaceInitResult { READY, FAILED, DISABLED };
 struct WorkspaceConfig {
     uint32_t rankId = 0, rankCount = 0, phyId = 0, qpNum = 1;
     std::string localIp;
@@ -138,6 +168,8 @@ public:
     RdmaWorkspaceManager() :
         Manager(2) {}
     using Manager::GetWorkspaceSize;
+    static WorkspaceInitResult Preflight() { return WorkspaceInitResult::READY; }
+    void SetTraceId(uint32_t) {}
     static aclError GetWorkspaceSize(uint32_t, uint64_t *size, uint32_t) {
         if (workspace_fixture::zero_size_engine == 2) {
             *size = 0;

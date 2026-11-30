@@ -23,6 +23,7 @@
 // needed because bind takes the resolved host-orch entry points as a parameter.
 
 #include <gtest/gtest.h>
+#include "host/host_dependency_capture_scope.h"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,7 @@
 #include <future>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -51,12 +53,34 @@
 #include "runtime.h"
 #include "runtime_core.h"
 #include "host_build_graph/host/orchestrator.h"
+#include "support/calendar_notification_lease.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "task_args.h"
 #include "host/host_phase_records.h"
 #include "host/platform_compile_info.h"
 #include "worker/runtime_c_api.h"
 #include "worker/native_run_context.h"
+#if __has_include("scheduler/wire_types.h")
+#include "scheduler/calendar_wire.h"
+#include "scheduler/scheduler_args_dump.h"
+#include "scheduler/wire_types.h"
+
+namespace {
+const simpler::percounter::PercounterControl *calendar_control(const Runtime &runtime) {
+    const uint64_t address = runtime.dev.scheduler_bootstrap.worker_context_base;
+    for (const auto &region : runtime.pending_publication().prerequisites) {
+        const uint64_t base = reinterpret_cast<uint64_t>(region.device_target);
+        if (address < base || address - base > region.bytes ||
+            sizeof(simpler::percounter::PercounterControl) > region.bytes - (address - base))
+            continue;
+        return reinterpret_cast<const simpler::percounter::PercounterControl *>(
+            static_cast<const uint8_t *>(region.source) + (address - base)
+        );
+    }
+    return nullptr;
+}
+}  // namespace
+#endif
 
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
@@ -81,7 +105,7 @@ using TestOrchFinishFunc = void (*)();
 struct TestHostOrchEntryPoints {
     TestOrchEntryFunc entry{nullptr};
     TestOrchBindFunc bind{nullptr};
-    TestOrchFinishFunc finish{nullptr};
+    TestOrchFinishFunc finish{+[]() {}};
 };
 
 // An orchestration that submits nothing: this suite is about the ledger, and a
@@ -212,6 +236,8 @@ struct FakeHostApi {
     std::unordered_set<void *> live;
     std::vector<uint8_t> gm_heap;
     std::vector<uint8_t> runtime_arena;
+    size_t requested_arena_bytes{0};
+    size_t requested_heap_bytes{0};
     std::vector<uint8_t> sm_mirror;
     std::vector<uint8_t> definition_staging;
     // The section the bind handed to the carrier, and how many times it did.
@@ -456,6 +482,52 @@ void concurrent_graph_recording_orch_entry(const ChipTaskArgs &) {
     orch.graph_commit();
 }
 
+void scalar_dump_orch_entry(const ChipTaskArgs &) {
+    CoreTaskArgs args;
+    args.add_scalar(uint32_t{37});
+    args.launch_spec.set_block_num(5);
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    ASSERT_TRUE(g_orch_runtime->orchestrator->submit_task(kernels, args).task_id().is_valid());
+}
+
+void native_scalar_dump_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    GraphTaskArgs boundary;
+    boundary.add_scalar(uint32_t{37});
+    const auto graph = orch.graph_begin(0x526, boundary);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+    CoreTaskArgs child;
+    child.add_scalar(graph.params->scalar(0));
+    child.launch_spec.set_block_num(3);
+    MixedKernels kernels{};
+    kernels.aic_kernel_id = kernels.aiv0_kernel_id = kernels.aiv1_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(kernels, child).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+void pending_inline_dump_orch_entry(const ChipTaskArgs &) {
+    auto &orch = *g_orch_runtime->orchestrator;
+    CoreTaskArgs producer;
+    producer.add_scalar(uint32_t{13});
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    const auto producer_id = orch.submit_task(kernels, producer).task_id();
+    ASSERT_TRUE(producer_id.is_valid());
+    CoreTaskArgs control;
+    control.add_scalar(uint32_t{37});
+    control.set_dependencies(&producer_id, 1);
+    ASSERT_TRUE(orch.submit_dummy_task(control).task_id().is_valid());
+    EXPECT_FALSE(orch.sm_header->tasks.is_completed(1));
+}
+
+void native_inline_dump_orch_entry(const ChipTaskArgs &args) {
+    pending_inline_dump_orch_entry(args);
+    native_scalar_dump_orch_entry(args);
+}
+
 void ordinary_orch_entry(const ChipTaskArgs &) {
     CoreTaskArgs args;
     MixedKernels kernels{};
@@ -519,8 +591,10 @@ void fake_set_retained(void *, uint32_t, void *addr, size_t size) {
     g_fake->retained_addr = addr;
     g_fake->retained_size = size;
 }
-int fake_setup_static_arena(void *, uint32_t, size_t heap, size_t, size_t arena) {
+int fake_setup_static_arena(void *, uint32_t /*pipeline_slot*/, RegionBanks, size_t heap, size_t, size_t arena) {
     if (g_fake->arena_status != 0) return g_fake->arena_status;
+    g_fake->requested_arena_bytes = arena;
+    g_fake->requested_heap_bytes = heap;
     g_fake->gm_heap.assign(std::max<size_t>(heap, kAlign) + kAlign, 0);
     g_fake->runtime_arena.assign(std::max<size_t>(arena, kAlign) + kAlign, 0);
     return 0;
@@ -529,7 +603,7 @@ void *aligned_in(std::vector<uint8_t> &v) {
     auto raw = reinterpret_cast<uintptr_t>(v.data());
     return reinterpret_cast<void *>((raw + kAlign - 1) & ~static_cast<uintptr_t>(kAlign - 1));
 }
-void *fake_acquire_gm_heap(void *, uint32_t) { return aligned_in(g_fake->gm_heap); }
+void *fake_acquire_gm_heap(void *, uint32_t /*pipeline_slot*/, uint32_t) { return aligned_in(g_fake->gm_heap); }
 void *fake_acquire_runtime_arena(void *, uint32_t) { return aligned_in(g_fake->runtime_arena); }
 int fake_acquire_sm_mirror(void *, uint32_t, size_t bytes, size_t alignment, void **out) {
     g_fake->sm_mirror.assign(bytes + alignment, 0);
@@ -689,6 +763,10 @@ const HostApiOps &fake_ops() {
         r.acquire_pooled_runtime_arena = fake_acquire_runtime_arena;
         r.acquire_sm_mirror = fake_acquire_sm_mirror;
         r.acquire_run_image_staging = fake_acquire_run_image_staging;
+        r.acquire_scheduler_notifications = [](void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
+                                               SchedulerDoneNotifications *out) {
+            return scheduler_test::acquire_notifications(purpose, count, out);
+        };
         r.host_phase_pool_arm = [](void *, uint32_t, int) -> void * {
             return g_fake->arm_phase_pool();
         };
@@ -740,11 +818,11 @@ protected:
     // A Runtime as init leaves it: bind derives block_dim as
     // worker_count / PLATFORM_CORES_PER_BLOCKDIM and fails before it reaches the
     // staging ledger if that is zero.
-    static void init_runtime(Runtime &rt) {
-        rt.dev.worker_count = PLATFORM_CORES_PER_BLOCKDIM;
+    static void init_runtime(Runtime &rt, int clusters = 1) {
+        rt.dev.worker_count = clusters * PLATFORM_CORES_PER_BLOCKDIM;
         for (int i = 0; i < rt.dev.worker_count; ++i) {
-            rt.dev.workers[i].core_type = CoreType::AIV;
-            rt.dev.workers[i].physical_core_id = static_cast<uint32_t>(i);
+            rt.get_workers()[i].core_type = CoreType::AIV;
+            rt.get_workers()[i].physical_core_id = static_cast<uint32_t>(i);
         }
     }
 
@@ -809,7 +887,7 @@ protected:
     }
 
     FakeHostApi fake_;
-    HostApi api_{nullptr, 0, 0, 0, &fake_ops()};
+    HostApi api_{nullptr, 0, 0, 1, &fake_ops()};
     TestHostOrchEntryPoints eps_{empty_orch_entry, empty_orch_bind};
 };
 
@@ -848,6 +926,7 @@ protected:
 // hbg used to reject it: the staging loop handed it to HostTensorAccessor::add,
 // which refuses an empty region, and the bind failed with "no host view". TRB
 // has always passed it through, and hbg now matches.
+
 TEST_F(HbgBindLedgerTest, AnEmptyTensorIsPassedThroughAndTakesNoSlice) {
     Runtime runtime;
     init_runtime(runtime);
@@ -917,20 +996,42 @@ TEST_F(HbgBindLedgerTest, PreparingTheRunImageDoesNotPublishIt) {
 
     // Consumed: a second publication is an error, not a second write.
     EXPECT_EQ(runtime.pending_publication().bytes, 0u);
+    auto initial = runtime.prepared_publication();
+    ASSERT_NE(initial, nullptr);
+    EXPECT_EQ(initial->source, source);
+    EXPECT_EQ(initial->device_target, target);
+    EXPECT_EQ(initial->bytes, bytes);
     EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(copies_to_target(), 1u);
 
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    EXPECT_EQ(runtime.prepared_publication(), nullptr);
+    EXPECT_EQ(initial->source, source);
+    EXPECT_EQ(initial->bytes, bytes);
 }
 
-// One trace spans preparation and publication. The image's H2D segment is the
-// publication's to record, and the trace the bind armed has to still be open when
-// it does — a trace that ended at the bind's return would drop the segment
-// silently, leaving the timeline with no host-to-device handover for the run's
-// largest transfer. Asserted against a real record pool: the kind has to be
-// present with the published byte count, and other segments have to be there too,
-// so a recorder that was never armed cannot pass this by recording nothing.
-TEST_F(HbgBindLedgerTest, ThePublicationRecordsTheArenaH2dSegment) {
+TEST_F(HbgBindLedgerTest, CapturedPublicationKeepsNotificationResourcesAfterBindingsRelease) {
+    Runtime runtime;
+    init_runtime(runtime);
+    auto resource = std::make_shared<uint32_t>(0);
+    std::weak_ptr<uint32_t> lifetime = resource;
+    runtime.retain_pending_resource(resource);
+    resource.reset();
+    runtime.retain_prepared_publication(runtime.take_pending_publication());
+    auto captured = runtime.prepared_publication();
+    ASSERT_NE(captured, nullptr);
+    ASSERT_EQ(captured->resources.size(), 1u);
+    runtime.clear_pending_publication();
+    runtime.clear_prepared_publication();
+    EXPECT_FALSE(lifetime.expired());
+    captured.reset();
+    EXPECT_TRUE(lifetime.expired());
+}
+
+// Preparation and metadata staging share one trace. The staging segment names
+// the host work even on a synchronous fallback backend; it is not a device
+// upload anchor. The actual launch-owned enqueue is outside the bind interval.
+TEST_F(HbgBindLedgerTest, ThePublicationRecordsTheImageStagingSegment) {
     Runtime runtime;
     init_runtime(runtime);
     std::vector<uint8_t> payload(64, 0x33);
@@ -944,19 +1045,51 @@ TEST_F(HbgBindLedgerTest, ThePublicationRecordsTheArenaH2dSegment) {
 
     // The bind recorded its own segments, so the pool is live and armed.
     EXPECT_GT(fake_.phase_records_total(), 0u) << "no phase records at all: the recorder was never armed";
-    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindArenaH2d), 0u) << "the bind recorded a copy it did not perform";
+    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindImageStage), 0u)
+        << "the bind recorded image staging it did not perform";
 
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
 
     uint64_t recorded_bytes = 0;
-    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindArenaH2d, &recorded_bytes), 1u)
-        << "the publication's host-to-device segment was dropped";
-    EXPECT_EQ(recorded_bytes, published_bytes) << "the segment's byte count is not the one published";
+    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindImageStage, &recorded_bytes), 1u)
+        << "the publication's host staging segment was dropped";
+    EXPECT_EQ(recorded_bytes, published_bytes) << "the segment's byte count is not the staged image size";
     // The trace closes once, over preparation and publication together.
     EXPECT_EQ(fake_.phase_finish_calls, 1u);
 
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
     EXPECT_EQ(fake_.phase_finish_calls, 1u) << "releasing a published run closed a second trace";
+}
+
+TEST_F(HbgBindLedgerTest, StagedImageRecordsHostWorkWithoutAnUploadAnchor) {
+    Runtime runtime;
+    init_runtime(runtime);
+    std::vector<uint8_t> payload(64, 0x33);
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(payload));
+    ArgDirection sig[1] = {ArgDirection::INOUT};
+    ASSERT_EQ(bind(runtime, args, sig, 1), 0);
+    const auto copies_before = fake_.copies.size();
+    std::vector<HostMetadataRegion> staged;
+    HostApiOps ops = fake_ops();
+    ops.stage_launch_metadata = [](void *context, uint32_t, const HostMetadataRegion *regions, size_t count) {
+        auto &snapshot = *static_cast<std::vector<HostMetadataRegion> *>(context);
+        snapshot.assign(regions, regions + count);
+        return 0;
+    };
+    HostApi api(&staged, 0, 0, 1, &ops);
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api), 0);
+    ASSERT_FALSE(staged.empty());
+    EXPECT_EQ(fake_.copies.size(), copies_before);
+    EXPECT_TRUE(fake_.phase_records.device_upload_records().empty());
+    size_t stages = 0;
+    for (const auto &record : fake_.phase_records.records())
+        if (std::strcmp(host_phase_kind_name(static_cast<HostPhaseKind>(record.kind)), "image_stage") == 0) {
+            ++stages;
+            EXPECT_EQ(record.payload, runtime.prepared_publication()->bytes);
+        }
+    EXPECT_EQ(stages, 1u);
+    ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
 // A preparation nobody publishes still closes its trace exactly once, at the
@@ -1004,6 +1137,60 @@ TEST_F(HbgBindLedgerTest, AnUnpublishedBindLeavesTheImageTargetUnwritten) {
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
+TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
+    for (auto entry : {empty_orch_entry, ordinary_orch_entry, recording_orch_entry}) {
+        SCOPED_TRACE(entry == recording_orch_entry ? "Graph" : entry == empty_orch_entry ? "empty" : "ordinary");
+        eps_ = {entry, capture_orch_bind};
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+        const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
+        const uint64_t entries[] = {0x1000};
+        runtime.set_callable_tables(
+            objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1
+        );
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto &publication = runtime.pending_publication();
+        const auto *arena = static_cast<const char *>(fake_acquire_runtime_arena(nullptr, 0));
+        const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
+        ASSERT_NE(publication.source, nullptr);
+        ASSERT_NE(sm, nullptr);
+        const auto published_bytes = publication.bytes;
+        const bool resident = std::strcmp(get_platform(), "a5sim") == 0;
+        if (resident) {
+            EXPECT_EQ(sm, arena);
+            EXPECT_EQ(publication.device_target, arena);
+            EXPECT_EQ(fake_.requested_arena_bytes, published_bytes);
+            EXPECT_EQ(runtime.get_prebuilt_arena_base(), nullptr);
+            EXPECT_EQ(runtime.get_prebuilt_runtime_offset(), 0u);
+        } else {
+            ASSERT_EQ(runtime.get_prebuilt_arena_base(), arena);
+            EXPECT_GT(sm, arena);
+            EXPECT_LT(static_cast<const char *>(publication.device_target), sm);
+            const auto *rt = reinterpret_cast<const RuntimeContext *>(
+                static_cast<const char *>(publication.source) +
+                (runtime.get_prebuilt_runtime_offset() - (static_cast<const char *>(publication.device_target) - arena))
+            );
+            EXPECT_NE(rt->scheduler, nullptr);
+            EXPECT_NE(rt->aicore_mailbox, nullptr);
+            EXPECT_EQ(fake_.requested_arena_bytes, static_cast<size_t>(sm - arena) + runtime.dev.sm_image_bytes);
+        }
+#if __has_include("scheduler/wire_types.h")
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        EXPECT_EQ(control->graph_invocation_count, entry == recording_orch_entry ? 1u : 0u);
+#endif
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        if (!resident) {
+            const auto *header = static_cast<const SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
+            EXPECT_EQ(header->tasks.total_tasks, runtime.dev.host_total_tasks);
+        }
+    }
+}
+
 // What the device image is allowed to contain. The boundary is already a
 // grouped host-only tail; naming the other side makes it checkable by content:
 // the uploaded bytes are the descriptor and nothing behind it, so a value only
@@ -1036,12 +1223,10 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     const size_t image_bytes = runtime_device_initialized_prefix_size(runtime);
     const size_t extent_bytes = runtime_device_extent_size(runtime);
     ASSERT_EQ(extent_bytes, sizeof(DeviceRuntimeLaunchDesc));
-    ASSERT_EQ(steady_bytes, offsetof(DeviceRuntimeLaunchDesc, workers))
-        << "a steady-state run must stop before the handshake region";
-    ASSERT_EQ(image_bytes, offsetof(DeviceRuntimeLaunchDesc, teardown_gates))
-        << "no publication may reach the device-initialized gate tail";
-    ASSERT_LT(steady_bytes, image_bytes) << "the handshake region is still in the steady upload";
-    ASSERT_LT(image_bytes, extent_bytes) << "the gate tail is still crossing to the device";
+    ASSERT_EQ(steady_bytes, sizeof(DeviceRuntimeLaunchDesc));
+    ASSERT_EQ(image_bytes, sizeof(DeviceRuntimeLaunchDesc));
+    ASSERT_EQ(steady_bytes, image_bytes);
+    ASSERT_EQ(image_bytes, extent_bytes);
     ASSERT_LT(image_bytes, sizeof(Runtime)) << "the whole object is still crossing to the device";
 
     // Search the longest thing the host ever publishes — the initializing
@@ -1071,7 +1256,7 @@ TEST_F(HbgBindLedgerTest, TheDeviceImageCarriesNoHostOnlyBytes) {
     EXPECT_EQ(uploaded.sm_image_bytes, runtime.dev.sm_image_bytes);
     EXPECT_EQ(uploaded.gm_sm_ptr_, runtime.get_gm_sm_ptr());
     EXPECT_EQ(uploaded.prebuilt_runtime_offset_, runtime.get_prebuilt_runtime_offset())
-        << "the last device-read field ahead of the handshake region must be inside the upload";
+        << "the retained prebuilt-arena ABI field must be inside the upload";
     EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 }
 
@@ -1141,35 +1326,38 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
     EXPECT_EQ(fake_.orchestration_count, 1);
     const bool native = std::strcmp(get_platform(), "a5sim") == 0;
     const auto &pending = runtime.pending_publication();
-    ASSERT_EQ(pending.prerequisites.size(), static_cast<size_t>(native));
-    EXPECT_EQ(fake_.section_publications, native ? 0u : 1u);
-    EXPECT_EQ(
-        runtime.get_graph_section_source(), native ? GraphSectionSource::None : GraphSectionSource::LaunchEnvelope
-    );
+    ASSERT_EQ(pending.prerequisites.size(), native ? 2u : 0u);
+    EXPECT_EQ(fake_.section_publications, 1u);
+    EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::LaunchEnvelope);
     EXPECT_EQ(runtime.get_graph_section_bytes(), fake_.published_section.size());
     EXPECT_EQ(runtime.get_graph_section_base(), 0u);
     uint64_t packed_bytes = 0;
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindGraphPack, &packed_bytes), 1u);
     EXPECT_GT(packed_bytes, 0u);
-    if (!native) EXPECT_EQ(packed_bytes, fake_.published_section.size());
+    // A5 records the aligned pack allocation and publishes through the last framed Definition.
+    EXPECT_EQ(
+        packed_bytes, native ? (fake_.published_section.size() + GRAPH_DEFINITION_OBJECT_ALIGN - 1) &
+                                   ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1) :
+                               fake_.published_section.size()
+    );
     auto *image_target = pending.device_target;
     const auto image_bytes = pending.bytes;
-    std::vector<uint8_t> scheduler_snapshot;
-    if (native) {
-        const auto &region = pending.prerequisites.front();
+    std::vector<std::vector<uint8_t>> scheduler_snapshots;
+    std::vector<const void *> scheduler_targets;
+    for (const auto &region : pending.prerequisites) {
+        scheduler_targets.push_back(region.device_target);
         const auto *source = static_cast<const uint8_t *>(region.source);
-        scheduler_snapshot.assign(source, source + region.bytes);
+        scheduler_snapshots.emplace_back(source, source + region.bytes);
     }
     ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
-    ASSERT_EQ(fake_.copies.size(), 1u + static_cast<size_t>(native));
+    ASSERT_EQ(fake_.copies.size(), 1u + scheduler_snapshots.size());
     EXPECT_EQ(fake_.copies.back().dst, image_target);
     EXPECT_EQ(fake_.copies.back().bytes, image_bytes);
-    if (native)
-        EXPECT_EQ(std::memcmp(fake_.copies.front().dst, scheduler_snapshot.data(), scheduler_snapshot.size()), 0);
-    EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
-    EXPECT_EQ(fake_.copies.size(), 1u + static_cast<size_t>(native));
-    EXPECT_EQ(fake_.section_publications, native ? 0u : 1u);
-    EXPECT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    for (size_t i = 0; i < scheduler_snapshots.size(); ++i) {
+        EXPECT_EQ(fake_.copies[i].dst, scheduler_targets[i]);
+        EXPECT_EQ(fake_.copies[i].bytes, scheduler_snapshots[i].size());
+        EXPECT_EQ(std::memcmp(scheduler_targets[i], scheduler_snapshots[i].data(), scheduler_snapshots[i].size()), 0);
+    }
 }
 
 TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
@@ -1270,9 +1458,8 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
     );
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     uint32_t resident_mode = 0;
-    uint32_t graph_mode = 0;
-    // A5 keeps ordinary, MIX and Graph nodes in one resident state. A2/A3
-    // carries Definitions through its AICPU launch package.
+    // A5 publishes a calendar control for ordinary, MIX and Graph tasks.
+    // Both architectures carry Definitions through the launch package.
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, mixed_orch_entry, ordinary_orch_entry}) {
         SCOPED_TRACE(entry == recording_orch_entry ? "graph" : entry == mixed_orch_entry ? "mixed" : "ordinary");
         const bool resident = a5;
@@ -1285,9 +1472,9 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
         EXPECT_EQ(fake_.copy_count, 0);
         const auto &pending = runtime.pending_publication();
-        // Native Definitions share the scheduler-state publication.
-        ASSERT_EQ(pending.prerequisites.size(), static_cast<size_t>(resident));
-        EXPECT_EQ(fake_.section_publications, definitions && !a5 ? 1u : 0u);
+        // A5 publishes the calendar rows and the control as separate regions.
+        ASSERT_EQ(pending.prerequisites.size(), resident ? 2u : 0u);
+        EXPECT_EQ(fake_.section_publications, definitions ? 1u : 0u);
         std::vector<void *> destinations;
         std::vector<std::vector<uint8_t>> snapshots;
         for (const auto &region : pending.prerequisites) {
@@ -1297,33 +1484,17 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
             snapshots.emplace_back(source, source + region.bytes);
         }
         if (a5) {
-            // The bootstrap inputs are host-authored and per run, not per worker:
-            // workers[i].aicpu_ready and .task now carry the AICPU's handshake alone.
-            // Worker i derives its own context from the base, which the AICore does
-            // through scheduler_worker_context_address; that derivation is covered by
-            // test_a5_hbg_scheduler_bootstrap and not re-asserted here.
             const uint32_t mode = runtime.dev.scheduler_bootstrap.runtime_mode;
             const uint64_t base = runtime.dev.scheduler_bootstrap.worker_context_base;
             EXPECT_NE(mode, 0u);
-            if (resident) {
-                if (resident_mode == 0) resident_mode = mode;
-                EXPECT_EQ(mode, resident_mode);
-                const auto &scheduler = pending.prerequisites.front();
-                EXPECT_GE(base, reinterpret_cast<uint64_t>(scheduler.device_target));
-                EXPECT_LT(base, reinterpret_cast<uint64_t>(scheduler.device_target) + scheduler.bytes);
-            } else {
-                EXPECT_EQ(base, 0u) << "legacy launch must not borrow a previous scheduler";
-                EXPECT_NE(mode, resident_mode);
-                if (definitions) {
-                    if (graph_mode == 0) graph_mode = mode;
-                    EXPECT_EQ(mode, graph_mode);
-                } else {
-                    EXPECT_NE(mode, graph_mode);
-                }
-            }
+            if (resident_mode == 0) resident_mode = mode;
+            EXPECT_EQ(mode, resident_mode);
+            const auto &scheduler = pending.prerequisites.back();
+            EXPECT_GE(base, reinterpret_cast<uint64_t>(scheduler.device_target));
+            EXPECT_LT(base, reinterpret_cast<uint64_t>(scheduler.device_target) + scheduler.bytes);
             for (int i = 0; i < runtime.get_worker_count(); ++i) {
-                EXPECT_EQ(runtime.dev.workers[i].task, 0u) << "handshake state is the AICPU's to write";
-                EXPECT_EQ(runtime.dev.workers[i].aicpu_ready, 0u);
+                EXPECT_EQ(runtime.get_workers()[i].task, 0u) << "handshake state is the AICPU's to write";
+                EXPECT_EQ(runtime.get_workers()[i].aicpu_ready, 0u);
             }
         }
         destinations.push_back(pending.device_target);
@@ -1365,8 +1536,8 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, mixed_orch_entry}) {
         SCOPED_TRACE(entry == recording_orch_entry ? "graph" : entry == mixed_orch_entry ? "mixed" : "ordinary");
-        // The run image, plus a resident scheduler state where one is selected.
-        const size_t regions = 1 + static_cast<size_t>(a5);
+        // A5 publishes two metadata regions before the run image.
+        const size_t regions = a5 ? 3 : 1;
         for (size_t failure = 1; failure <= regions; ++failure) {
             SCOPED_TRACE(failure);
             fake_.copy_count = 0;
@@ -1398,7 +1569,7 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
             eps_ = {definitions ? recording_orch_entry : ordinary_orch_entry, capture_orch_bind};
             ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
             const auto &replacement = runtime.pending_publication();
-            ASSERT_EQ(replacement.prerequisites.size(), static_cast<size_t>(resident));
+            ASSERT_EQ(replacement.prerequisites.size(), resident ? 2u : 0u);
             for (const auto &region : replacement.prerequisites) {
                 EXPECT_EQ(region.phase, HostPhaseKind::Count);
             }
@@ -1407,13 +1578,9 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
                 const uint64_t base = runtime.dev.scheduler_bootstrap.worker_context_base;
                 EXPECT_NE(mode, 0u);
                 EXPECT_EQ(mode, failed_mode);
-                if (resident) {
-                    const auto &scheduler = replacement.prerequisites.front();
-                    EXPECT_GE(base, reinterpret_cast<uint64_t>(scheduler.device_target));
-                    EXPECT_LT(base, reinterpret_cast<uint64_t>(scheduler.device_target) + scheduler.bytes);
-                } else {
-                    EXPECT_EQ(base, 0u) << "legacy call must not reuse the failed scheduler";
-                }
+                const auto &scheduler = replacement.prerequisites.back();
+                EXPECT_GE(base, reinterpret_cast<uint64_t>(scheduler.device_target));
+                EXPECT_LT(base, reinterpret_cast<uint64_t>(scheduler.device_target) + scheduler.bytes);
             }
             ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
             ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
@@ -1513,7 +1680,7 @@ TEST_F(HbgBindLedgerTest, OldReleaseDoesNotCloseSuccessorTrace) {
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(predecessor, args, nullptr, 0), 0);
     ASSERT_EQ(publish_run_image_impl(&predecessor, &api_), 0);
-    HostApi successor_api{nullptr, 1, 1, 0, &fake_ops()};
+    HostApi successor_api{nullptr, 1, 1, 2, &fake_ops()};
     uint64_t win[4] = {8, 0, 0, 0};
     ASSERT_EQ(
         bind_callable_to_runtime_impl(&successor, &successor_api, &args, &eps_, nullptr, 0, win, nullptr, nullptr), 0
@@ -1522,7 +1689,7 @@ TEST_F(HbgBindLedgerTest, OldReleaseDoesNotCloseSuccessorTrace) {
     ASSERT_EQ(release_run_bindings_impl(&predecessor, &api_), 0);
     EXPECT_EQ(fake_.phase_finish_calls, finishes_before);
     ASSERT_EQ(publish_run_image_impl(&successor, &successor_api), 0);
-    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindArenaH2d), 1u);
+    EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindImageStage), 1u);
     EXPECT_EQ(release_run_bindings_impl(&successor, &successor_api), 0);
 }
 
@@ -1799,12 +1966,12 @@ TEST_F(HbgHostAccessContractTest, DisjointDeviceWriterDoesNotGrantHostAccess) {
 // Everything below drives the a5 resident scheduler path, which only that
 // runtime stands up: a2a3 schedules on the AICPU throughout and acquires no
 // scheduler-state storage at all.
-class HbgResidentSchedulerStorageTest : public HbgBindLedgerTest {
+class HbgCalendarStorageTest : public HbgBindLedgerTest {
 protected:
     void SetUp() override {
         HbgBindLedgerTest::SetUp();
         if (std::strcmp(get_platform(), "a5sim") != 0) {
-            GTEST_SKIP() << "only a5 host_build_graph stands up a resident scheduler region";
+            GTEST_SKIP() << "only a5 host_build_graph publishes a calendar region";
         }
     }
 
@@ -1824,7 +1991,7 @@ protected:
 
     void *published_scheduler_target(const Runtime &rt) const {
         const auto &prerequisites = rt.pending_publication().prerequisites;
-        return prerequisites.empty() ? nullptr : prerequisites.front().device_target;
+        return prerequisites.empty() ? nullptr : prerequisites.back().device_target;
     }
 
     // Keep the predecessor's runner settings in place while preparing another
@@ -1887,6 +2054,14 @@ protected:
         ASSERT_GT(first.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
         const size_t predecessor_bytes = slot(0).capacity;
         const auto predecessor_host = slot(0).host;
+#if __has_include("scheduler/wire_types.h")
+        const auto check_diagnostics = [](const Runtime &rt, int level) {
+            const auto *control = calendar_control(rt);
+            ASSERT_NE(control, nullptr);
+            EXPECT_EQ(control->profile_buffers_offset != 0, level >= 2);
+        };
+        check_diagnostics(*first.runtime, before_level);
+#endif
         ASSERT_EQ(
             bind_callable_to_runtime_impl(
                 second.runtime.get(), &second.host_api, &args, &eps_, nullptr, 0, window, nullptr, nullptr
@@ -1894,13 +2069,11 @@ protected:
             0
         );
         ASSERT_GT(second.runtime->dev.scheduler_bootstrap.worker_context_base, 0u);
-        // Identical task shape, distinct fresh slots: only the current run's
-        // optional PMU cells or activity buffers can change the requested size.
-        if (after_pmu > before_pmu || after_level > before_level) {
-            EXPECT_GT(slot(1).capacity, predecessor_bytes);
-        } else {
-            EXPECT_LT(slot(1).capacity, predecessor_bytes);
-        }
+        // Optional cells can occupy alignment padding without changing total capacity.
+#if __has_include("scheduler/wire_types.h")
+        check_diagnostics(*second.runtime, after_level);
+        check_diagnostics(*first.runtime, before_level);
+#endif
         EXPECT_EQ(slot(0).capacity, predecessor_bytes);
         EXPECT_EQ(slot(0).host, predecessor_host);
         EXPECT_EQ(runner.pmu, before_pmu);
@@ -1913,26 +2086,26 @@ protected:
     uint64_t entry_table_[1]{};
 };
 
-TEST_F(HbgResidentSchedulerStorageTest, PreparedSuccessorEnablesPmuWithoutChangingPredecessor) {
+TEST_F(HbgCalendarStorageTest, PreparedSuccessorEnablesPmuWithoutChangingPredecessor) {
     check_diagnostic_transition(0, 1, 0, 0);
 }
 
-TEST_F(HbgResidentSchedulerStorageTest, PreparedSuccessorDisablesPmuWithoutChangingPredecessor) {
+TEST_F(HbgCalendarStorageTest, PreparedSuccessorDisablesPmuWithoutChangingPredecessor) {
     check_diagnostic_transition(1, 0, 0, 0);
 }
 
-TEST_F(HbgResidentSchedulerStorageTest, PreparedSuccessorEnablesActivityWithoutChangingPredecessor) {
+TEST_F(HbgCalendarStorageTest, PreparedSuccessorEnablesActivityWithoutChangingPredecessor) {
     check_diagnostic_transition(0, 0, 0, 3);
 }
 
-TEST_F(HbgResidentSchedulerStorageTest, PreparedSuccessorDisablesActivityWithoutChangingPredecessor) {
+TEST_F(HbgCalendarStorageTest, PreparedSuccessorDisablesActivityWithoutChangingPredecessor) {
     check_diagnostic_transition(0, 0, 3, 0);
 }
 
 // The storage belongs to the pipeline slot, not to the run that used it: a
 // second run of the same shape gets the same two blocks back, and the release
 // that ends a run's bindings returns none of it.
-TEST_F(HbgResidentSchedulerStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNothing) {
+TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNothing) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -1961,7 +2134,7 @@ TEST_F(HbgResidentSchedulerStorageTest, ASameSizedRunReusesItsSlotStorageAndAllo
     EXPECT_EQ(published_scheduler_target(runtime), target);
 }
 
-TEST_F(HbgResidentSchedulerStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunnerLevel) {
+TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunnerLevel) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -1972,19 +2145,19 @@ TEST_F(HbgResidentSchedulerStorageTest, PhaseStorageUsesThisInvocationRatherThan
     runtime.dev.chip_swimlane_level = 0;
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
-    const size_t plain_bytes = runtime.pending_publication().prerequisites.front().bytes;
+    const size_t plain_bytes = runtime.pending_publication().prerequisites.back().bytes;
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     runtime.dev.chip_swimlane_level = static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES);
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
-    EXPECT_GT(runtime.pending_publication().prerequisites.front().bytes, plain_bytes);
+    EXPECT_GT(runtime.pending_publication().prerequisites.back().bytes, plain_bytes);
     EXPECT_EQ(api_.chip_swimlane_level(), 0U) << "the runner still describes the predecessor";
 }
 
 // A wider graph needs more state than the slot retained, so the slot replaces
 // its block — and a narrower run afterwards fits what the wider one left.
-TEST_F(HbgResidentSchedulerStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReusesIt) {
+TEST_F(HbgCalendarStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReusesIt) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -2028,7 +2201,7 @@ TEST_F(HbgResidentSchedulerStorageTest, AWiderRunGrowsItsSlotAndANarrowerOneReus
 }
 
 // Two pipeline slots prepare at once, so their storage cannot be one block.
-TEST_F(HbgResidentSchedulerStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
+TEST_F(HbgCalendarStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     Runtime first;
     Runtime second;
     init_runtime(first);
@@ -2041,7 +2214,7 @@ TEST_F(HbgResidentSchedulerStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     uint64_t win[4] = {8, 0, 0, 0};
-    HostApi other_slot{nullptr, 1, 1, 0, &fake_ops()};
+    HostApi other_slot{nullptr, 1, 1, 2, &fake_ops()};
     auto cleanup_second = RAIIScopeGuard([&second, &other_slot]() {
         EXPECT_EQ(release_run_bindings_impl(&second, &other_slot), 0);
     });
@@ -2057,10 +2230,8 @@ TEST_F(HbgResidentSchedulerStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     EXPECT_NE(first.dev.scheduler_bootstrap.worker_context_base, second.dev.scheduler_bootstrap.worker_context_base);
 }
 
-// A graph-execution run selects the legacy scheduler, which publishes no
-// context base — and the storage its predecessor retained stays untouched
-// rather than being named by a run that never initialized it.
-TEST_F(HbgResidentSchedulerStorageTest, AGraphRunPublishesItsOwnResidentStorage) {
+// Graph and ordinary runs publish calendar storage owned by their slot.
+TEST_F(HbgCalendarStorageTest, AGraphRunPublishesItsOwnCalendarStorage) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -2080,11 +2251,11 @@ TEST_F(HbgResidentSchedulerStorageTest, AGraphRunPublishesItsOwnResidentStorage)
     eps_ = {recording_orch_entry, capture_orch_bind};
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     const auto &pending = runtime.pending_publication();
-    ASSERT_EQ(pending.prerequisites.size(), 1u);
-    EXPECT_EQ(fake_.section_publications, 0u);
-    EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::None);
+    ASSERT_EQ(pending.prerequisites.size(), 2u);
+    EXPECT_EQ(fake_.section_publications, 1u);
+    EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::LaunchEnvelope);
     EXPECT_EQ(runtime.dev.scheduler_bootstrap.runtime_mode, resident_mode);
-    const auto &region = pending.prerequisites.front();
+    const auto &region = pending.prerequisites.back();
     EXPECT_EQ(region.device_target, slot(0).device_published);
     EXPECT_GE(runtime.dev.scheduler_bootstrap.worker_context_base, reinterpret_cast<uint64_t>(region.device_target));
     EXPECT_LT(
@@ -2257,20 +2428,17 @@ TEST_F(HbgHostAccessContractTest, AHostArgumentIsNeverRefusedByADeclaration) {
     EXPECT_EQ(writes_.query_calls, 0);
 }
 
-TEST_F(HbgBindLedgerTest, CarrierRefusalAffectsOnlyRunsThatUseTheCarrier) {
+TEST_F(HbgBindLedgerTest, CarrierRefusalPreventsGraphPublication) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
     eps_ = {recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     fake_.refuse_section = true;
-    const bool native = std::strcmp(get_platform(), "a5sim") == 0;
-    const int rc = bind(runtime, args, nullptr, 0);
-    if (native) EXPECT_EQ(rc, 0);
-    else EXPECT_NE(rc, 0);
+    EXPECT_NE(bind(runtime, args, nullptr, 0), 0);
     EXPECT_EQ(runtime.get_graph_section_source(), GraphSectionSource::None);
     EXPECT_EQ(runtime.get_graph_section_bytes(), 0u);
-    EXPECT_EQ(runtime.pending_publication().prerequisites.size(), static_cast<size_t>(native));
+    EXPECT_TRUE(runtime.pending_publication().prerequisites.empty());
 }
 
 // A run with no Graph task names no section, so a reader cannot be handed a
@@ -2293,11 +2461,8 @@ TEST_F(HbgBindLedgerTest, AnOrdinaryRunAfterAGraphRunNamesNoSection) {
 
     eps_ = {recording_orch_entry, capture_orch_bind};
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
-    const bool native = std::strcmp(get_platform(), "a5sim") == 0;
-    ASSERT_EQ(
-        runtime.get_graph_section_source(), native ? GraphSectionSource::None : GraphSectionSource::LaunchEnvelope
-    );
-    EXPECT_EQ(runtime.get_graph_section_bytes() != 0, !native);
+    ASSERT_EQ(runtime.get_graph_section_source(), GraphSectionSource::LaunchEnvelope);
+    EXPECT_NE(runtime.get_graph_section_bytes(), 0u);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     fake_.section_publications = 0;
@@ -2314,7 +2479,8 @@ TEST_F(HbgBindLedgerTest, RejectsUnsupportedTransferBeforeReadingEarlierArgument
     const uint32_t shape[] = {16};
     // Any copy of the first input is a fault, not a weak copy-count assertion.
     const ChipTensor first = make_tensor_external(reinterpret_cast<void *>(1), shape, 1, DataType::UINT8);
-    for (auto transfer : {TensorTransfer::H2D, TensorTransfer::D2H, static_cast<TensorTransfer>(255)}) {
+    for (auto transfer :
+         {TensorTransfer::H2D, TensorTransfer::D2H, TensorTransfer::MAP, static_cast<TensorTransfer>(255)}) {
         SCOPED_TRACE(static_cast<int>(transfer));
         ChipTensor invalid = first;
         invalid.transfer = transfer;
@@ -2323,7 +2489,10 @@ TEST_F(HbgBindLedgerTest, RejectsUnsupportedTransferBeforeReadingEarlierArgument
         args.add_tensor(first);
         args.add_tensor(invalid);
         const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN};
-        EXPECT_EQ(bind(runtime, args, sig, 2), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+        EXPECT_EQ(
+            bind(runtime, args, sig, 2),
+            transfer == TensorTransfer::MAP ? PTO_RUNTIME_ERR_UNSUPPORTED : PTO_RUNTIME_ERR_INVALID_ARGUMENT
+        );
         EXPECT_EQ(fake_.copy_count, 0);
         EXPECT_TRUE(fake_.live.empty());
     }
@@ -2558,10 +2727,6 @@ TEST_F(HbgBindLedgerTest, ManagedStagingStatusReachesThePrepareCallerUnchanged) 
 }
 
 TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAndPublishesOnce) {
-    dep_gen_host_graph_set_enabled(true);
-    auto stop_capture = RAIIScopeGuard([] {
-        dep_gen_host_graph_set_enabled(false);
-    });
     fake_.retain_plan = true;
     fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
     eps_ = {recording_orch_entry, capture_orch_bind};
@@ -2570,6 +2735,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     args.add_tensor(host_tensor(input));
     const ArgDirection signature[] = {ArgDirection::IN};
     {
+        HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
         EXPECT_EQ(bind(attempt, args, signature, 1), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
@@ -2584,6 +2750,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     EXPECT_EQ(callback_records, 1u);
     // Retrying an unchanged refusal preserves the same plan and source bytes.
     {
+        HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
         EXPECT_EQ(bind(attempt, args, signature, 1), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
@@ -2596,6 +2763,7 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
     // The resumed attempt may run on a different lane thread. Capture belongs
     // to the saved plan, not to the original thread's diagnostic state.
     auto retry = std::async(std::launch::async, [&] {
+        HostDependencyCaptureScope capture(true);
         const int rc = bind(resumed, args, signature, 1);
         if (rc != 0) return rc;
         const int published = publish_run_image_impl(&resumed, &api_);
@@ -2619,11 +2787,9 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
         1
     ) << "HOST inputs are copied once";
     EXPECT_EQ(fake_.phase_records_of(HostPhaseKind::BindHostOrch), callback_records);
-    const bool native = std::strcmp(get_platform(), "a5sim") == 0;
-    EXPECT_EQ(fake_.section_publications, native ? 0u : 1u);
+    EXPECT_EQ(fake_.section_publications, 1u);
     EXPECT_EQ(resumed.get_graph_section_bytes(), fake_.published_section.size());
-    if (native) EXPECT_TRUE(fake_.published_section.empty());
-    else EXPECT_FALSE(fake_.published_section.empty());
+    EXPECT_FALSE(fake_.published_section.empty());
     EXPECT_EQ(resumed.tensor_leases().size(), 1u);
     EXPECT_EQ(resumed.pending_publication().bytes, 0u);
     EXPECT_NE(publish_run_image_impl(&resumed, &api_), 0);
@@ -2631,20 +2797,18 @@ TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAn
 }
 
 TEST_F(HbgBindLedgerTest, AResumedUnpublishedImageHasOneOwnerEvenWhenPublicationFails) {
-    dep_gen_host_graph_set_enabled(true);
-    auto stop_capture = RAIIScopeGuard([] {
-        dep_gen_host_graph_set_enabled(false);
-    });
     fake_.retain_plan = true;
     fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
     eps_ = {recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     {
+        HostDependencyCaptureScope capture(true);
         Runtime attempt;
         init_runtime(attempt);
         ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
     }
     fake_.arena_status = 0;
+    HostDependencyCaptureScope resumed_capture(true);
     Runtime resumed;
     init_runtime(resumed);
     ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
@@ -2702,7 +2866,7 @@ TEST_F(HbgBindLedgerTest, ABackendWithoutPlanRetentionCannotRetryAnExecutedCallb
     EXPECT_EQ(fake_.prepare_plan, nullptr);
 }
 
-TEST_F(HbgBindLedgerTest, LaunchStagingLeavesOnlyTheLargeImageOnThePrepareCopyPath) {
+TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDeviceCopies) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
@@ -2714,6 +2878,8 @@ TEST_F(HbgBindLedgerTest, LaunchStagingLeavesOnlyTheLargeImageOnThePrepareCopyPa
     struct Captured {
         void *target;
         std::vector<uint8_t> bytes;
+        bool execution_image;
+        size_t target_bytes;
     };
     struct Staging {
         std::vector<Captured> captured;
@@ -2721,6 +2887,8 @@ TEST_F(HbgBindLedgerTest, LaunchStagingLeavesOnlyTheLargeImageOnThePrepareCopyPa
         int rc{0};
     } staging;
     HostApiOps ops = fake_ops();
+    const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
+    ops.launch_owns_execution_image = a5;
     ops.stage_launch_metadata = [](void *ctx, uint32_t slot, const HostMetadataRegion *regions, size_t count) {
         EXPECT_EQ(slot, 0u);
         auto &state = *static_cast<Staging *>(ctx);
@@ -2729,42 +2897,51 @@ TEST_F(HbgBindLedgerTest, LaunchStagingLeavesOnlyTheLargeImageOnThePrepareCopyPa
         state.captured.clear();
         for (size_t i = 0; i < count; ++i) {
             const auto *source = static_cast<const uint8_t *>(regions[i].host_source);
-            state.captured.push_back({regions[i].device_target, {source, source + regions[i].bytes}});
+            const auto &region = regions[i];
+            const size_t target_bytes = std::min<uint64_t>(region.bytes, region.mutable_prefix_bytes);
+            state.captured.push_back(
+                {region.device_target, {source, source + region.bytes}, region.execution_image, target_bytes}
+            );
         }
         return 0;
     };
-    api_ = HostApi(&staging, 0, 0, 0, &ops);
-    const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
-    for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, ordinary_orch_entry}) {
-        SCOPED_TRACE(entry == ordinary_orch_entry ? "resident" : "graph");
+    api_ = HostApi(&staging, 0, 0, 1, &ops);
+    for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, empty_orch_entry, ordinary_orch_entry}) {
+        SCOPED_TRACE(entry == empty_orch_entry ? "empty" : entry == ordinary_orch_entry ? "resident" : "graph");
         eps_ = {entry, capture_orch_bind};
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
         const auto &pending = runtime.pending_publication();
         const size_t count = pending.prerequisites.size();
-        ASSERT_EQ(count, static_cast<size_t>(a5));
+        ASSERT_EQ(count, a5 ? 2u : 0u);
         std::vector<Captured> expected;
         for (const auto &region : pending.prerequisites) {
             const auto *source = static_cast<const uint8_t *>(region.source);
-            expected.push_back({region.device_target, {source, source + region.bytes}});
+            expected.push_back({region.device_target, {source, source + region.bytes}, false, region.bytes});
             std::memset(region.device_target, 0xa5, region.bytes);
         }
         void *image_target = pending.device_target;
         const auto *image_source = static_cast<const uint8_t *>(pending.source);
         const std::vector<uint8_t> image(image_source, image_source + pending.bytes);
+        const size_t target_bytes = std::min(pending.bytes, pending.mutable_prefix_bytes);
+        ASSERT_EQ(target_bytes, pending.bytes);
+        EXPECT_TRUE(pending.image_references.empty());
+        if (a5) EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+        expected.push_back({image_target, image, true, target_bytes});
+        std::memset(image_target, 0xa5, target_bytes);
         const int copies = fake_.copy_count;
         const int calls = staging.calls;
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
-        ASSERT_EQ(staging.calls, calls + 1) << "empty batches must clear a previous resident run";
-        ASSERT_EQ(fake_.copy_count, copies + 1);
-        EXPECT_EQ(fake_.copies.back().dst, image_target);
-        EXPECT_EQ(std::memcmp(image_target, image.data(), image.size()), 0);
+        ASSERT_EQ(staging.calls, calls + 1) << "each batch replaces the previous run's metadata";
+        ASSERT_EQ(fake_.copy_count, copies);
         ASSERT_EQ(staging.captured.size(), expected.size());
         for (size_t i = 0; i < expected.size(); ++i) {
             EXPECT_EQ(staging.captured[i].target, expected[i].target);
             EXPECT_EQ(staging.captured[i].bytes, expected[i].bytes);
+            EXPECT_EQ(staging.captured[i].target_bytes, expected[i].target_bytes);
+            EXPECT_EQ(staging.captured[i].execution_image, expected[i].execution_image);
             const auto *target = static_cast<const uint8_t *>(expected[i].target);
-            EXPECT_TRUE(std::all_of(target, target + expected[i].bytes.size(), [](uint8_t b) {
+            EXPECT_TRUE(std::all_of(target, target + expected[i].target_bytes, [](uint8_t b) {
                 return b == 0xa5;
             }));
         }
@@ -2780,4 +2957,127 @@ TEST_F(HbgBindLedgerTest, LaunchStagingLeavesOnlyTheLargeImageOnThePrepareCopyPa
     EXPECT_EQ(fake_.copy_count, copies);
     EXPECT_NE(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(fake_.copy_count, copies);
+}
+
+#if __has_include("scheduler/wire_types.h")
+
+TEST_F(HbgBindLedgerTest, MissingFinishCallbackRejectsBeforeOrchestration) {
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    eps_.entry = +[](const ChipTaskArgs &) {
+        FAIL() << "invalid callbacks reached orchestration";
+    };
+    eps_.finish = nullptr;
+    ChipStorageTaskArgs args{};
+    EXPECT_EQ(bind(runtime, args, nullptr, 0), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runtime.pending_publication().bytes, 0u);
+}
+
+TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
+    api_ = HostApi(nullptr, 0, 0, 11, &fake_ops());
+    for (TestOrchEntryFunc entry : {scalar_dump_orch_entry, native_scalar_dump_orch_entry}) {
+        const bool graph = entry == native_scalar_dump_orch_entry;
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        eps_ = {entry, capture_orch_bind};
+        runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_NE(control->args_dump_offset, 0u);
+        const auto *dump = reinterpret_cast<const SchedulerArgsDumpHeader *>(
+            reinterpret_cast<const uint8_t *>(control) + control->args_dump_offset
+        );
+        ASSERT_EQ(dump->selected_count, 1u);
+        EXPECT_EQ(dump->initialized_count, 1u);
+        EXPECT_LE(control->args_dump_offset + dump->total_size, control->image_bytes);
+        const auto *tasks = reinterpret_cast<const SchedulerArgsDumpTask *>(
+            reinterpret_cast<const uint8_t *>(dump) + dump->tasks_offset
+        );
+        EXPECT_EQ(tasks[0].scalar_count, 1u);
+        EXPECT_EQ(tasks[0].tensor_count, 0u);
+        EXPECT_EQ(tasks[0].task_id, graph ? TaskId::make_sub_task(0, 0) : TaskId::make_global(0));
+        EXPECT_EQ(tasks[0].expected_participants, graph ? 9u : 5u);
+        EXPECT_EQ(tasks[0].scalars_address != 0, !graph);
+        EXPECT_EQ(
+            tasks[0].dump_metadata.scalar_dtypes[0], static_cast<uint8_t>(graph ? DataType::UINT64 : DataType::UINT32)
+        );
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        EXPECT_EQ(tasks[0].returned_participants, 0u);
+        EXPECT_EQ(tasks[0].before_state, 0u);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+}
+
+TEST_F(HbgCalendarStorageTest, ArgsDumpExcludesControlRows) {
+    api_ = HostApi(nullptr, 0, 0, 11, &fake_ops());
+    for (TestOrchEntryFunc entry : {pending_inline_dump_orch_entry, native_inline_dump_orch_entry}) {
+        const bool graph = entry == native_inline_dump_orch_entry;
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime);
+        eps_ = {entry, capture_orch_bind};
+        runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
+        ChipStorageTaskArgs args;
+        ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+        const auto *control = calendar_control(runtime);
+        ASSERT_NE(control, nullptr);
+        ASSERT_NE(control->args_dump_offset, 0u);
+        const auto *dump = reinterpret_cast<const SchedulerArgsDumpHeader *>(
+            reinterpret_cast<const uint8_t *>(control) + control->args_dump_offset
+        );
+        EXPECT_EQ(dump->task_count, graph ? 4u : 2u);
+        ASSERT_EQ(dump->selected_count, graph ? 2u : 1u);
+        const auto *indices =
+            reinterpret_cast<const uint32_t *>(reinterpret_cast<const uint8_t *>(dump) + dump->task_indices_offset);
+        EXPECT_EQ(indices[0], 0u);
+        EXPECT_EQ(indices[1], UINT32_MAX);
+        if (graph) {
+            EXPECT_EQ(indices[2], UINT32_MAX);
+            EXPECT_EQ(indices[3], 1u);
+        }
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+}
+
+#endif
+
+TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurrentRegistration) {
+    Runtime runtime;
+    const uint64_t first_objects[] = {0, 0x1000};
+    const uint64_t second_objects[] = {0, 0x2000};
+    std::vector<CoreInputCacheProof> first(2), second(2);
+    first[1].mode = CoreInputCacheMode::NO_CACHED_READS;
+    second[1].mode = CoreInputCacheMode::SCALAR_RANGES;
+    runtime.set_active_callable_id(7);
+    runtime.set_callable_tables(first_objects, 0x3000, 0, 2);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, first);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &first[1]);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(-1), nullptr);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(0), nullptr);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(2), nullptr);
+
+    runtime.clear_callable_tables();
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    runtime.set_active_callable_id(7);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
+
+    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    bind_registered_input_cache_proofs(runtime, {});
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    runtime.set_active_callable_id(8);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
+    bind_registered_input_cache_proofs(runtime, second);
+    EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
 }

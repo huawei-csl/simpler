@@ -139,7 +139,7 @@ inline uint64_t get_sys_cnt_aicore() { return sys_cnt_now_ticks(); }
  * Per-thread simulated register base address and physical core ID.
  * Stored in pthread TLS (not C++ thread_local) to avoid glibc TLSDESC
  * issues when this SO is loaded with RTLD_LOCAL on aarch64.
- * Set by aicore_execute_wrapper, read by read_reg/write_reg.
+ * Set by aicore_execute_wrapper_checked, read by read_reg/write_reg.
  */
 volatile uint8_t *sim_get_reg_base();
 uint32_t sim_get_physical_core_id();
@@ -209,4 +209,23 @@ inline void acknowledge_aicore_cond_nonce_and_wait(AicoreTeardownControl *contro
         SPIN_WAIT_HINT();
     }
     wait_for_post_close_release(&control->post_close_release);
+}
+
+inline void publish_startup_markers(
+    volatile uint64_t *ack, volatile uint32_t *done, volatile uint64_t *stamp, uint32_t ready, uint64_t report_epoch
+) {
+    if (report_epoch != 0) __atomic_store_n(ack, 0, __ATOMIC_RELAXED);
+    // done is fresh even when a captured graph reuses the same stamp.
+    __atomic_store_n(done, ready, __ATOMIC_RELEASE);
+    if (report_epoch != 0) __atomic_store_n(stamp, report_epoch, __ATOMIC_RELEASE);
+}
+
+// The current startup report commits a cleared ACK. After EXIT, publish the
+// exact epoch once, then wait on the CPU-owned post-CLOSE release line.
+inline void publish_aicore_epoch_and_wait(volatile uint64_t *ack, AicoreTeardownControl *control, uint64_t epoch) {
+    __atomic_store_n(ack, epoch, __ATOMIC_RELEASE);
+    while (__atomic_load_n(&control->release_epoch, __ATOMIC_ACQUIRE) != epoch) {
+        SPIN_WAIT_HINT();
+    }
+    OUT_OF_ORDER_STORE_BARRIER();
 }

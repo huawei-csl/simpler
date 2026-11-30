@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "host/auto_admission.h"
@@ -115,6 +116,44 @@ TEST(AutoAdmissionCapacity, TheExploratorySetIsWithheldWhileAGrowerHoldsTheToken
     EXPECT_EQ(state->affordable_sets(kDirectory), 1u);
     state->release_growth_token(1);
     EXPECT_EQ(state->affordable_sets(kDirectory), 2u);
+}
+
+// The recorded cost is what the set's commit reported, and withdrawing the
+// proof withdraws the figure with it: a slot that cannot carry a run has no
+// footprint to estimate the next one from.
+TEST(AutoAdmissionCost, AProvenSetKeepsTheCostItsCommitReported) {
+    AutoAdmissionState state;
+    state.configure(kDirectory);
+    RunResourceCost cost;
+    cost.heap_bytes = 100;
+    cost.image_bytes = 40;
+    cost.shared_memory_bytes = 10;
+    cost.scheduler_bytes = 5;
+    cost.reported_bytes = 7;
+    state.note_proven(0, cost);
+    const RunResourceCost recorded = state.proven_cost(0);
+    EXPECT_EQ(recorded.heap_bytes, 100u);
+    EXPECT_EQ(recorded.image_bytes, 40u);
+    EXPECT_EQ(recorded.shared_memory_bytes, 10u);
+    EXPECT_EQ(recorded.scheduler_bytes, 5u);
+    EXPECT_EQ(recorded.reported_bytes, 7u);
+    EXPECT_EQ(recorded.budgeted_bytes(), 150u);
+    EXPECT_EQ(recorded.total_bytes(), 162u);
+    state.clear_proven(0);
+    EXPECT_FALSE(state.proven_cost(0).any());
+}
+
+// Footprints include shared regions and cannot predict incremental allocations.
+TEST(AutoAdmissionCost, LargeSharedFootprintsDoNotWithholdTheExploratorySet) {
+    AutoAdmissionState state;
+    state.configure(kDirectory);
+    RunResourceCost cost;
+    cost.heap_bytes = 1ull << 40;
+    state.note_proven(0, cost);
+    EXPECT_EQ(state.affordable_sets(kDirectory), 2u);
+    state.note_proven(1, cost);
+    EXPECT_EQ(state.max_proven_cost().heap_bytes, cost.heap_bytes);
+    EXPECT_EQ(state.affordable_sets(kDirectory), 3u);
 }
 
 // One grower per context, and the holder keeps it across its own stages: a plan
@@ -389,7 +428,7 @@ TEST(AutoAdmissionPlan, AStagingStageParkOwnsNeitherStampNorStaging) {
 // Claims are this thread's in-flight transaction, so a successor prepared on
 // another thread cannot have its staged block rolled back by this one.
 TEST(AutoAdmissionClaims, ClaimsAreThreadLocalAndClearedOnCommit) {
-    AutoAdmissionState::claims().clear();
+    AutoAdmissionState::ClaimScope prepare_claims;
     int marker = 0;
     AutoAdmissionState::Claim claim;
     claim.base = &marker;
@@ -404,7 +443,7 @@ TEST(AutoAdmissionClaims, ClaimsAreThreadLocalAndClearedOnCommit) {
 }
 
 TEST(AutoAdmissionClaims, ARegionsOwnBackingIsMarkedSoARollbackLeavesItPublished) {
-    AutoAdmissionState::claims().clear();
+    AutoAdmissionState::ClaimScope prepare_claims;
     int first = 0;
     int second = 0;
     AutoAdmissionState::Claim fresh;
@@ -455,4 +494,42 @@ TEST(AutoAdmissionPlan, AReservedRetryOwnsItsPlanBeforeAnyFalliblePreparation) {
 
     state->adopt_plan_attempt(1, 102);
     EXPECT_EQ(state->plan(1).phase, Phase::None) << "reservation alone creates no plan for a fresh run";
+}
+
+TEST(AutoAdmissionClaims, ScopeRetainsClaimsThroughExceptionCleanup) {
+    EXPECT_FALSE(AutoAdmissionState::has_claim_scope());
+    {
+        AutoAdmissionState::ClaimScope transaction;
+        try {
+            AutoAdmissionState::Claim claim;
+            claim.epoch = 73;
+            AutoAdmissionState::record_claim(claim);
+            throw 1;
+        } catch (int) {
+            ASSERT_EQ(AutoAdmissionState::claims().size(), 1u);
+            EXPECT_EQ(AutoAdmissionState::claims()[0].epoch, 73u);
+            AutoAdmissionState::commit_claims();
+        }
+    }
+    EXPECT_FALSE(AutoAdmissionState::has_claim_scope());
+}
+
+TEST(AutoAdmissionClaims, ConcurrentScopesOwnIndependentLedgers) {
+    AutoAdmissionState::ClaimScope transaction;
+    AutoAdmissionState::Claim claim;
+    claim.epoch = 81;
+    AutoAdmissionState::record_claim(claim);
+    std::thread other([] {
+        EXPECT_FALSE(AutoAdmissionState::has_claim_scope());
+        AutoAdmissionState::ClaimScope transaction;
+        EXPECT_TRUE(AutoAdmissionState::claims().empty());
+        AutoAdmissionState::Claim claim;
+        claim.epoch = 82;
+        AutoAdmissionState::record_claim(claim);
+        AutoAdmissionState::commit_claims();
+    });
+    other.join();
+    ASSERT_EQ(AutoAdmissionState::claims().size(), 1u);
+    EXPECT_EQ(AutoAdmissionState::claims()[0].epoch, 81u);
+    AutoAdmissionState::commit_claims();
 }

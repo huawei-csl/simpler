@@ -37,6 +37,7 @@
  */
 
 #pragma once
+#include "host/aligned_image_storage.h"
 
 #include <runtime/rt.h>
 
@@ -64,6 +65,8 @@
 #include "common/chip_swimlane_profiling.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
+#include "host/prepared_run_resources.h"
+#include "host/scratch_pool.h"
 #include "aicore_pmu_lease.h"
 #include "device_phase_capture.h"
 #include "device_runner_helpers.h"
@@ -84,7 +87,9 @@
 #include "host/kernel_entry_validation.h"
 #include "host/kernel_execution_state.h"
 #include "host/memory_allocator.h"
+#include "host/reported_pool.h"
 #include "host/auto_admission.h"
+#include "host/run_resource_cost.h"
 #include "host/run_resource_growth.h"
 #include "host/workspace_manager.h"
 #include "host/pmu_collector.h"
@@ -106,7 +111,17 @@
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
 #include "native_run_execution.h"
-#include "kernel_persistent_args.h"
+#include "common/native_invocation_evidence.h"
+
+// Actual submission backing, independent of a slot's next execution. The runner
+// explicitly releases RTS allocations on its attached context; destruction of
+// an arbitrary host reference is never device-completion proof.
+struct PreparedSubmissionStorage {
+    SlotPersistentArgs args;
+    std::unique_ptr<RunCompletionFence> fence;
+    std::unique_ptr<RunCallerOrder> caller_order;
+    void *device_wall{nullptr};
+};
 
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
@@ -249,20 +264,30 @@ public:
 
     /**
      * Reserve caller-owned native-run storage before binding starts. A
-     * concurrent reservation is admitted only while the first reservation
-     * owns the execution claim and selects a distinct pipeline slot. A backend
+     * concurrent eager reservation requires the earlier reservations to own
+     * execution claims. Completed cold capture preparations may coexist in distinct
+     * granted slots; their retained owners protect backing before any bind
+     * replaces it. This does not grant concurrent execution. A backend
      * that shares an arena bank must reject or defer incompatible preparation
      * before mutating that bank.
      */
     bool try_reserve_native_run(
-        const void *owner, uint32_t pipeline_slot, uint32_t arena_bank, bool allow_prepared_successor
+        const void *owner, uint32_t pipeline_slot, uint32_t arena_bank, bool allow_prepared_successor,
+        bool independent_preparation = false, const NativeRunIdentity &identity = {}
     );
+    /** Publish preparation only after its backing owner and resource plan are complete. */
+    void mark_native_run_prepared(const void *owner);
     void release_native_run_reservation(const void *owner);
     void release_native_run_observation(const void *owner);
     bool owns_native_run_observation(const void *owner) const;
     bool
     retire_run_workspace(uint32_t slot, uint64_t run_epoch, bool retain_host_outputs, void **retired_unmanaged_staging);
-    bool native_runs_outstanding() const;
+    bool native_runs_outstanding(bool include_caller_owners = true) const;
+    struct RunStreams;
+    // Only fresh callable additions may ignore already-retired observer debt.
+    bool fresh_callable_addition_allowed() const;
+    void retain_framework_observation(const RunStreams &streams);
+    int observe_framework_submissions(int *all_observed);
 
     /**
      * Whether a live reservation other than `owner`'s holds `arena_bank`.
@@ -270,7 +295,7 @@ public:
      * Two runs collide over the pooled device regions only when the slot lease
      * hands them the same bank, and that is a property of the contract rather
      * than of the depth: `pipeline_resource_slot` gives every slot its own bank
-     * for a `HOST_PER_RUN` arena and bank 0 to all of them for a shared one. So
+     * for a `DELIVERED` arena and bank 0 to all of them for a shared one. So
      * a successor whose bank differs cannot reach its predecessor's regions —
      * `setup_static_arena` only ever touches the bank it is given — while one
      * that shares a bank can grow or release regions the predecessor is
@@ -305,10 +330,9 @@ public:
     size_t snapshot_native_run_reservations(NativeRunReservationRow *rows, size_t capacity) const;
 
     /**
-     * Committed GM heap base of one arena bank, or 0 while that bank has never
-     * been committed. Two banks that have both served a run hold distinct
-     * device allocations; tests read this to prove the depth-two split is real
-     * rather than two names for one region.
+     * Committed bank-local GM heap base, or 0 while that bank has no committed
+     * allocation. This excludes the context's fixed pooled heap;
+     * pooled_heap_base() reports that shared allocation.
      */
     uint64_t arena_bank_gm_heap_base(uint32_t bank_id) const;
 
@@ -341,12 +365,10 @@ public:
 
     /**
      * Whether any kernel-context owner still holds a device resource: the
-     * streams and events in `KernelExecutionState`, the argument blocks in
-     * `PersistentKernelArgs`, the loaded AICPU binary in `LoadAicpuOp`, or a
-     * retained callable image in `chip_callable_buffers_`. An adopted device
-     * also retains the context until shared native-run resources have closed.
-     * The destruction guard reads this aggregate: a close that succeeded for
-     * some owners and failed for another is not a close.
+     * streams and events in `KernelExecutionState`, the per-run shared states, the loaded AICPU binary in
+     * `LoadAicpuOp`, or a retained callable image in `chip_callable_buffers_`. An adopted device also retains the
+     * context until shared native-run resources have closed. The destruction guard reads this aggregate: a close that
+     * succeeded for some owners and failed for another is not a close.
      *
      * False on a program context: `chip_callable_buffers_` and the loader are
      * shared with program registration, and a program context resets its
@@ -358,8 +380,8 @@ public:
         // Only successful resource teardown clears the adopted device. This
         // also covers a failed release of native-run events or streams after
         // the cold-path owners below have already closed successfully.
-        return device_id_ >= 0 || kernel_exec_state_.has_live_resources() || persistent_args_.has_live_resources() ||
-               load_aicpu_op_.has_live_resources() || !chip_callable_buffers_.empty();
+        return device_id_ >= 0 || kernel_exec_state_.has_live_resources() || load_aicpu_op_.has_live_resources() ||
+               !chip_callable_buffers_.empty();
     }
 
     /**
@@ -460,9 +482,12 @@ public:
     /** Stop admitting runs and publish what is still retained. */
     void finish_retained_runs();
 
-    void free_tensor(void *dev_ptr);
+    int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
-    int stage_launch_metadata(uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count);
+    int stage_launch_metadata(
+        uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
+        std::vector<HbgImageReference> *owner = nullptr
+    );
     int copy_from_device(void *host_ptr, const void *dev_ptr, std::size_t bytes);
 
     /**
@@ -474,6 +499,16 @@ public:
      */
     void *allocate_caller_buffer(std::size_t bytes);
 
+    bool external_buffer_borrows_live() const {
+        return caller_device_buffers_.borrow_count(CallerDeviceBuffers::EXTERNAL_BORROW_MIN_ID) != 0;
+    }
+
+    /** Adopt one fresh caller allocation; the allocator owns storage only after a successful return. */
+    int adopt_caller_buffer(
+        void *base, size_t logical_bytes, size_t physical_bytes, MemoryAllocator::StorageReleaseFn release_storage,
+        void *storage
+    );
+
     /**
      * Release a caller's allocation, unless a run may still be using it.
      *
@@ -481,9 +516,7 @@ public:
      * borrow that is outstanding and changes nothing, so the caller retries once its run is done.
      *
      * @return 0 when the allocation is gone, `PTO_RUNTIME_ERR_INVALID_STATE` when a borrow still
-     *         holds it. Nothing else: the platform free underneath is `free_tensor`, which reports
-     *         no status, so a failure inside it is not visible here and 0 means "this path did not
-     *         refuse", not "the pages are provably returned".
+     *         holds it, or the allocator error if storage release fails.
      */
     int free_caller_buffer(void *dev_ptr);
 
@@ -497,6 +530,9 @@ public:
 
     /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
     void release_caller_buffers(uint64_t identity, bool keep);
+
+    /** Detach only the exact currently reserved capture carrier from its retained references. */
+    bool retire_caller_buffer_carrier(const void *owner, const NativeRunIdentity &identity);
 
     /**
      * Declare which caller allocations `identity` produces; see host/caller_device_buffers.h.
@@ -542,28 +578,18 @@ public:
         uint32_t pipeline_slot, const void *bytes, std::size_t length, uint32_t *source_out, uint64_t *base_out
     );
     /**
-     * Hand one pipeline slot its retained scheduler-state storage, both sides.
-     *
-     * `bytes` is what this run uses; the retained capacity may exceed it, and
-     * only the caller's own length is ever initialized, uploaded or read back.
-     * Both outputs are the aligned base, never the allocation it sits in.
-     * Neither block is cleared: the caller writes the whole range it uses
-     * before shipping it.
-     *
-     * Growth prepares the host side first — the side that can fail without
-     * touching the device — and keeps the previously handed-out device block
-     * when the device allocation fails, so a failed growth leaves the slot the
-     * storage its last successful bind published into. A device block whose
-     * release fails is retained in the slot's single failed-release record,
-     * which then refuses any further growth for that slot.
-     *
-     * Refused while the runner cannot accept a run: a quarantined device is one
-     * whose previous writer was never proven stopped, so its slot's storage is
-     * not handed back for overwriting.
+     * Prepare slot-local initialization bytes and select a device destination.
+     * Serialized launches share a capacity-fitting destination. Profiling reads
+     * its device image after execution and therefore uses a run-owned target.
      */
     int acquire_scheduler_state_storage(
         uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out
     );
+    virtual int
+    acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
+        return -1;
+    }
+
     std::shared_ptr<void> get_orchestration_scratch(uint32_t slot) const {
         return slot < orchestration_scratch_.size() ? orchestration_scratch_[slot] : std::shared_ptr<void>{};
     }
@@ -589,7 +615,7 @@ public:
      * it rather than dying with the caller's frame.
      */
     int acquire_run_image_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out);
-    void clear_temporary_buffer();
+    int clear_temporary_buffer();
 
     /**
      * Record that this context wants workspace ownership management, and
@@ -690,6 +716,19 @@ public:
     }
 
     /**
+     * What the last preparation retained on `pipeline_slot` committed.
+     *
+     * Zero until a preparation has retained its resources on the slot since the
+     * grant was installed, and after an explicit proof withdrawal. This is the
+     * figure `note_run_resources_proven` hands to admission, not a live
+     * footprint.
+     */
+    RunResourceCost run_resource_cost(uint32_t pipeline_slot) const {
+        const RunResourceCost *cost = run_resource_costs_.find(pipeline_slot);
+        return cost != nullptr ? *cost : RunResourceCost{};
+    }
+
+    /**
      * Give up every resource a saved plan still holds, at whatever stage it
      * reached, and forget it.
      *
@@ -723,7 +762,10 @@ public:
     void release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch);
 
     /** Withdraw a slot's resource proof. */
-    void clear_run_resource_proof(uint32_t pipeline_slot) { auto_admission_.clear_proven(pipeline_slot); }
+    void clear_run_resource_proof(uint32_t pipeline_slot) {
+        auto_admission_.clear_proven(pipeline_slot);
+        if (RunResourceCost *cost = run_resource_costs_.find(pipeline_slot); cost != nullptr) *cost = RunResourceCost{};
+    }
 
     /**
      * Return the storage of every run-resource set nothing can reach, so a
@@ -773,20 +815,7 @@ public:
      * Called from the run phase entries, never derived from a phase word or
      * from the code a caller received.
      */
-    void note_workspace_run_fact(uint32_t pipeline_slot, std::uint64_t run_epoch, WorkspaceManager::RunFact fact) {
-        workspace_.note_run_fact(pipeline_slot, run_epoch, fact);
-    }
-
-    /**
-     * Publish the run identity this thread's workspace requests belong to.
-     *
-     * The arena callbacks and the retained-temp grow carry no identity of their
-     * own, so the prepare driving them names one around the call. Thread-scoped
-     * because a prepared successor may be built on another thread while this
-     * one still holds its own plan.
-     */
-    static void begin_workspace_plan(uint32_t pipeline_slot, std::uint64_t run_epoch) noexcept;
-    static void end_workspace_plan() noexcept;
+    void note_workspace_run_fact(const NativeRunIdentity &identity, WorkspaceManager::RunFact fact);
 
     /**
      * Name the consumer region this thread's next workspace request serves.
@@ -806,15 +835,31 @@ public:
     void *arena_region_backing(uint32_t bank_id, std::size_t region_index) const;
     static WorkspaceManager::RegionKey workspace_plan_region() noexcept;
 
-    /** Scopes one thread's workspace plan identity to a prepare. */
-    class WorkspacePlanScope {
+    struct WorkspacePrepareState {
+        std::uint64_t epoch{0};
+        uint32_t pipeline_slot{0};
+        WorkspaceManager::RegionKey region{};
+        void *region_backing{nullptr};
+        WorkspaceManager::AcquireRefusal last_refusal{WorkspaceManager::AcquireRefusal::None};
+    };
+
+    // Owns temporary prepare state and its claim ledger through catch cleanup.
+    // Destruction restores selectors and frees the ledger, but does not release
+    // workspace blocks. The prepare success/failure paths commit or roll back
+    // claims explicitly before this scope ends.
+    class PrepareWorkspaceScope {
     public:
-        WorkspacePlanScope(uint32_t pipeline_slot, std::uint64_t run_epoch) noexcept {
-            begin_workspace_plan(pipeline_slot, run_epoch);
-        }
-        ~WorkspacePlanScope() { end_workspace_plan(); }
-        WorkspacePlanScope(const WorkspacePlanScope &) = delete;
-        WorkspacePlanScope &operator=(const WorkspacePlanScope &) = delete;
+        explicit PrepareWorkspaceScope(uint32_t pipeline_slot = 0, std::uint64_t run_epoch = 0);
+        ~PrepareWorkspaceScope();
+        // Assign after native-run admission, before callbacks acquire workspace.
+        void set_run_identity(uint32_t pipeline_slot, std::uint64_t run_epoch) noexcept;
+        PrepareWorkspaceScope(const PrepareWorkspaceScope &) = delete;
+        PrepareWorkspaceScope &operator=(const PrepareWorkspaceScope &) = delete;
+
+    private:
+        WorkspacePrepareState state_;
+        WorkspacePrepareState *previous_;
+        AutoAdmissionState::ClaimScope claims_;
     };
 
     /** Runs still holding workspace whose completion a caller can still prove. */
@@ -919,7 +964,18 @@ public:
      *
      * @return 0 on success, -1 on failure.
      */
-    int setup_static_arena(uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size);
+    int setup_static_arena(
+        uint32_t pipeline_slot, RegionBanks banks, bool pooled_heap, size_t gm_heap_size, size_t gm_sm_size,
+        size_t runtime_arena_size, bool shared_runtime_arena = false
+    );
+    int setup_static_arena(RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
+        return setup_static_arena(0, banks, false, gm_heap_size, gm_sm_size, runtime_arena_size);
+    }
+    int setup_static_arena(uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
+        return setup_static_arena(
+            0, RegionBanks{arena_bank, arena_bank, arena_bank}, false, gm_heap_size, gm_sm_size, runtime_arena_size
+        );
+    }
 
     /**
      * Return the pooled GM heap / shared memory / runtime arena base pointer of the
@@ -933,9 +989,18 @@ public:
      * memory stays uncommitted and `acquire_pooled_gm_sm` returns nullptr for
      * it, while its runtime arena is committed and is a region it acquires.
      */
-    void *acquire_pooled_gm_heap(uint32_t arena_bank);
+    void *acquire_pooled_gm_heap(uint32_t pipeline_slot, uint32_t arena_bank);
+    void *acquire_pooled_gm_heap(uint32_t arena_bank) { return acquire_pooled_gm_heap(0, arena_bank); }
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
+    /** The fixed pooled heap base, or nullptr when unpooled. */
+    void *pooled_heap_base() const { return heap_pool_ ? heap_pool_->current_base() : nullptr; }
+    /** The pooled heap pinned by this prepared run, or nullptr before publication. */
+    void *prepared_heap_base(uint32_t pipeline_slot, uint64_t run_epoch) const;
+    /** Release a pooled heap lease that no prepared resource took ownership of. */
+    void release_heap_lease(uint32_t pipeline_slot);
+    /** Hand the context heap block back to the workspace ledger. */
+    void on_heap_released(void *raw);
     bool lookup_prebuilt_runtime_arena_cache(
         uint32_t arena_bank, uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
         void **runtime_arena_base, size_t *runtime_off, const void **image_data, size_t *image_size
@@ -946,21 +1011,10 @@ public:
     );
 
     /**
-     * Create a thread bound to this device. The thread calls
-     * rtSetDevice(device_id) on entry.
+     * Create a thread bound to this device. The default uses rtSetDevice on
+     * entry. An A5 owned runner binds its retained context instead.
      */
-    std::thread create_thread(std::function<void()> fn);
-
-    /**
-     * Bind the calling thread to a device, taking nothing else from it.
-     *
-     * Idempotent for the same id; errors if called with a different id after
-     * a prior adopt. Creates no streams and records no identity.
-     *
-     * @param device_id  Device ID (0-15)
-     * @return 0 on success, error code on failure.
-     */
-    int bind_current_thread(int device_id);
+    virtual std::thread create_thread(std::function<void()> fn);
 
     /**
      * Bind the current host thread and adopt the device for a program
@@ -1066,6 +1120,9 @@ public:
      */
     struct DeviceRunTiming {
         uint64_t wall_ns{0};
+        uint64_t aicore_wall_ns{0};
+        uint64_t aicore_start_cycle{0};
+        uint64_t aicore_end_cycle{0};
         uint64_t phase_ns[NUM_AICPU_PHASES]{};
         uint64_t phase_start_ns[NUM_AICPU_PHASES]{};
         uint64_t task_slot_dispatch_ns[NUM_TASK_TIMING_SLOTS]{};
@@ -1189,7 +1246,7 @@ public:
      * transfer happened.
      */
     int read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch);
-    void release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved);
+    int release_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool last_use_proved);
 
     /**
      * What this slot's cached region says about the run whose epoch is
@@ -1213,6 +1270,8 @@ public:
      * those, not the second — nothing was copied, so nothing was lost.
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
+    int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
+    int peer_cancel_wait_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
 
     /**
      * The boundary completion this run's own drain or poll observed, or
@@ -1337,6 +1396,7 @@ public:
      * @return 0 on success or if the id was not registered.
      */
     int unregister_callable(int32_t callable_id);
+    std::shared_ptr<void> acquire_callable_calendar_cache(int32_t callable_id, std::shared_ptr<void> (*factory)());
 
     /**
      * True iff `callable_id` has registered state staged via
@@ -1385,6 +1445,9 @@ public:
 
     /** Latch a prepared Runtime's geometry immediately before execution. */
     void activate_launch_shape(const Runtime &runtime);
+
+    // Pure preflight: capture cannot replay Host orchestration writes.
+    int validate_caller_submission_args(int32_t callable_id, const void *args) const;
 
     /**
      * Point a fresh Runtime at a previously-registered callable and complete
@@ -1578,10 +1641,15 @@ public:
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
             kernel_args(std::move(other.kernel_args)),
+            prepared_resources(std::move(other.prepared_resources)),
             streams(std::exchange(other.streams, RunStreams{})),
             stream_lifetime(std::move(other.stream_lifetime)),
             artifact_identity(other.artifact_identity),
             caller_stream(std::exchange(other.caller_stream, nullptr)),
+            caller_owns_submission(other.caller_owns_submission),
+            diagnostic_window_open(std::exchange(other.diagnostic_window_open, false)),
+            closing_backing(std::move(other.closing_backing)),
+            closing_callable(std::move(other.closing_callable)),
             resources_owned(std::exchange(other.resources_owned, false)),
             aicore_retirement_attempted(std::exchange(other.aicore_retirement_attempted, false)),
             joinable_boundary(other.joinable_boundary),
@@ -1611,6 +1679,7 @@ public:
         int num_aicore{0};
         int launch_aicpu_num{0};
         KernelArgsHelper kernel_args{};
+        std::shared_ptr<const PreparedRunResources> prepared_resources;
         // Bound before publication under the execution claim, unchanged through
         // retirement. The runner retains its Core stream and the caller owns
         // an aliased CPU stream. Neither preparation nor moving this state
@@ -1627,6 +1696,10 @@ public:
          */
         NativeRunArtifactIdentity artifact_identity{};
         rtStream_t caller_stream{nullptr};
+        bool caller_owns_submission{false};
+        bool diagnostic_window_open{false};
+        std::vector<WorkspaceManager::BackingIdentity> closing_backing;
+        std::shared_ptr<const PreparedRunResources::CallableUse> closing_callable;
         bool resources_owned{false};
         bool aicore_retirement_attempted{false};
         /**
@@ -1652,6 +1725,8 @@ public:
         int retirement_diagnostics_rc{0};
         uint32_t scheduler_runtime_mode{0};
     };
+
+    virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
     // Reads host-owned run/registration state before device recovery or cleanup.
     void log_run_failure(const PreparedExecution &prepared, int rc) const;
@@ -1801,6 +1876,33 @@ public:
 
         bool poisoned() const { return progress == LaunchProgress::Partial; }
     };
+    virtual int prepare_execution_streams(PreparedExecution &prepared, std::shared_ptr<const void> *lease) {
+        *lease = {};
+        prepared.streams =
+            execution_mode_latch().is_kernel() ? borrowed_run_streams() : RunStreams{stream_aicpu_, stream_aicore_};
+        return prepared.streams.ready() ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    virtual int reclaim_execution_streams() { return 0; }
+    int prepare_run_storage(uint32_t pipeline_slot);
+    int retain_prepared_run_resources(PreparedExecution &prepared, RegionBanks banks, int32_t callable_id = -1);
+    int retain_prepared_run_resources(PreparedExecution &prepared, uint32_t arena_bank, int32_t callable_id = -1) {
+        return retain_prepared_run_resources(prepared, RegionBanks{arena_bank, arena_bank, arena_bank}, callable_id);
+    }
+    int prepare_caller_diagnostics(PreparedExecution &prepared);
+    int reclaim_caller_backing(PreparedExecution &prepared);
+    int close_caller_diagnostics(PreparedExecution &prepared);
+    int prepare_caller_submission(void *owner, PreparedExecution &prepared);
+    void yield_caller_submission(void *owner, const NativeRunIdentity &identity);
+    int finish_caller_submission(ActiveExecution &active);
+    void release_caller_submission(void *owner) { caller_device_buffers_.release_reference(owner, false); }
+    bool caller_diagnostics_supported(const PreparedExecution &prepared) const;
+    virtual bool supports_caller_scope_stats() const { return false; }
+    virtual bool supports_caller_pmu() const { return false; }
+    virtual bool supports_caller_swimlane() const { return false; }
+    virtual bool supports_caller_args_dump() const { return false; }
+    bool prepared_storage_in_use() const;
+    bool prepared_resources_can_abandon() const;
+
     /**
      * Prepare host-owned execution state without crossing the device launch
      * boundary. The returned object owns everything needed by launch.
@@ -1847,8 +1949,6 @@ public:
     }
     void abandon_native_run_owners_after_reset();
 
-    virtual int fill_persistent_arch_fields(KernelArgs *args, uint64_t device_id) = 0;
-
     /**
      * Fill the `InitArgs` fields only one architecture defines, before the init
      * entry uploads them. Default: nothing, which is what an architecture whose
@@ -1857,26 +1957,13 @@ public:
     virtual void fill_init_arch_fields(InitArgs & /*init_args*/) {}
 
     /**
-     * Arm or disarm this thread's host-side dep_gen capture, from the run's own
-     * config, before it binds.
-     *
-     * A host-orchestrating runtime holds the captured graph in thread-local
-     * state between orchestration and emit, so this has to run on the thread
-     * that is about to bind, for every prepare — including one that overlaps an
-     * active predecessor, which skips `apply_call_config`. It writes nothing the
-     * runner shares between runs. An arch without dep_gen keeps the no-op.
-     */
-    virtual void arm_host_dep_gen_capture(bool /*enable*/) {}
-
-    /**
      * Cross-run retention for the DepGen collector, which lives on the arch
      * `DeviceRunner` rather than on this base.
      *
      * The base owns the latch, the flush and the teardown, so it reaches that
      * collector through these. Defaults are no-ops, so a runner without a
      * DepGen collector inherits today's behaviour and a runtime that captures
-     * its graph on the host is unaffected. Same ownership split as
-     * `arm_host_dep_gen_capture` above.
+     * its graph on the host is unaffected.
      */
     virtual void configure_dep_gen_retention(bool /*enabled*/, std::size_t /*budget_bytes*/) {}
     virtual bool dep_gen_retains_runs() const { return false; }
@@ -1942,10 +2029,9 @@ public:
     int launch_aicpu_payload(rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num);
 
     /**
-     * Launch an AICore kernel. Lazy-registers the kernel binary
-     * (`aicore_kernel_binary_`) on first call via `rtRegisterAllKernel`
-     * and caches the resulting `aicore_bin_handle_`; subsequent calls
-     * reuse the cached handle. CANN has no public
+     * Launch an AICore kernel using the binary registered during preparation.
+     * Direct launch users also ensure registration before submission. All calls
+     * reuse the cached `aicore_bin_handle_`. CANN has no public
      * `rtUnregisterAllKernel`, so re-registering on every run would pin
      * another device-side copy of the ELF and quickly exhaust HBM —
      * manifested in CI as 207001 at `rtKernelLaunchWithHandleV2` with a
@@ -1956,7 +2042,8 @@ public:
      * device-resident copy. The projection carries this run's final values, so
      * the call must follow collector arming.
      */
-    int launch_aicore_kernel(rtStream_t stream, const KernelArgs &k_args);
+    int launch_aicore_kernel(rtStream_t stream, const KernelArgsHelper &helper);
+    int ensure_aicore_binary_registered();
 
     /**
      * Walk the SDMA control path once per channel, so the first TPREFETCH_ASYNC
@@ -2085,6 +2172,13 @@ public:
     const std::string &output_prefix() const { return output_prefix_; }
 
 protected:
+    // Architecture-specific bind used by attach_current_thread and teardown.
+    virtual int bind_current_thread(int device_id);
+
+    // Context-fixed architecture resources use the real hidden control stream.
+    // Per-call thread selection and Program's lazy initialization stay separate.
+    virtual int prepare_kernel_arch_context(rtStream_t /*control_stream*/) { return 0; }
+    virtual int release_arch_context_resources(bool /*abandon_device_resources*/) { return 0; }
     virtual LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) = 0;
 
     /**
@@ -2110,6 +2204,8 @@ protected:
     DeviceRunnerBase();
 
     virtual int finalize_impl() = 0;
+    // A failed device bind can still leave a process-level SDK reference.
+    virtual int finalize_unbound() { return 0; }
     void begin_fatal_close() {
         if (!terminal_close_generation_.has_value()) terminal_close_generation_ = device_health_.generation();
     }
@@ -2145,7 +2241,7 @@ protected:
     /** The runner and bank one arena setup announces its regions against. */
     struct ArenaRegionAnnounce {
         DeviceRunnerBase *runner;
-        uint32_t bank;
+        RegionBanks banks;
     };
 
     /**
@@ -2182,7 +2278,7 @@ protected:
      * @return 0, or PTO_RUNTIME_ERR_INTERNAL when a reference could not be
      *         recorded — refused rather than silently unprotected
      */
-    int reference_bank_arenas(uint32_t arena_bank, const ArenaRegionRequest *requests, std::size_t count);
+    int reference_bank_arenas(RegionBanks banks, const ArenaRegionRequest *requests, std::size_t count);
 
     /** Record one acquisition the transaction in flight on this thread caused. */
     void record_workspace_claim(void *base, bool was_region_backing);
@@ -2213,7 +2309,6 @@ protected:
      */
     int configure_aicore_op_timeout();
 
-    PersistentArgsOps persistent_args_ops();
     int register_callable_on_device(int32_t callable_id, rtStream_t control_stream);
 
     /**
@@ -2309,14 +2404,14 @@ protected:
     int ensure_device_wall_buffer(uint32_t pipeline_slot, KernelArgsHelper &kernel_args);
 
     /**
-     * Point this run's KernelArgs at its slot's result region and stamp the run
-     * epoch the device must publish. Allocated lazily per slot and, unlike the
-     * timing buffer, never gated on diagnostics. Its first publication stages
-     * an unpublished marker into the slot's launch metadata; warm reuse needs
-     * no clear. Preparation does not write the device block. Returns non-zero
-     * when allocation or staging fails; no kernel may launch without a region.
+     * Preserve this run's identity and bind private result backing when requested.
+     * Kernel diagnostics-off calls have no record. Program and requested Kernel
+     * calls initialize lazily. Native diagnostic capture prepares its result
+     * backing before recording. Reuse preserves any existing replay evidence.
      */
-    int ensure_device_run_result_region(uint32_t pipeline_slot, uint64_t run_epoch, KernelArgsHelper &kernel_args);
+    int ensure_device_run_result_region(
+        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+    );
 
     /**
      * Resolve and reserve this run's chip-swimlane terminal-snapshot bank, and
@@ -2372,7 +2467,10 @@ protected:
     // docs/design/run-completion-fence.md for why each fallback below exists.
 
     /** One pipeline slot's fence. Slots are indexed as everywhere else. */
-    RunCompletionFence &run_fence(uint32_t pipeline_slot) { return *run_fences_[pipeline_slot]; }
+    RunCompletionFence &run_fence(uint32_t pipeline_slot) { return *submission_storage_[pipeline_slot]->fence; }
+
+    /** Prepare Simpler-owned registration and events, without binding or submitting a run. */
+    int prepare_submission_resources(const PreparedExecution &prepared);
 
     /**
      * Take this run's slot fence, committing its events. Belongs in the launch
@@ -2665,8 +2763,8 @@ protected:
      * observed this run's completion fence.
      */
     /**
-     * Returns non-zero when a collector's close reported an ownership failure
-     * the caller must surface — today only retained ArgsDump. A caller folds it
+     * Returns non-zero when a collector's close reports an ownership failure
+     * or required ordinary publication fails. A caller folds it
      * into its own rc behind any device error, which stays the more useful
      * diagnosis.
      */
@@ -2698,11 +2796,9 @@ protected:
      *
      * The release frees device memory the collectors are holding, so it is only
      * safe while no other run is executing against them. Nothing here enforces
-     * that. What guarantees it is the caller: `arm_collectors_for_run()` is the
-     * sole user, and it runs from the launch arming, under the execution claim.
-     * Do not move the call back into preparation — a prepared successor overlaps
-     * its predecessor's device window, so this would free pools that predecessor
-     * is still writing into.
+     * that. Ordinary arming holds the execution claim; cold diagnostic arming
+     * instead holds native_run_mu_ with no claim active until its retained
+     * window pins the shape. Both exclude a new execution during pool rebuild.
      */
     bool collector_shape_is_stale(int num_aicore, int aicpu_thread_num, int launch_aicpu_num) const {
         return collector_shape_.latched &&
@@ -2744,70 +2840,15 @@ protected:
      * @return 0 on success, first nonzero rc encountered otherwise.
      */
     int finalize_common();
-
-    /**
-     * Retire loader state that a program close's device teardown has left
-     * unreachable, whichever way that teardown went.
-     *
-     * `LoadAicpuOp::Finalize()` keeps its binary handle when `rtsBinaryUnload`
-     * fails, so that an owner able to retry it survives. Neither outcome of a
-     * program close leaves that retry reachable, so both forget the handle:
-     *
-     *   - `reset_confirmed` — the reset ended the generation the handle
-     *     belonged to, so it names a binary that no longer exists. Forgetting
-     *     it is what keeps `init -> finalize -> init` working on one context.
-     *   - otherwise — the device's state is unconfirmed, and this close has
-     *     already released every other owner and is about to clear
-     *     `device_id_`. Forgetting the handle is what keeps `~LoadAicpuOp`
-     *     from issuing an unreported unload against that device.
-     *
-     * Neither is a successful release and neither is reported as one: the
-     * error this close already returned to the caller is the last word on it.
-     *
-     * A no-op on a kernel context, which resets nothing — its retained handle
-     * stays valid and its explicit close is the only thing that may retire it.
-     * That close cannot reach here today, because a retained handle makes
-     * `finalize_common()` return non-zero and the arch tail returns early on a
-     * kernel latch; the guard enforces the invariant rather than resting on
-     * that.
-     */
-    void retire_loader_after_device_teardown(bool reset_confirmed) {
-        if (execution_mode_latch_.is_kernel()) return;
-        if (load_aicpu_op_.has_live_resources()) {
-            if (reset_confirmed) {
-                LOG_WARN("finalize: reset retired the retained AICPU registration; forgetting its handles");
-            } else {
-                LOG_ERROR("finalize: reset is unconfirmed; abandoning AICPU handles without another device call");
-            }
-            load_aicpu_op_.ForgetWithoutUnload();
-        }
-        if (common_cleanup_pending_) {
-            // Program's existing tail attempted its reset after common cleanup
-            // failed. No individual device release is legal past that boundary,
-            // including when the reset itself failed. Clear only bookkeeping.
-            (void)abandon_common_after_device_failure();
-            mark_teardown_unresolved();
-        }
-    }
+    int recover_failed_close(int rc);
 
     void release_graph_definition_staging();
 
-    /**
-     * Release every slot's retained scheduler-state storage.
-     *
-     * Returns the first failing free's code, having attempted every block —
-     * the live one and any failed-release record — so one failure cannot
-     * strand the rest. Each outcome is recorded before the slot's entry is
-     * cleared, and an address the allocator could not free stays in its
-     * tracking map with its bytes still committed, which is what hands that
-     * block to the allocator's own terminal sweep rather than dropping it.
-     * Clearing the entry afterwards is what makes a second close a no-op; it
-     * is not a claim that the bytes went back.
-     */
+    // After retired generations have drained, release the current shared block.
     int release_scheduler_state_storage();
 
     /**
-     * Drop every slot's retained scheduler-state storage without a device call.
+     * Forget active and retired scheduler backing after a confirmed reset.
      *
      * The fatal counterpart of release_scheduler_state_storage(): a force reset
      * has already invalidated the device generation these addresses belong to,
@@ -2859,6 +2900,7 @@ protected:
         // never CHIP_MAX_FUNC_ID: the content hash covers the child func_ids
         // and offsets, so every cid sharing this entry has exactly this table.
         std::vector<uint64_t> object_table;
+        std::vector<CoreInputCacheProof> input_cache_proofs;
         uint64_t object_table_dev{0};
         // The same domain resolved to kernel-entry addresses, present only on a
         // runtime whose device scheduler dispatches from them.
@@ -2874,6 +2916,8 @@ protected:
     // `aicpu_seen_callable_ids_` tracks which ids have completed a successful
     // AICPU SO load for the monotonic dlopen counter.
     struct CallableState {
+        std::shared_ptr<const PreparedRunResources::CallableUse> use =
+            std::make_shared<PreparedRunResources::CallableUse>();
         uint64_t residency_generation{0};
         // trb path (AICPU dlopens orch SO from device buffer)
         // Orchestration ELF Build-ID returned by callable_hash(); distinct from
@@ -2890,6 +2934,7 @@ protected:
         // hbg path (host already dlopen'd the orch SO)
         void *host_dlopen_handle{nullptr};
         void *host_orch_func_ptr{nullptr};
+        std::shared_ptr<void> calendar_cache;
     };
     std::unordered_map<int32_t, CallableState> callables_;
     // Held by every registration/unregistration entry point and by
@@ -2900,8 +2945,10 @@ protected:
     uint64_t next_callable_generation_{1};
     // Opaque provider handle from dma_workspace_provision(), owned for the
     // Worker's life and released by finalize_common(). Null unless the Worker
-    // was created with SDMA enabled.
+    // was created with SDMA enabled; failed provisioning can retain an owner
+    // without publishing any usable workspace address.
     void *dma_workspace_handle_{nullptr};
+    bool dma_workspace_failed_{false};
     // Provisioned async-DMA workspace device addresses, indexed by
     // DmaWorkspaceKind. Published into InitArgs by ensure_aicpu_initialized()
     // so the resident AICPU SO latches them into g_dma_workspace_addr; the
@@ -2928,15 +2975,38 @@ protected:
     // Written on the bind path, read by the caller's thread.
     std::atomic<uint32_t> last_scheduler_runtime_mode_{0};
     std::atomic<size_t> scheduler_mode_publish_total_{0};
+    enum class NativeRunPreparationState { Preparing, Prepared };
     struct NativeRunReservation {
         const void *owner{nullptr};
         uint32_t pipeline_slot{0};
         uint32_t arena_bank{0};
         bool permits_prepared_successor{false};
+        bool independent_preparation{false};
+        NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
+        NativeRunIdentity identity{};
     };
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
-    std::unordered_set<const void *> native_run_observations_;
+    struct NativeRunObservation {
+        enum class Kind { RunOwner, FrameworkBinding };
+        Kind kind{Kind::RunOwner};
+        const void *owner{nullptr};
+        RunStreams streams{};
+        bool caller_owned{false};  // Payload, not part of the observation identity.
+        bool operator==(const NativeRunObservation &other) const {
+            return kind == other.kind && owner == other.owner && streams.aicpu == other.streams.aicpu &&
+                   streams.aicore == other.streams.aicore;
+        }
+    };
+    struct NativeRunObservationHash {
+        size_t operator()(const NativeRunObservation &value) const {
+            const auto first = std::hash<const void *>{}(value.owner);
+            const auto cpu = std::hash<const void *>{}(value.streams.aicpu);
+            const auto core = std::hash<const void *>{}(value.streams.aicore);
+            return first ^ (cpu << 1) ^ (core << 2) ^ static_cast<size_t>(value.kind);
+        }
+    };
+    std::unordered_set<NativeRunObservation, NativeRunObservationHash> native_run_observations_;
     std::optional<uint64_t> terminal_close_generation_;
     struct NativeRunClaim {
         const void *owner{nullptr};
@@ -2984,9 +3054,7 @@ protected:
     TeardownProof teardown_proof_{TeardownProof::NotAttempted};
     ExecutionModeLatch execution_mode_latch_;
     bool program_initialized_{false};
-    bool common_cleanup_pending_{false};
     KernelExecutionState kernel_exec_state_;
-    PersistentKernelArgs persistent_args_;
     Runtime kernel_runtime_;
     int block_dim_{0};
     int cores_per_blockdim_{PLATFORM_CORES_PER_BLOCKDIM};
@@ -3006,7 +3074,7 @@ protected:
 
     // Executor binaries — populated once via `set_executors()` during
     // simpler_init. `aicore_kernel_binary_` is consumed once by
-    // `launch_aicore_kernel()` (`rtRegisterAllKernel` returns
+    // `ensure_aicore_binary_registered()` (`rtRegisterAllKernel` returns
     // `aicore_bin_handle_`, cached and reused on every subsequent
     // launch). Caching is required: CANN has no public
     // `rtUnregisterAllKernel`, so re-registering on every run would pin
@@ -3018,12 +3086,13 @@ protected:
     // the cached `rtFuncHandle` on `LoadAicpuOp`, not the host bytes.
     std::vector<uint8_t> aicpu_so_binary_;
     std::vector<uint8_t> aicore_kernel_binary_;
-    // AICore kernel handle from `rtRegisterAllKernel` — lazily
-    // populated by the subclass's `launch_aicore_kernel()` and reused
+    // AICore kernel handle from `rtRegisterAllKernel` — populated by
+    // `ensure_aicore_binary_registered()` and reused
     // across all runs. `nullptr` means not yet registered. Reset to
     // `nullptr` in `finalize()`; CANN releases the device-side state
     // implicitly when the device context tears down.
     void *aicore_bin_handle_{nullptr};
+    std::mutex aicore_registration_mutex_;
     // SDMA warmup ELF handle from `rtRegisterAllKernel`, kept separate from
     // `aicore_bin_handle_` because it is a different (vector-only) binary. Only
     // ever registered once, during provisioning. Reset the same way in
@@ -3042,6 +3111,9 @@ protected:
     host::LoadAicpuOp load_aicpu_op_;
 
     MemoryAllocator mem_alloc_;
+    // Run-result regions keyed by run epoch, so a successor reusing the slot
+    // cannot inherit or overwrite an unobserved predecessor result.
+    ReportedPool reported_pool_{mem_alloc_};
 
     // The device allocations a caller minted through this context, and which
     // runs still hold them — see host/caller_device_buffers.h. Only the
@@ -3063,12 +3135,13 @@ protected:
     // base and dropped by that allocation's free, which is what keeps a cached
     // host VA from outliving its pages.
     ChildMemoryHostViewCache child_memory_host_views_;
-    // Current staging block for each pipeline slot. A physically retired call
-    // with pending HOST outputs retains its original block through workspace
-    // references after this alias detaches. The grow/slice logic lives in
-    // utils/retained_temp_bump.h.
-    RunResourceSlots<void *> retained_temp_addrs_;
-    RunResourceSlots<std::size_t> retained_temp_sizes_;
+    // Retained temporary buffer for device arguments, one per pipeline slot
+    // (see HostApi get/set_retained_temp_buffer). Just a remembered
+    // {addr, size} that the slot reuses across its runs and finalize frees;
+    // the grow/slice logic lives in utils/retained_temp_bump.h.
+    RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
+    std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
+    int detach_retained_temporary(uint32_t slot);
     // One pipeline slot's Graph Definition staging: host bytes the recorders
     // build their objects into and the bind packs into the run's AICPU launch
     // package. Grow-only and content-preserving, because a bind knows the run's
@@ -3080,11 +3153,13 @@ protected:
         std::vector<std::byte> bytes;
     };
     RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
-    // Scheduler-state storage, one retained pair per pipeline slot — see
-    // HostApi acquire_scheduler_state_storage and utils/retained_scheduler_storage.h,
-    // which holds the grow, alignment and failure rules. One pair per slot
-    // because a slot's runs are serialized while different slots' runs are not.
-    RunResourceSlots<RetainedSchedulerStorage> scheduler_state_storage_;
+    struct SchedulerBindStorage {
+        AlignedImageStorage host;
+        // Holds the chosen generation across bind until the prepared run takes it.
+        std::shared_ptr<RetainedSchedulerStorage> device;
+    };
+    RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
+    std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the
@@ -3100,63 +3175,67 @@ protected:
     // std::vector: `resize` would zero every page of a capacity the caller writes
     // a fraction of, and would copy the old bytes on growth for a buffer whose
     // contents mean nothing between binds.
-    struct RetainedSmMirror {
-        std::unique_ptr<std::byte[]> storage;
-        std::size_t capacity{0};
-    };
+    using RetainedSmMirror = AlignedImageStorage;
     RunResourceSlots<std::shared_ptr<void>> orchestration_scratch_;
     RunResourceSlots<std::shared_ptr<void>> prepare_plans_;
     RunResourceSlots<RetainedSmMirror> sm_mirrors_;
 
     // Host staging for the device execution image, one retained buffer per
     // pipeline slot — see HostApi acquire_run_image_staging. Same block shape
-    // and the same grow-only retention as the mirror above; what differs is
+    // and grow-only retention when unreferenced; what differs is
     // what it holds and how long it has to hold it. A bind assembles the
     // bytes here and records where they go; the publication reads them
     // afterwards, so this buffer is what makes the source outlive the
     // preparation. Sized to the image a bind ships rather than to the
-    // mirror's capacity.
-    RunResourceSlots<RetainedSmMirror> run_image_stagings_;
+    // mirror's capacity. A prepared owner pins this version; the next acquire
+    // then takes a separate buffer, including for an equal-size request.
+    RunResourceSlots<std::shared_ptr<PreparedRunResources::ImageStorage>> run_image_stagings_;
 
     // One independently committed set of the three pooled device regions. A
     // run reaches its set through the arena bank its lease selects, so
     // preparing one bank never mutates a region the active run is executing
-    // out of. `cached_*` back `setup_static_arena`'s "fits" check: a later
+    // out of. Each region's cached size backs `setup_static_arena`'s "fits" check: a later
     // init asking for an equal-or-smaller layout on an already-committed
-    // arena reuses it instead of re-allocating.
-    struct ArenaBank {
-        ArenaBank(DeviceArena::AllocFn alloc, DeviceArena::FreeFn free_fn, void *ctx) :
-            gm_heap(alloc, free_fn, ctx),
-            gm_sm(alloc, free_fn, ctx),
-            runtime_pool(alloc, free_fn, ctx) {}
-
-        DeviceArena gm_heap;
-        DeviceArena gm_sm;
-        DeviceArena runtime_pool;
-        size_t cached_gm_heap_size{0};
-        size_t cached_gm_sm_size{0};
-        size_t cached_runtime_arena_size{0};
-    };
+    // arena reuses it instead of re-allocating when no prepared owner holds it.
+    using ArenaBank = PreparedRunResources::ArenaBank;
+    using ArenaRegion = PreparedRunResources::ArenaRegion;
     // Held by pointer because DeviceArena is non-copyable and non-movable, so a
     // bank is constructed in place with its allocator rather than default-built
     // with the rest of its set.
-    RunResourceSlots<std::unique_ptr<ArenaBank>> arena_banks_;
+    RunResourceSlots<std::shared_ptr<ArenaBank>> arena_banks_;
+    // Fixed shared scratch for a contract whose GM heap is pooled. It is
+    // declared after the allocator and ledger it allocates through, so it is
+    // destroyed before either of them.
+    std::mutex heap_backing_mutex_;
+    WorkspaceManager::BackingLease heap_backing_;
+    std::shared_ptr<ScratchPool> heap_pool_;
+    std::mutex heap_lease_mutex_;
+    std::vector<ScratchPool::Lease> heap_leases_;
+    mutable std::mutex prepared_storage_mutex_;
+    std::vector<PreparedRunResources::RetiredRegion> retired_prepared_regions_;
+    std::vector<std::shared_ptr<RetainedSchedulerStorage>> retired_prepared_schedulers_;
+    struct PreparedUseRecord {
+        NativeRunIdentity identity;
+        PreparedRunUse use;
+    };
+    std::vector<PreparedUseRecord> prepared_uses_;
+    // Registered published owners; internal use records never own this lifetime.
+    std::vector<std::weak_ptr<const PreparedRunResources>> prepared_resource_owners_;
+    bool has_live_prepared_owners_locked() const;
+    void note_prepared_waits_consumed(const NativeRunIdentity &identity);
+    int reclaim_prepared_storage();
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 
     // The device blocks each pipeline slot reuses across its runs. Committed on
     // a slot's first prepare and released in finalize(), so a steady-state run
     // rewrites their contents instead of reallocating them.
-    RunResourceSlots<SlotPersistentArgs> slot_persistent_args_;
-
-    // One completion fence per pipeline slot. The events are runner-owned for
-    // the same reason the blocks above are: a reuse-capable event re-records
-    // without a reset, so creating a pair per run would add device calls to
-    // every dispatch. The per-run facts they carry are identity-bound, so a
-    // slot's next run cannot read the previous one's completion. Held by
-    // pointer because the fence is non-copyable, so the array cannot be
-    // brace-initialised without naming every slot.
-    RunResourceSlots<std::unique_ptr<RunCompletionFence>> run_fences_;
-    RunResourceSlots<std::unique_ptr<RunCallerOrder>> caller_orders_;
+    RunResourceSlots<std::shared_ptr<PreparedSubmissionStorage>> submission_storage_;
+    std::vector<std::shared_ptr<PreparedSubmissionStorage>> retired_submission_storage_;
+    // Unused generations have no model owner and may be consumed by any slot.
+    std::vector<std::shared_ptr<PreparedSubmissionStorage>> spare_submission_storage_;
+    int prepare_spare_submission_storage(void *control_stream);
+    static std::shared_ptr<PreparedSubmissionStorage> make_submission_storage();
+    int release_submission_storage(PreparedSubmissionStorage &storage, bool abandon);
 
     /**
      * Per-set storage an arch runner owns itself, built but not yet adopted.
@@ -3173,25 +3252,20 @@ protected:
     struct RunResourceStaging {
         RunResourceSlots<NativeRunReservation>::Storage native_run_reservations;
         RunResourceSlots<NativeRunClaim>::Storage active_native_runs;
-        RunResourceSlots<void *>::Storage retained_temp_addrs;
-        RunResourceSlots<std::size_t>::Storage retained_temp_sizes;
+        RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>>::Storage temporary_storage;
         RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
-        RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
+        RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<std::shared_ptr<void>>::Storage prepare_plans;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;
-        RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;
-        RunResourceSlots<std::unique_ptr<ArenaBank>>::Storage arena_banks;
-        RunResourceSlots<SlotPersistentArgs>::Storage slot_persistent_args;
-        RunResourceSlots<std::unique_ptr<RunCompletionFence>>::Storage run_fences;
-        RunResourceSlots<std::unique_ptr<RunCallerOrder>>::Storage caller_orders;
+        RunResourceSlots<std::shared_ptr<PreparedRunResources::ImageStorage>>::Storage run_image_stagings;
+        RunResourceSlots<std::shared_ptr<ArenaBank>>::Storage arena_banks;
+        RunResourceSlots<std::shared_ptr<PreparedSubmissionStorage>>::Storage submission_storage;
         RunResourceSlots<NativeRunIdentity>::Storage whole_operator_boundaries;
-        RunResourceSlots<void *>::Storage device_wall_dev_ptrs;
         RunResourceSlots<DeviceRunTiming>::Storage device_run_timing;
         RunResourceSlots<bool>::Storage device_timing_armed;
-        RunResourceSlots<void *>::Storage device_run_result_dev_ptrs;
-        RunResourceSlots<bool>::Storage device_run_result_initialized;
         RunResourceSlots<HostPhaseRunState>::Storage host_phase_runs;
+        RunResourceSlots<RunResourceCost>::Storage run_resource_costs;
         RunBoundaryLedger::Storage run_boundaries_observed;
         QueuedStreamWaits::Storage queued_waits;
         RunBoundaryMarks::Storage boundary_marks;
@@ -3282,7 +3356,9 @@ protected:
 
 public:
     /** The persistent device blocks belonging to one pipeline slot. */
-    SlotPersistentArgs &slot_persistent_args(uint32_t pipeline_slot) { return slot_persistent_args_[pipeline_slot]; }
+    SlotPersistentArgs &slot_persistent_args(uint32_t pipeline_slot) {
+        return submission_storage_[pipeline_slot]->args;
+    }
 
 protected:
     // The one prebuilt runtime-arena image entry, describing bank 0's region
@@ -3318,8 +3394,8 @@ protected:
     // `KernelArgs::pmu_reg_addrs` and stays unset on a5, which has no separate
     // PMU register page and reads the Ctrl table instead.
     //
-    // Kernel mode owns the same table through `PersistentKernelArgs`
-    // (`kernel_persistent_args.h`) instead; a context latches one mode for its
+    // Both execution modes retain this table for the context lifetime.
+    // A context latches one mode for its
     // whole lifetime, so exactly one of the two owners is ever live.
     uint64_t aicore_ctrl_reg_table_dev_{0};
     uint64_t aicore_pmu_reg_table_dev_{0};
@@ -3331,44 +3407,37 @@ protected:
     // subclass drain always pulls back the header + phases after stream sync,
     // and only pulls the tail when the header marks it used.
     //
-    // One buffer per pipeline slot, allocated lazily on that slot's first
-    // capture-enabled run and freed in subclass `finalize_impl()`. Per slot rather
-    // than per run so the hot path does no device malloc/free, and rather than
-    // one shared buffer because the device writes it for the whole of a run
-    // while the host reads it only at that run's drain — a successor armed into
-    // the same storage would corrupt both.
-    RunResourceSlots<void *> device_wall_dev_ptrs_;
+    // The device buffer belongs to submission_storage_, cached between eager
+    // runs but replaced if an older preparation retains it. Host observations
+    // below belong to the single run and do not extend that device lifetime.
     // Per-slot readback results; see device_run_timing().
     RunResourceSlots<DeviceRunTiming> device_run_timing_;
     // An accepted publication arms the slot; retirement consumes its result.
     // Preparation cannot overwrite an armed slot. Failed publication leaves it
     // unarmed, so readback cannot misattribute a predecessor's timing.
     RunResourceSlots<bool> device_timing_armed_;
-    // Each live call owns its original result address and optional host read.
-    // An idle current-slot allocation is retained for sequential reuse.
+    // Each live call owns its epoch's result lease and optional host read. The
+    // pool keeps one idle region for a sequential successor.
     struct RunResultStorage {
         uint32_t pipeline_slot{UINT32_MAX};
-        void *device_ptr{nullptr};
+        ReportedPool::Lease lease;
         DeviceRunResultRegion region{};
         RunRecordRead read{RunRecordRead::NotAttempted};
         int transfer_rc{0};
         bool initialized{false};
+        bool retain_evidence{false};
+        bool evidence_observed{false};
+        // The run's own lease ends at finalize; each external retain adds one.
+        // The pool region stays owned until both are gone.
+        NativeInvocationEvidence::Snapshot observed_evidence{};
     };
     // Owned by the live call, independently of its reusable execution slot.
     std::unordered_map<uint64_t, RunResultStorage> run_result_storage_;
     mutable std::mutex run_result_mu_;
-    RunResourceSlots<void *> device_run_result_dev_ptrs_;
     // The boundary completion each run's own drain or poll observed, retained
     // because the drain's cleanup retires the fence that could otherwise be
     // asked. See host/run_evidence_retention.h.
     RunBoundaryLedger run_boundaries_observed_;
-    // A successful launch publication enqueues this allocation's first marker
-    // clear before the entry fork. Readback follows drain and refuses an
-    // uninitialized allocation; stale allocator bytes may match any run epoch.
-    // Slot retirement excludes the previous DMA reader before warm reuse, whose
-    // epoch distinguishes it without another clear.
-    RunResourceSlots<bool> device_run_result_initialized_;
-
     // AICPU runtime registration and entry handles are ready.
     bool aicpu_runtime_registered_{false};
     // The control stream has completed simpler_aicpu_init.
@@ -3405,6 +3474,10 @@ protected:
     // bind is preparation and a prepared successor prepares while its
     // predecessor still owns the collectors — see host_phase_run_state.h.
     RunResourceSlots<HostPhaseRunState> host_phase_runs_;
+    // What each set committed when its run proved the slot, measured at the
+    // one point the preparation's resources are all committed and before the
+    // heap lease moves into the published resources.
+    RunResourceSlots<RunResourceCost> run_resource_costs_;
     ArgsDumpCollector dump_collector_;
     PmuCollector pmu_collector_;
     // Reference-counted for the whole of PMU collection, which spans every
@@ -3420,4 +3493,34 @@ protected:
     ChipSwimlaneLevel chip_swimlane_level_{ChipSwimlaneLevel::DISABLED};  // resolved from set_chip_swimlane_enabled()
     bool pmu_enabled_{false};                                             // resolved from set_pmu_enabled()
     std::string output_prefix_{};                                         // diagnostic artifact root directory
+protected:
+    // Test-visible snapshot of one epoch's result region. Production callers
+    // reach the same state through the run-result API.
+    struct ResultRegionSnapshot {
+        bool found{false};
+        void *device_ptr{nullptr};
+        bool initialized{false};
+        bool retain_evidence{false};
+        bool evidence_observed{false};
+        NativeInvocationEvidence::Snapshot observed_evidence{};
+    };
+    ResultRegionSnapshot result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const;
+    // The most recent evidence read, kept after its epoch is released so the
+    // observation remains inspectable. Test-visible; production reads the log.
+    const ResultRegionSnapshot &last_observed_result_region() const { return last_observed_result_region_; }
+    void *idle_result_device_ptr() const { return reported_pool_.idle_device_ptr(); }
+    bool idle_result_initialized() const { return reported_pool_.idle_region_initialized(); }
+    void *pending_failed_result_device_ptr() const { return reported_pool_.pending_failed_device_ptr(); }
+    // Called under run_result_mu_; records that this epoch's evidence tail is
+    // worth reading even when the run is not a diagnostic recording.
+    void set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot);
+
+private:
+    int prepare_submission_slot_resources(uint32_t pipeline_slot);
+    // Called under run_result_mu_; no-op when the epoch has no unread evidence.
+    int read_result_evidence(RunResultStorage &storage);
+    // Called under run_result_mu_; releases the pool region once every lease
+    // has ended and the evidence has been read.
+    int finish_result_release(RunResultStorage &storage);
+    ResultRegionSnapshot last_observed_result_region_;
 };

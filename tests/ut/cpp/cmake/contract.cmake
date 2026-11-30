@@ -92,11 +92,18 @@ function(simpler_ut_includes arch runtime tier out_var)
         endif()
         list(APPEND _dirs "${_pto_root}/include")
     endif()
+    # Host image packing is selected by the runtime's own include directory.
+    if(IS_DIRECTORY "${_rt}/host/image")
+        list(APPEND _dirs "${_rt}/host/image")
+    endif()
     # Only host_build_graph splits out a host/ directory.
     if(IS_DIRECTORY "${_rt}/host")
         list(APPEND _dirs "${_rt}/host")
     endif()
     list(APPEND _dirs "${_rt}/runtime" "${_rt}/common")
+    if(arch STREQUAL "a5")
+        list(APPEND _dirs "${SIMPLER_SRC}/a5/runtime")
+    endif()
 
     simpler_ut_common_includes("${arch}" "${tier}" _common)
     list(APPEND _dirs ${_common} "${SIMPLER_SRC}/common/${runtime}"

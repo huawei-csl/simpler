@@ -351,6 +351,27 @@ TEST(HbgReadyQueueSizing, EnlargesOnlyGraphReservationAndSeedsOnlyLogicalSlots) 
     }
 }
 
+TEST(HbgReadyQueueSizing, ColdHeaderInitializationReusesStorageWithoutTouchingDeviceOnlyState) {
+    DeviceArena arena;
+    const auto layout = runtime_reserve_layout(arena, 2048);
+    ASSERT_NE(arena.commit(), nullptr);
+    std::memset(arena.base(), 0xA5, arena.total_size());
+    for (int round = 0; round < 2; ++round) {
+        auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, nullptr, 0);
+        ASSERT_EQ(runtime, arena.region_ptr(layout.off_runtime));
+        EXPECT_EQ(runtime->total_cycles, 0);
+        EXPECT_EQ(runtime->inline_completed_tasks, 0);
+        EXPECT_EQ(runtime->scheduler, nullptr);
+        EXPECT_EQ(runtime->sm_handle, nullptr);
+        EXPECT_EQ(runtime->aicore_mailbox, nullptr);
+        const auto *bytes = static_cast<const uint8_t *>(arena.base());
+        for (size_t i = 0; i < layout.off_copied_begin; ++i)
+            ASSERT_EQ(bytes[i], 0xA5);
+        runtime->total_cycles = 91;
+        runtime->inline_completed_tasks = 17;
+    }
+}
+
 TEST(HbgReadyQueueSizing, FullGraphSeedPreservesTheCopiedRuntimeAndSharedMemoryTail) {
     DeviceArena arena;
     const auto layout = runtime_reserve_layout(arena, 2048);
@@ -386,6 +407,49 @@ TEST(HbgReadyQueueSizing, FullGraphSeedPreservesTheCopiedRuntimeAndSharedMemoryT
     const auto *tail = static_cast<const uint8_t *>(arena.region_ptr(tail_offset));
     for (size_t i = 0; i < sm_tail_bytes; ++i)
         EXPECT_EQ(tail[i], 0xA5);
+}
+
+TEST(HbgReadyQueueSizing, ReachablePopulationsSizeEachQueueRegion) {
+    ReadyQueueCapacities capacities{};
+    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
+        capacities.ready[i] = 4;
+        capacities.ready_sync[i] = 8;
+    }
+    capacities.dummy = 2;
+    capacities.graph_prepare = 4;
+
+    DeviceArena limit_arena;
+    const auto limit_layout = runtime_reserve_layout(limit_arena, 2048);
+
+    DeviceArena arena;
+    const auto layout = runtime_reserve_layout(arena, 2048, capacities);
+    EXPECT_EQ(layout.off_copied_begin % CHIP_ALIGN_SIZE, 0u);
+    EXPECT_EQ(layout.off_copied_begin, layout.off_runtime);
+    EXPECT_EQ(layout.off_copied_end % CHIP_ALIGN_SIZE, 0u);
+    EXPECT_EQ(layout.sched.capacities.ready[0], capacities.ready[0]);
+    EXPECT_EQ(layout.sched.capacities.ready_sync[0], capacities.ready_sync[0]);
+    EXPECT_EQ(layout.sched.capacities.dummy, capacities.dummy);
+    EXPECT_EQ(layout.sched.capacities.graph_prepare, capacities.graph_prepare);
+    const size_t slot_bytes = sizeof(ChipReadyQueueSlot);
+    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
+        EXPECT_EQ(arena.region_size(layout.sched.off_ready_queue_slots[i]), capacities.ready[i] * slot_bytes);
+        EXPECT_EQ(arena.region_size(layout.sched.off_ready_sync_queue_slots[i]), capacities.ready_sync[i] * slot_bytes);
+    }
+    EXPECT_EQ(arena.region_size(layout.sched.off_dummy_ready_queue_slots), capacities.dummy * slot_bytes);
+    EXPECT_EQ(arena.region_size(layout.sched.off_graph_prepare_queue_slots), capacities.graph_prepare * slot_bytes);
+    EXPECT_LT(layout.arena_size, limit_layout.arena_size);
+
+    ASSERT_NE(arena.commit(), nullptr);
+    auto *runtime = runtime_init_data_from_layout(arena, layout, MODE_EXECUTE, nullptr, 0);
+    ASSERT_NE(runtime, nullptr);
+    runtime_wire_arena_pointers(arena, layout, runtime);
+    auto &queue = runtime->scheduler->ready_queues[0];
+    ready_queue_init_data_from_layout(&queue, capacities.ready[0]);
+    queue.seed_slots();
+    EXPECT_EQ(queue.capacity, capacities.ready[0]);
+    EXPECT_EQ(queue.mask, capacities.ready[0] - 1);
+    EXPECT_TRUE(queue.push(fake_slot_state(0)));
+    EXPECT_EQ(queue.pop(), fake_slot_state(0));
 }
 
 TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalInout) {

@@ -1,19 +1,26 @@
-# A5 Graph task 实施与功能验收
+# A5 Graph task 实施与功能验收（历史实施记录）
 
-本页定义[设计总览](../a5-hbg-graph-task.md)的实施顺序。
+> **历史文档。** 本页保留旧版A5 HBG resident 调度设计及其测量。文中的“当前”指当时的版本。现行协议见 [A5 HBG 日历调度](../../../../src/a5/runtime/host_build_graph/README.md)。
+
+**适用边界：** 本页保留所标注版本的设计与实测，不能将其中的“当前”或旧硬件建议套用于现主线。后续设计统一遵守 [A5 硬件与调度原则](build-execute-separation.md#a5-hardware-principles)；128B 隔离、显式 DSB、分地址 atomic claim 及 STARS/SPR 边界以该原则为准，历史数据不改写。
+
+当前执行契约见[协议](protocol.md)、[数据布局](data-layout.md)和[工作目录](ready-queue-design.md)。下文保存旧提交的实施顺序与测量，不能据此推导当前仍有共享 ready 队列、CSR 通知或 wake-list。
+本页保存[设计总览](../a5-hbg-graph-task.md)早期方案的实施顺序。
 性能基线、用例筛选及模型优化另见[性能与自主迭代流程](performance.md)。
-已开始按本页实施，当前阶段与实测证据记录在[实施记录](../../../../tests/docs/a5-hbg-graph-task/README.zh-CN.md)。
+这些历史阶段与实测证据记录在[实施记录](../../../../tests/docs/a5-hbg-graph-task/README.zh-CN.md)。
 下列门禁以实际代码和测试结果为准，不能将方案描述视为已实现的能力。
 [独立 block 调度](block-ready-scheduling.md)现为已撤回的后续候选；
 其中无 `sync_start` 的 MIX SPMD 每个 block 独立协作的思路保留供以后评估。
 
 ## 执行约定与阶段门禁
 
-**当前执行决策（2026-11-03）：用户不接受独立 block 原型的编译成本，要求代码整体恢复到 38.454 ms 的 `queue-ordinary-credit-v1`。原型已归档为后续优化候选，当前以该实现准备单一合入提交，不自动重启优化。**
+**历史决策（2026-11-03）：独立 block 原型因编译成本撤回，当时恢复到测得 38.454 ms 的 `queue-ordinary-credit-v1`。该数值只属于当时的版本。**
+
+该阶段使用全任务cooperative admission、按128B Sector隔离的共享热点、Host CSR/remaining、同步completion、ordinary小grid的循环成员集合及resident编译单元拆分。Scalar DCache仍按64B行处理。当前代码合同见[数据布局](data-layout.md)、[依赖计数](dependency-counters.md)与[调度协议](protocol.md)；历史阶段的验证不自动覆盖后续改动。
 
 **用户约定：方案确定后按阶段自主实现，遇到问题自行分析、修复、验证和迭代，不因常规实现选择反复询问用户。**
 每阶段保留代码差异、验证结果、未解决问题和下一步，不把上下文切换当作停止任务或重新确认的理由。
-不得通过缩减功能覆盖、掩盖 native fallback、删掉慢用例或放宽数值正确性来完成门禁。
+不得通过缩减功能覆盖、隐藏 prepare 拒绝、删掉慢用例或放宽数值正确性来完成门禁。
 
 执行顺序：修改前主线基线 → 分阶段实现与局部回归 → 新旧功能验证 → 无 Graph 与现有 A5 Qwen3 的性能测量和优化 → 最终复审。
 用户于 2026-11-02 调整优先级：无 Graph 性能尚未达标时，也要优先测出并反馈 Qwen 的主线/候选数据。
@@ -78,13 +85,14 @@ Qwen 性能接近目标后再执行完整性能回归；已有局部退化如实
 | A5 `host/runtime_maker.cpp` 的 HostPreparePlan | 自有 plan、park/resume、retry、pipeline slot publication/lease 生命周期 |
 | A5 `runtime/scheduler/scheduler_graph.h` | versioned view、统一 kind/fanin/args/identity 访问器，旧路径仍直接寻址 |
 | A5 `runtime/scheduler/scheduler_graph_binding.h`，新增 | AICore POD Tensor/scalar/predicate 重定位及精确范围发布 |
-| A5 `runtime/scheduler/scheduler_graph_control.h`，新增 | 无资源 control inbox、可继续的 wake resolve、DONE 与汇总 |
+| A5 `runtime/scheduler/scheduler_graph_control.h`，新增 | 无资源 control inbox、完整同步后继传播、DONE 与汇总 |
 | A5 `runtime/scheduler/scheduler_ready.h` | bootstrap/route/resolve 的 fanin 读取统一，控制与 kernel 分流，direct refill 保持 kernel 专用 |
-| A5 `runtime/scheduler/scheduler_admission.h` | PREPARED publication，成员首次观察 bootstrap 已发布的参数 |
-| A5 `runtime/scheduler/scheduler_types.h`、layout 创建处 | node/instance/template/header wire、counts、inbox/continuation 与 checked size |
-| A5 `aicore/aicore_executor.cpp` | bootstrap 分区参数准备与 gate、每轮控制服务、真实完成批量 flush、退出 drain |
+| A5 `runtime/scheduler/scheduler_admission.h` | Ready唯一owner保留本地pending，提交时发布ADMITTED；成员首次观察Host已发布的参数 |
+| A5 `runtime/scheduler/scheduler_types.h`、layout 创建处 | node/instance/template/header wire、counts、inbox、CHECK 进度与 checked size |
+| A5 `aicore/aicore_executor.cpp`、`resident_scheduler.h` | 启动握手、变体选择与窄入口声明 |
+| A5 `aicore/resident_scheduler_impl.h` 及四个 `resident_*.cpp` | bootstrap、每轮调度/控制服务、完成 flush 与退出；普通/native × profile 开关显式实例化 |
 | A5 `aicpu/aicpu_executor.cpp` | N-node supervision、mapped error identity、保持原 run fence |
-| A5 `host/scheduler_protocol_export.h` 及 DFX reader | 双身份、控制事件、独立 expected graph、schema version |
+| A5 `host/scheduler_protocol_export.h` 及 DFX reader | 双身份、控制事件、独立 expected graph、当前字段校验 |
 
 必须搜全并迁移 `scheduler_graph_payload/descriptor/fanin_id`、`SCHEDULER_GRAPH_FANIN_COUNT_OFFSET`、
 `graph_task_count`、`TaskId` 转换和 `trace_index` 使用点，不能只改 steady-state route。
@@ -96,7 +104,7 @@ Graph 模式的 raw storage accessor 应拒绝 synthetic/child ref，防止漏�
 | 阶段 | 依赖与产物 | 离开本阶段的证据 |
 | ---- | ---------- | ---------------- |
 | B0 基线 | 冻结主线 SHA、工具链与工作负载 manifest；采集 ST 并筛选性能用例 | 原始日志、机器信息、用例选择理由、可比较的 timing marker 齐全 |
-| I1 统一视图 | B0 后实现 view/accessor，先保持 Graph 仍走 legacy | 无 Graph 新旧结果一致；所有访问器和版本/边界 UT 通过 |
+| I1 统一视图 | view/accessor 统一 ordinary 与 native Graph 输入 | 无 Graph 原有结果保持；所有访问器和版本/边界检查保持有效 |
 | I2 最小 native Graph | I1 后接 plan/GM、ENTER/EXIT/control inbox、普通 child 参数与 completion | 单 Graph、多个实例、交错普通任务端到端 native；进入模式有证据 |
 | I3 完整调度语义 | I2 后接 SPMD、MIX、sync_start、predicate、失败与 pipeline lifecycle | 下面的并发矩阵通过，A2A3 公共层无回归 |
 | I4 DFX 与完整功能 | I3 后补 identity/schema/oracle，审计 trace allocation 与所有诊断读者 | 新用例与原 A5 HBG corpus 通过；结果来自同一 revision |
@@ -104,8 +112,8 @@ Graph 模式的 raw storage accessor 应拒绝 synthetic/child ref，防止漏�
 | P2 A5 Qwen Graph 模型 | 对已有必要功能证据的候选，优先验证完整输出/KV 状态并 benchmark；可先于 P1 达标 | native 路径正确，主线/候选数值及时反馈，性能问题完成归因和迭代验证 |
 | R 最终复审 | 协议、代码、功能、性能、内存/退出证据汇总 | 无未解决正确性缺陷；剩余限制和实测数据明确 |
 
-I2/I3 的中间版本可按已完成 capability 选择整 run legacy，不能用一个总开关掩盖未实现的 shape。
-最终支持集合必须达到总览范围，不能把中间 fallback 视为需求完成。
+A5 HBG 的当前执行合同只包含 resident ordinary/native Graph。Host 拒绝不满足形状、
+canonical 参数布局或容量的输入，不发布另一套执行器的选择。中间实现不能以缩减支持集合完成门禁。
 每轮优化只改变有证据支持的瓶颈；性能变化后复跑相关正确性、协议和生命周期用例。
 
 ## 功能与故障矩阵
@@ -121,17 +129,19 @@ I2/I3 的中间版本可按已完成 capability 选择整 run legacy，不能用
 | fanin | 1、128、129、1023，EXIT 1024 sinks；重复/前向/自环边 | 合法图完整路由，非法图在发布前失败，无截断 |
 | 多实例 | 相同 Definition、多 key、不同 boundary 地址/origin/scalar、并发 recording | 元数据共享，参数和控制互不覆盖；不跨 run 复用旧地址 |
 | 参数 | 非连续 view、非零 start_offset、heap output、零 scalar、最大参数数 | 与公共 AICPU binder 的合法输入结果一致；checked arithmetic 拒绝溢出 |
-| 控制服务 | 所有 slots 满、admission 暂存、长 DUMMY 链、fanout 超过切片预算 | control 仍前进，continuation 无丢失/重复；无递归栈增长 |
+| 控制服务 | 所有 slots 满、admission 暂存、长 DUMMY 链、大 fanout | 处理下一个 control 节点前完整传播当前节点后继；每次服务有界处理完整节点，无丢失/重复或递归栈增长 |
 | SPMD/MIX | 单/多 block、波次、满宽、inactive lane、slow last block/lane、sync_start | identity/membership/order 正确，最后真实完成前不释放依赖 |
 | predicate | true/false、PARAM/内部 operand、多个实例取不同值 | 跳过恰好一次；无多成员部分跳过；非法组合先选择明确结果 |
 | 缓存 | 两 writer 相邻 scalar、两个 worker 消费同一参数、同地址新 epoch | 参数完整、无旧 cache line 覆盖，无每 block 重复绑定 |
 | 完成 | EXIT 先于某 producer 的 resolve 尾部、空 control queue、有未 flush 计数 | 计数 N-H 与完整 drain 同时满足才成功 |
 | 错误 | 部分绑定、非法 wire、重复 DONE、queue 发布失败、late error、退出超时 | fatal 保留身份；计数不能掩盖错误；未安全退出不得复用 backing |
 | Host 生命周期 | allocation retry、park/resume、partial publication、连续及流水运行 | plan 自有字节、重新 rebase、slot 隔离、资源保留到 fence |
-| 兼容 | 无 Graph 全量、已有 Graph legacy、合法不支持 shape、A2A3 公共路径 | 原语义保留，native/fallback 选择可观测且符合 capability |
+| 当前运行变体 | 无 Graph 全量、native Graph、A2A3 公共路径、显式 percounter | A5 HBG 每次发布 resident 选择；其他活跃 runtime 的构建与语义保持 |
+| 失败启动 | 未知 mode、缺失/不对齐 bootstrap、worker 地址溢出 | AICore 报告身份后不读 backing；AICPU 拒绝并完成 EXIT/ACK/退核，失败 terminal 不得报告成功 |
 
 执行前应用仓库 testing/onboard-arch-precheck 流程，真实检测 A5 silicon，通过 `task-submit` 持有设备锁。
-运行新增 UT、受影响原 UT、A5 HBG 全部原有与新增 scene 的 sim/onboard 验证；手工标记和故障类按各自隔离要求运行。
+新增与修改的 UT 保留给 CI。legacy 执行路径移除任务按用户要求不运行 CPU 验证；
+设备/模拟器验收应记录实际执行范围，手工标记和故障类按各自隔离要求运行。
 改公共 wire/binder 校验时补 A2A3 HBG 的对应 sim 与可用硬件回归；没有对应硬件不能声称 onboard 已通过。
 基线自身失败单独复现并记录，不能当成本次成功或静默跳过；本次引入的问题自行修复。
 
@@ -142,9 +152,11 @@ kernel execution 的唯一身份为 `(run_epoch, node_ref, block_idx, subtask_id
 ENTER/EXIT 没有 kernel trace，用控制节点事件表达；同一 shell 的两种控制事件靠 kind 区分。
 不把内部 ref 写成公共 TaskId，也不让不同实例的 local_child_id 覆盖对方采样记录。
 
-主线 native protocol JSON 的 v5 reader 不能猜测新映射语义；新增 schema 版本与明确 node map。
-同步修改 `simpler_setup/tools/hbg/native_protocol.py`、export UT 和 Python oracle UT，保留旧版本读取能力。
-当前实现的 `hbg-native-protocol-v9` 保留 v8 的领取结束证明、独立关闭标记和按资源选取的 MIX 成员，
+native protocol JSON 的 schema 与明确的 node map 共同定义映射语义。
+`simpler_setup/tools/hbg/native_protocol.py`、export UT 和 Python oracle UT 与生产者使用同一当前格式。
+当前唯一诊断格式见[调度协议](protocol.md)，生产者、严格读端与测试配套更新。
+协议保留领取结束证明、独立关闭标记和按资源选取的 MIX 成员，
+以及按资源类型累计 block 前缀的 ordinary 有界循环成员规则，
 并包含两部分原生 Graph 来源：
 
 - `node_map`：每个 internal ref 的 kind、public TaskId、original task/shell id 与 local child id；
@@ -155,8 +167,10 @@ ENTER/EXIT 没有 kernel trace，用控制节点事件表达；同一 shell 的�
 `native_graph.py` 从该源重建 ENTER、body、全部 sink→EXIT 及 outer completion 映射，
 再与运行视图导出的 `tasks`/`node_map` 比较；`native_causality.py` 继续验证发布、成员、block 和完成顺序。
 control 节点使用 protocol TaskDone actor，不伪造 kernel execution 或 legacy GraphPrepare。
-无 Graph capture 输出 v8。reader 保留 v1–v8 兼容性；历史 Graph v6 通过
-`node_map` 和 `graph_source` 区分于领取结束证明 v6，分别执行各自的严格字段校验。
+当前普通/native Graph 的具体版本以[调度协议](protocol.md)为准；不接受历史或内部实验格式。execution identity 使用严格 v1，多 block 记录不得缺失 order_key。
+执行身份是 run/task/block/subtask；slot 复用由本核事件序列与退休先于下一次 publication/permit 的关系审计，不导出 slot generation。
+当前 native audit 从冻结任务形状独立重建 member_rank_offset 并核对成员集合，不以导出的偏移值作为 oracle。
+所有受支持任务均遵守 cooperative admission。
 
 expected graph 必须由原始外部 dep_gen 与原始 Definition 独立展开得到；
 不能把被测 NativeGraphHostPlan 自己输出的边再当 oracle，否则同一种漏边会同时通过两边。
@@ -165,8 +179,8 @@ oracle 至少检查 ENTER gate、所有 sink→EXIT、外部消费者映射、ex
 membership、block ownership、release/TaskDone 顺序以及 abort 后的结果。
 oracle 时间判定遵守原有跨核时钟约束，不能只凭不同核裸 timestamp 的大小断言因果。
 chip swimlane、dep_gen、error dump 均应恢复公共身份；未采集的指标报告为缺失，不填零。
-当前 A5 HBG 的 `args_dump_capture_supported_impl` 明确返回不支持逐 task 参数采集；
-该能力限制延续至 native Graph，不在 run 边界伪造 task 输入/输出采样。
+A5 HBG 的 AICore 调度路径在真实 task 边界采集参数，native Graph 子 task 复用相同协议并保留公共父/子身份。
+多 block/Mix 的 AFTER 采样等待全部参与者写入可见后完成，再发布既有 task completion；详见[参数采集合同](../../../dfx/args-dump.md#311-task-time-boundaries-on-a5-hbg)。
 
 设备真实性能诊断使用仓库 DFX 工具；最终性能数字关闭重型采集。
 每次数据都保留 collector/schema 版本、run epoch、revision、case、round、scheduler mode 和有效性标记。

@@ -63,6 +63,7 @@ struct Transport {
     int resolve_failure_at = -1;
     int resolve_calls = 0;
     int launches = 0;
+    std::vector<unsigned char> launch_payload;
     ~Transport() {
         for (auto &binary : binaries)
             dlclose(binary->module);
@@ -166,11 +167,27 @@ extern "C" rtError_t
 rtsLaunchCpuKernel(rtFuncHandle function, uint32_t, rtStream_t, const rtKernelLaunchCfg_t *, rtCpuKernelArgs_t *args) {
     ++transport->launches;
     if (transport->launch_error != 0 && !transport->execute_on_launch_error) return transport->launch_error;
-    const int rc = reinterpret_cast<int (*)(void *)>(function)(args->baseArgs.args);
+    transport->launch_payload.resize(args->baseArgs.argsSize);
+    EXPECT_EQ(args->baseArgs.hostInputInfoNum, 0u);
+    EXPECT_EQ(args->baseArgs.hostInputInfoPtr, nullptr);
+    std::memcpy(transport->launch_payload.data(), args->baseArgs.args, args->baseArgs.argsSize);
+    const int rc = reinterpret_cast<int (*)(void *)>(function)(transport->launch_payload.data());
     return transport->launch_error != 0 ? transport->launch_error : rc;
 }
 
 namespace {
+struct ScopedTmpdir {
+    std::optional<std::string> previous;
+    explicit ScopedTmpdir(const std::string &path) {
+        if (const char *value = std::getenv("TMPDIR")) previous = value;
+        setenv("TMPDIR", path.c_str(), 1);
+    }
+    ~ScopedTmpdir() {
+        if (previous) setenv("TMPDIR", previous->c_str(), 1);
+        else unsetenv("TMPDIR");
+    }
+};
+
 class LoadOwnership : public testing::Test {
 protected:
     Transport state;
@@ -178,8 +195,8 @@ protected:
     std::vector<char> orchestration;
     std::vector<char> second_orchestration;
     void SetUp() override {
-        char path[] = "/tmp/simpler-load-ownership-XXXXXX";
-        ASSERT_NE(mkdtemp(path), nullptr);
+        std::string path = (fs::temp_directory_path() / "simpler-load-ownership-XXXXXX").string();
+        ASSERT_NE(mkdtemp(path.data()), nullptr);
         state.dir = path;
         transport = &state;
         image = ReadBytes(TEST_RUNTIME_IMAGE);
@@ -215,6 +232,32 @@ protected:
         return probe == nullptr ? -1 : probe(slot);
     }
 };
+
+TEST_F(LoadOwnership, RegistrationUsesProcessTemporaryDirectoryAndRemovesJson) {
+    ScopedTmpdir temporary(state.dir);
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    ASSERT_EQ(Init(loader), 0);
+    ASSERT_EQ(state.json_paths.size(), 1);
+    EXPECT_EQ(fs::path(state.json_paths.back()).parent_path(), fs::path(state.dir));
+    EXPECT_TRUE(fs::exists(state.json_paths.back()));
+    ASSERT_EQ(Finalize(loader), 0);
+    EXPECT_FALSE(fs::exists(state.json_paths.back()));
+}
+
+TEST_F(LoadOwnership, UnavailableTemporaryDirectoryDoesNotLoadBinaryAndAllowsRetry) {
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    {
+        ScopedTmpdir temporary(state.dir + "/missing");
+        EXPECT_NE(Init(loader), 0);
+        EXPECT_TRUE(state.json_paths.empty());
+        EXPECT_TRUE(state.binaries.empty());
+    }
+    ScopedTmpdir temporary(state.dir);
+    ASSERT_EQ(Init(loader), 0);
+    ASSERT_EQ(Finalize(loader), 0);
+}
 
 TEST_F(LoadOwnership, SequentialGenerationsReuseImageAndReleaseActualCallableHandles) {
     void *resident = nullptr;
@@ -396,5 +439,42 @@ TEST_F(LoadOwnership, EnqueueErrorAfterExecutingCleanupUsesOriginalAcknowledgeme
     ASSERT_EQ(Finalize(loader), 0);
     EXPECT_EQ(state.launches, launches);
     EXPECT_TRUE(state.allocations.empty());
+}
+
+TEST_F(LoadOwnership, RtsReceivesTheWholePacketWithBorrowedDeviceAddresses) {
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    ASSERT_EQ(Init(loader), 0);
+    uint64_t caller_value = 73;
+    struct Packet {
+        uint32_t inline_offset;
+        uint64_t borrowed_address;
+        uint64_t inline_value;
+    } packet{offsetof(Packet, inline_value), reinterpret_cast<uint64_t>(&caller_value), 41};
+    ASSERT_EQ(loader.LaunchBuiltInOp(nullptr, &packet, sizeof(packet), 1, host::KernelNames::RunName), 0);
+    ASSERT_EQ(state.launch_payload.size(), sizeof(packet));
+    Packet received{};
+    std::memcpy(&received, state.launch_payload.data(), sizeof(received));
+    ASSERT_EQ(received.inline_offset, offsetof(Packet, inline_value));
+    EXPECT_EQ(received.inline_value, 41U);
+    EXPECT_EQ(received.borrowed_address, reinterpret_cast<uint64_t>(&caller_value));
+    EXPECT_EQ(caller_value, 73U);
+    EXPECT_EQ(Finalize(loader), 0);
+    caller_value = 99;
+    EXPECT_EQ(caller_value, 99U);
+}
+
+TEST_F(LoadOwnership, InvalidPacketSizeFailsBeforeRtsSubmission) {
+    host::LoadAicpuOp loader;
+    ASSERT_EQ(Bootstrap(loader), 0);
+    ASSERT_EQ(Init(loader), 0);
+    uint64_t payload = 0;
+    const int launches = state.launches;
+    EXPECT_NE(loader.LaunchBuiltInOp(nullptr, &payload, 0, 1, host::KernelNames::RunName), 0);
+    EXPECT_NE(
+        loader.LaunchBuiltInOp(nullptr, &payload, static_cast<size_t>(UINT32_MAX) + 1, 1, host::KernelNames::RunName), 0
+    );
+    EXPECT_EQ(state.launches, launches);
+    EXPECT_EQ(Finalize(loader), 0);
 }
 }  // namespace
