@@ -516,7 +516,7 @@ int DeviceRunner::prepare_execution(
     // Publish the AICore record region. 0 when allocation failed, which the
     // kernel entry reads as "not recording" rather than treating as an error:
     // losing a profile must never fail the run it was profiling.
-    execution->kernel_args.args.tracr_aicore_data_base = DevAllocTracrAicore(this);
+    execution->kernel_args.args.tracr_aicore_data_base = tracr_alloc_aicore_region(this);
 
     SlotPersistentArgs &slot_args = slot_persistent_args(execution->pipeline_slot);
     rc = init_runtime_args_with_metadata(runtime, execution->kernel_args, slot_args);

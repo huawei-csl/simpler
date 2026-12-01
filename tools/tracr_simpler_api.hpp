@@ -24,8 +24,7 @@
 #include "common/unified_log.h"
 
 #include <tracr_simpler_markers.hpp>
-#include "aicore/tracr_aicore_layout.h"
-#include "common/platform_config.h"
+#include "tracr_simpler_aicore.hpp"
 
 #ifdef ENABLE_TRACR
 
@@ -96,102 +95,6 @@ inline int tracr_write_bts(
 }
 
 /**
- * Number of channels the device lanes occupy, and therefore the id of the first
- * host lane. MUST match the device half of the channel_names array built by
- * StoreTracrMetaData(), which checks the two agree.
- */
-template <typename RuntimeT>
-inline size_t DeviceChannelCount(RuntimeT &runtime) {
-    return static_cast<size_t>(runtime.get_aicpu_thread_num()) +      // AICPU_i
-           static_cast<size_t>(runtime.get_worker_count() / 3) +      // AICube_i
-           static_cast<size_t>(2 * runtime.get_worker_count() / 3) +  // AIVector_i
-           1;                                                         // INVALID
-}
-
-/**
- * Serialize the AICore record slices as `.bts` lanes.
- *
- * One slice per core; a slice whose count word is 0 wrote nothing and is
- * skipped, which is why the region is zeroed at allocation. `first_thread_index`
- * continues the `thread.<n>` numbering after the AICPU threads, and each payload
- * is stamped with the channel the writer's identity word resolves to -- the
- * kernel cannot know that index, because the channel table is sized by the run's
- * core count.
- *
- * Returns the number of lanes written, or -1 on failure.
- */
-template <typename DeviceRunnerT, typename RuntimeT>
-int TracrAicoreLanes2BTS(
-    DeviceRunnerT *device_runner, RuntimeT &runtime, size_t first_thread_index, const std::filesystem::path &proc_dir
-) {
-    const uint64_t base = device_runner->get_tracr_aicore_base();
-    if (base == 0) return 0;
-
-    const size_t words = static_cast<size_t>(PLATFORM_MAX_CORES) * kTracrAicoreWordsPerCore;
-    std::vector<int64_t> host(words, 0);
-    if (device_runner->copy_from_device(host.data(), reinterpret_cast<void *>(base), words * sizeof(int64_t)) != 0) {
-        LOG_ERROR("TraCR AICore region: readback failed");
-        return -1;
-    }
-
-    // Channel table layout, mirroring StoreTracrMetaData: aicpu_thread_num
-    // AICPU_i, then worker_count/3 AICube_i, then 2*worker_count/3 AIVector_i.
-    const int aicpu = runtime.get_aicpu_thread_num();
-    const int cube_count = static_cast<int>(runtime.get_worker_count() / 3);
-
-    int lanes = 0;
-    for (int core = 0; core < PLATFORM_MAX_CORES; ++core) {
-        const int64_t *slice = host.data() + static_cast<size_t>(core) * kTracrAicoreWordsPerCore;
-        const int64_t count = slice[0];
-        if (count <= 0) continue;
-
-        const int64_t dropped = slice[1];
-        if (dropped > 0) {
-            LOG_TIMING(
-                "[TraCR] AICore slice %d dropped %lld record(s): buffer too small", core,
-                static_cast<long long>(dropped)
-            );
-        }
-
-        const int core_type = tracr_identity_core_type(slice[2]);
-        const int block_idx = tracr_identity_block_idx(slice[2]);
-        // CoreType::AIC == 0, AIV == 1.
-        const int channel = (core_type == 0) ? (aicpu + block_idx) : (aicpu + cube_count + block_idx);
-
-        const int64_t capacity = tracr_capacity_for_words(kTracrAicoreWordsPerCore);
-        const int64_t usable = (count < capacity) ? count : capacity;
-
-        std::vector<TraCR::Payload> payloads;
-        payloads.reserve(static_cast<size_t>(usable));
-        for (int64_t i = 0; i < usable; ++i) {
-            const int64_t word0 = slice[kTracrHeaderWords + i * kTracrWordsPerPayload];
-            const int64_t ts = slice[kTracrHeaderWords + i * kTracrWordsPerPayload + 1];
-            TraCR::Payload payload;
-            payload.channelId = static_cast<uint16_t>(channel);
-            payload.eventId = static_cast<uint16_t>((static_cast<uint64_t>(word0) >> 16) & 0xFFFFu);
-            payload.extraId = static_cast<uint32_t>(static_cast<uint64_t>(word0) >> 32);
-            payload.timestamp = static_cast<uint64_t>(ts);
-            payloads.push_back(payload);
-        }
-
-        std::filesystem::path thread_dir = proc_dir / ("thread." + std::to_string(first_thread_index + lanes + 1));
-        std::filesystem::create_directories(thread_dir);
-        std::ofstream out(thread_dir / "traces.bts", std::ios::binary);
-        if (!out) {
-            LOG_ERROR("Cannot open %s", (thread_dir / "traces.bts").c_str());
-            return -1;
-        }
-        out.write(reinterpret_cast<const char *>(payloads.data()), payloads.size() * sizeof(TraCR::Payload));
-        if (!out) {
-            LOG_ERROR("Write failed for %s", (thread_dir / "traces.bts").c_str());
-            return -1;
-        }
-        ++lanes;
-    }
-    return lanes;
-}
-
-/**
  * Write the capture's metadata.json: one channel name per AICPU lane and per
  * AICore, plus the marker-id to marker-name table the lanes reference.
  */
@@ -209,13 +112,7 @@ int tracr_write_metadata(const std::filesystem::path &base_dir, RuntimeT &runtim
     }
     channel_names.push_back("INVALID");
 
-    if (channel_names.size() != DeviceChannelCount(runtime)) {
-        LOG_ERROR(
-            "TraCR channel bookkeeping drift: %zu device channel names vs %zu counted", channel_names.size(),
-            DeviceChannelCount(runtime)
-        );
-        return -1;
-    }
+    if (!tracr_check_channel_count(channel_names.size(), runtime)) return -1;
 
     nlohmann::json metadata;
     metadata["channel_names"] = channel_names;
@@ -322,23 +219,13 @@ int tracr_store_traces_impl(DeviceRunnerT *device_runner, RuntimeT &runtime) {
 
     // AICore lanes continue the thread numbering after the AICPU threads, so
     // the merged trace shows the cores beside the threads that dispatched them.
-    const int aicore_lanes = TracrAicoreLanes2BTS(device_runner, runtime, static_cast<size_t>(num_threads), base_dir);
-    if (aicore_lanes < 0) {
-        LOG_ERROR("TracrAicoreLanes2BTS() failed");
-        return -1;
-    }
-    if (aicore_lanes > 0) {
-        LOG_TIMING("[TraCR] wrote %d AICore lane(s)", aicore_lanes);
-    }
+    rc = tracr_store_aicore_lanes(device_runner, runtime, static_cast<size_t>(num_threads), base_dir);
+    if (rc != 0) return rc;
 
     device_runner->free_tensor(reinterpret_cast<void *>(runtime.get_tracr_data()));
     device_runner->free_tensor(reinterpret_cast<void *>(runtime.get_tracr_data_sizes()));
     runtime.set_tracr_data(0);
     runtime.set_tracr_data_sizes(0);
-    if (device_runner->get_tracr_aicore_base() != 0) {
-        device_runner->free_tensor(reinterpret_cast<void *>(device_runner->get_tracr_aicore_base()));
-        device_runner->set_tracr_aicore_base(0);
-    }
 
     return tracr_write_metadata(base_dir, runtime);
 }
@@ -349,41 +236,6 @@ int tracr_store_traces_impl(DeviceRunnerT *device_runner, RuntimeT &runtime) {
  * filesystem that cannot take the traces must fail the capture, not the run's
  * diagnosis, so every throw is converted to a return code here.
  */
-/**
- * Allocate the AICore TraCR record region and hand back its device address.
- *
- * One slice of `kTracrAicoreWordsPerCore` int64 words per core, indexed by the
- * kernel entry as `base + block_idx * kTracrAicoreWordsPerCore`. Cores never
- * share a slice, so the count word is a plain load/store and two concurrent
- * kernels cannot corrupt each other's records.
- *
- * **Zeroed here, and that is not optional.** The device writes a record count
- * into word 0 and the host decodes that many records back. A buffer the device
- * never touches -- TraCR compiled out of the kernel, or simply no comm on that
- * core -- would otherwise present stale GM as a count, and the host would decode
- * garbage rather than nothing. Zeroing makes "did not record" read as "no
- * records" instead of as a large number of nonsense ones.
- *
- * Returns 0 on failure, which the caller stores as the "off" value.
- */
-template <typename DeviceRunnerT>
-uint64_t DevAllocTracrAicore(DeviceRunnerT *device_runner) {
-    const size_t bytes = static_cast<size_t>(PLATFORM_MAX_CORES) * kTracrAicoreWordsPerCore * sizeof(int64_t);
-    void *dev_ptr = device_runner->allocate_tensor(bytes);
-    if (dev_ptr == nullptr) {
-        LOG_ERROR("TraCR AICore region: alloc %zu bytes failed", bytes);
-        return 0;
-    }
-    if (device_runner->device_memset(dev_ptr, 0, bytes) != 0) {
-        LOG_ERROR("TraCR AICore region: zeroing %zu bytes failed", bytes);
-        device_runner->free_tensor(dev_ptr);
-        return 0;
-    }
-    const uint64_t base = reinterpret_cast<uint64_t>(dev_ptr);
-    device_runner->set_tracr_aicore_base(base);
-    return base;
-}
-
 template <typename DeviceRunnerT, typename RuntimeT>
 int tracr_store_traces(DeviceRunnerT *device_runner, RuntimeT &runtime) {
     try {
@@ -406,15 +258,6 @@ inline int tracr_alloc_device_buffers(DeviceRunnerT *, RuntimeT &) {
 
 template <typename DeviceRunnerT, typename RuntimeT>
 inline int tracr_store_traces(DeviceRunnerT *, RuntimeT &) {
-    return 0;
-}
-
-/**
- * 0 is the "off" value the kernel entry reads as "not recording", so a build
- * without TraCR needs no guard at the call site.
- */
-template <typename DeviceRunnerT>
-inline uint64_t DevAllocTracrAicore(DeviceRunnerT *) {
     return 0;
 }
 

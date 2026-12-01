@@ -487,7 +487,7 @@ int DeviceRunner::prepare_execution(
     }
     // 0 when allocation failed: the kernel entry reads that as "not recording".
     // Losing a profile must never fail the run it was profiling.
-    execution->kernel_args.args.tracr_aicore_data_base = DevAllocTracrAicore(this);
+    execution->kernel_args.args.tracr_aicore_data_base = tracr_alloc_aicore_region(this);
 
     // a5-specific: probe the AICPU topology + compute ALLOWED_CPUS for the
     // filter-style gate (see src/common/platform/onboard/aicpu/

@@ -555,7 +555,7 @@ int DeviceRunner::prepare_execution(
     }
     // 0 when allocation failed: the kernel entry reads that as "not recording".
     // Losing a profile must never fail the run it was profiling.
-    kernel_args_.tracr_aicore_data_base = DevAllocTracrAicore(this);
+    kernel_args_.tracr_aicore_data_base = tracr_alloc_aicore_region(this);
 
     // The profiling flag is built by `arm_collectors_for_run` at launch, beside
     // the collector pools it describes.
