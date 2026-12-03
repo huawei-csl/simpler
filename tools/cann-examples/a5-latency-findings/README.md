@@ -283,8 +283,17 @@ blocks serving in every run.
 | Across the die boundary | **723 ns** |
 
 - **An AICore pair hands off 2.9× faster than an AICPU does** — 384 ns against
-  the 1114 ns floor on the same binary. The AICPU is the slow party, not the
-  fabric.
+  the 1114 ns floor on the same binary. The slow party is the *protocol*, not
+  the AICPU core: AICPU↔AICore is the only path here that crosses the
+  cacheable/non-cacheable boundary, and it crosses it **twice per trip**. The
+  AICPU publishes with a plain `volatile` store, so the token lands dirty in its
+  cache; the AICore's `ld_dev` must then obtain that line, and its `st_dev` must
+  invalidate the AICPU's copy of the reply. AICore↔AICore is bypass on both ends
+  and never involves a caching agent. **Whether that asymmetry accounts for the
+  whole 2.9× is untested** — the experiment is to make the AICPU side bypass too
+  (or the AICore side cached) and see how much of the gap closes. Until someone
+  runs it, do not read this as "avoid AICPUs"; read it as "this particular
+  hand-off is the expensive one".
 - **Sharing a cluster buys 18 ns.** The 1 AIC + 2 AIV of a cluster share a 3 KiB
   SSBUF and an L2, but this protocol hands off through GM, so that path is never
   on it. Measuring what SSBUF is worth needs a kernel that actually uses
@@ -401,6 +410,14 @@ AICPU-path home terms as describing a real effect whose cause is not established
 
 ## Caveats
 
+- **No protocol here isolates distance.** All three time a round trip through a
+  location both parties share, so every number folds together the two cores'
+  positions *and* the line's. That is not a nuance: it is why the AICPU
+  cross-cluster figure turned out to be an address draw rather than a core
+  property, and why the AICPU side of every tool resolves clusters but cannot
+  label a die. Separating publish from detect needs one-way timestamps — both
+  tiers read the same fixed 1 GHz `cntvct_el0`, so writer-stamp minus
+  reader-stamp is a true one-way number. Not built.
 - **The floors are not portable between builds.** The same tool, rebuilt with a
   larger arena, moved the AICPU↔AICore floor from 975 to 1114 ns and the terms to
   +80 / +176. The *contrasts* held across both builds; the absolute floor did
