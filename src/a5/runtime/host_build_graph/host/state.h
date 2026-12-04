@@ -186,7 +186,7 @@ inline bool validate_graph_config_structures(
 inline bool publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints, uint32_t synchronous_phase_size,
     const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
 ) {
     if (total_tasks < 0) return false;
@@ -294,7 +294,8 @@ inline bool publish_calendar_state(
     const bool log_cache_events = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
     RangeCalendarImage calendar;
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
-        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
+        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 ||
+        !plan_calendar_phases(inputs, graph_plan, &phases, synchronous_phase_size)) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return false;
     }
@@ -467,6 +468,15 @@ inline bool publish_calendar_state(
             notifications.addresses.size(), lease_rc
         );
         return false;
+    }
+    if (synchronous_phase_size != 0) {
+        LOG_TIMING(
+            "A5 synchronous calendar: phases=%zu ranges=%u tasks=%zu completion_words=%u boundary_words=%u "
+            "leased_words=%zu first_phase_tasks=%zu last_phase_tasks=%zu",
+            phases.size(), calendar_header.range_count, task_count, calendar.completion.slot_count,
+            calendar.phase_slot_count, requested, phases.empty() ? 0 : phases.front().tasks.size(),
+            phases.empty() ? 0 : phases.back().tasks.size()
+        );
     }
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();

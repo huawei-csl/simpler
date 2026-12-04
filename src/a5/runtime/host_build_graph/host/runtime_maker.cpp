@@ -498,6 +498,9 @@ typedef void (*OrchestrationFinishFunc)();
 // lifetime alongside host_dlopen_handle.
 struct HostOrchEntryPoints {
     OrchestrationEntryFunc entry{nullptr};
+    // Optional entry-specific declaration. A positive result bounds an ordinary
+    // phase and promises that all kernels in this invocation complete on return.
+    uint32_t (*synchronous_phase_size)(const ChipTaskArgs &){nullptr};
     OrchestrationBindFunc bind{nullptr};
     // Releases the per-bind registry before its orchestration context is unbound.
     OrchestrationFinishFunc finish{nullptr};
@@ -705,7 +708,7 @@ void release_scheduler_state(Runtime *runtime) {
 
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
-    uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
+    uint64_t task_window_size, const GraphCalendarHints &calendar_hints, uint32_t synchronous_phase_size,
     const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm
 ) {
     release_scheduler_state(runtime);
@@ -832,12 +835,13 @@ bool create_scheduler_state(
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks)) return false;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm
+        synchronous_phase_size, device_segments, uploaded_sm
     );
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
     GraphCalendarHints calendar_hints;
+    uint32_t synchronous_phase_size{0};
 };
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
@@ -926,7 +930,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     always_assert(compacted == image_bytes);
     if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base
+            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, plan.synchronous_phase_size,
+            device_segments, upload_base
         ))
         return PTO_RUNTIME_ERR_INTERNAL;
 
@@ -1076,6 +1081,8 @@ int32_t run_host_orchestration(
             orch_ctx.ops->graph_record_wait(&orch_ctx);
         });
         rt_scope_begin(&orch_ctx);
+        if (entry_points->synchronous_phase_size != nullptr)
+            plan.synchronous_phase_size = entry_points->synchronous_phase_size(orch_l2);
         entry_points->entry(orch_l2);
         rt_scope_end(&orch_ctx);
     }
@@ -1357,6 +1364,9 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
         }
         auto *eps = new HostOrchEntryPoints{};
         eps->entry = reinterpret_cast<OrchestrationEntryFunc>(entry);
+        const std::string phase_symbol = std::string(orch_func_name) + "_synchronous_calendar_phase_size";
+        eps->synchronous_phase_size =
+            reinterpret_cast<decltype(eps->synchronous_phase_size)>(dlsym(handle, phase_symbol.c_str()));
         eps->bind = reinterpret_cast<OrchestrationBindFunc>(bind_sym);
         eps->finish = reinterpret_cast<OrchestrationFinishFunc>(finish_sym);
         out->host_dlopen_handle = handle;

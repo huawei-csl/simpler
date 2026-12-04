@@ -68,6 +68,22 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     };
 }
 
+// Only Case1 uses this contract. QK, SF, PV, and UP publish their results before
+// returning. At 64 KV blocks per row one phase fits 31 complete batch rows.
+__attribute__((visibility("default"))) uint32_t build_paged_attention_graph_synchronous_calendar_phase_size(
+    const ChipTaskArgs &orch_args
+) {
+    const auto &q = orch_args.tensor(0).ref();
+    const auto &k = orch_args.tensor(1).ref();
+    if (q.shapes[0] != 256 || q.shapes[1] != 16 || q.shapes[2] != 128 || k.shapes[1] != 128) return 0;
+    const auto &lengths = orch_args.tensor(6).ref();
+    for (uint32_t row = 0; row < 256; ++row) {
+        uint32_t idx[] = {row};
+        if (get_tensor_data<int32_t>(lengths, 1, idx) != 8192) return 0;
+    }
+    return 31 * 64 * 4;
+}
+
 __attribute__((visibility("default"))) void build_paged_attention_graph(const ChipTaskArgs &orch_args) {
     const auto &host_context_lens = orch_args.tensor(6).ref();
     const auto &host_block_table = orch_args.tensor(7).ref();

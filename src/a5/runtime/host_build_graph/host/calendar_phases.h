@@ -30,6 +30,7 @@ struct CalendarPhase {
 
     // Ordinary phases carry outer task IDs; Graph phases carry body task IDs.
     int32_t invocation{-1};
+    bool synchronous_only{false};
     std::vector<uint32_t> task_ids;
     std::vector<TaskInput> tasks;
     // Each TaskInput points into its row. Moving the phase transfers ownership
@@ -155,13 +156,35 @@ inline void append_ordinary_phase(
 // Only a Graph's ordinary ancestors must run before that Graph. Keep
 // independent ordinary work available for later range and tail placement.
 inline bool plan_calendar_phases(
-    const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out
+    const std::vector<TaskInput> &outer, const GraphPlanInput &graph, std::vector<CalendarPhase> *out,
+    uint32_t synchronous_phase_size = 0
 ) {
     using namespace calendar_phase_detail;
     if (out == nullptr || !valid_outer(outer, graph)) return false;
 
     std::vector<CalendarPhase> phases;
     std::vector<int32_t> local_ids(outer.size(), -1);
+    if (synchronous_phase_size != 0) {
+        if (graph.invocation_count != 0) return false;
+        // Slice only topologically ordered ordinary work. The previous phase's
+        // completion gate covers every edge crossing a cut.
+        std::vector<uint32_t> ids;
+        for (uint32_t id = 0; id < outer.size(); ++id) {
+            if (outer[id].inline_completed) continue;
+            ids.push_back(id);
+            if (ids.size() == synchronous_phase_size) {
+                append_ordinary_phase(outer, std::move(ids), local_ids, phases);
+                phases.back().synchronous_only = true;
+                ids.clear();
+            }
+        }
+        if (!ids.empty()) {
+            append_ordinary_phase(outer, std::move(ids), local_ids, phases);
+            phases.back().synchronous_only = true;
+        }
+        *out = std::move(phases);
+        return true;
+    }
     std::vector<bool> scheduled(outer.size(), false);
     for (size_t id = 0; id < outer.size(); ++id)
         scheduled[id] = outer[id].inline_completed;
