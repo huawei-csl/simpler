@@ -46,6 +46,8 @@ Runtime::Runtime() {
     dev.prebuilt_runtime_offset_ = 0;
     dev.active_callable_id_ = -1;
     dev.callable_generation_ = 0;
+    dev.tracr_data_addr_ = 0;
+    dev.tracr_data_sizes_addr_ = 0;
     dev.entry_tensor_count_ = 0;
     dev.entry_scalar_count_ = 0;
     dev.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::Descriptor);

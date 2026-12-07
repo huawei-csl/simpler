@@ -358,7 +358,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
                 return LoopAction::BREAK_LOOP;
             }
             cur_thread_completed++;
-            INSTRUMENTATION_MARK_RESET(aicpu_thread_num_ + core_id);
+            INSTRUMENTATION_MARK_RESET(thread_plan_.active_count + core_id);
         }
         if (t.running_done) {
             if (core.running_slot_state->task_attrs.is_timed()) {
@@ -375,7 +375,7 @@ LoopAction SchedulerContext::check_running_cores_for_completion(
                 return LoopAction::BREAK_LOOP;
             }
             cur_thread_completed++;
-            INSTRUMENTATION_MARK_RESET(aicpu_thread_num_ + core_id);
+            INSTRUMENTATION_MARK_RESET(thread_plan_.active_count + core_id);
         }
 
         // 2. Update slot data

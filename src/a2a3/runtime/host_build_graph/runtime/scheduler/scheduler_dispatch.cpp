@@ -219,12 +219,12 @@ SchedulerContext::PublishHandle SchedulerContext::prepare_subtask_to_core(
     const uint32_t tracr_func_id =
         static_cast<uint32_t>(slot_state.to_descriptor().kernel_id[static_cast<int32_t>(subslot)]);
     if (to_pending) {
-        INSTRUMENTATION_MARK_SET(aicpu_thread_num_ + core_id, Running_Task_Pair, tracr_func_id);
+        INSTRUMENTATION_MARK_SET(thread_plan_.active_count + core_id, Running_Task_Pair, tracr_func_id);
         core_exec_state.pending_subslot = subslot;
         core_exec_state.pending_slot_state = &slot_state;
         core_exec_state.pending_reg_task_id = static_cast<int32_t>(reg_task_id);
     } else {
-        INSTRUMENTATION_MARK_SET(aicpu_thread_num_ + core_id, Running_Task_Single, tracr_func_id);
+        INSTRUMENTATION_MARK_SET(thread_plan_.active_count + core_id, Running_Task_Single, tracr_func_id);
         core_exec_state.running_subslot = subslot;
         core_exec_state.running_slot_state = &slot_state;
         core_exec_state.running_reg_task_id = static_cast<int32_t>(reg_task_id);

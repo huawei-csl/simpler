@@ -1142,7 +1142,7 @@ void SchedulerContext::deinit() {
     // Only the core lanes this run used: metadata.json names worker_count
     // channels, so a reset above that emits an event on an unnamed channel.
     for (int32_t i = 0; i < cores_total_num_; i++) {
-        INSTRUMENTATION_MARK_RESET(aicpu_thread_num_ + i);
+        INSTRUMENTATION_MARK_RESET(thread_plan_.active_count + i);
     }
 
     // Reset all per-core execution state

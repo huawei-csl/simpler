@@ -10,6 +10,9 @@
  */
 
 #include "scheduler_context.h"
+
+#include <tracr_simpler_markers.hpp>
+
 #include "device/graph_image_source.h"
 #include "runtime.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
