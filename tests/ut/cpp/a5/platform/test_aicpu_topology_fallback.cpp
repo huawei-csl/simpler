@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "aicpu_topology_probe.h"
+#include "common/aicpu_die_map.h"
 #include "common/platform_config.h"
 
 extern "C" {
@@ -597,6 +598,38 @@ TEST(A5AicpuTopologySelection, KnownScenarioRejectsUnsupportedActiveCount) {
     EXPECT_TRUE(allowed.empty());
     EXPECT_FALSE(compute_scenario_allowed_cpus(topology, 6, allowed));
     EXPECT_TRUE(allowed.empty());
+}
+
+TEST(A5AicpuTopologySelection, OptimizedHbgFallbackPinsOnlyTheMatchingDtSignature) {
+    simpler::a5::AicpuDeviceOccupancy occupancy{};
+    occupancy.occupy = 0xfe;
+    occupancy.occupy_valid = true;
+    const simpler::a5::detail::CpuTopologyData raw{};
+    AicpuTopology topology;
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology));
+    EXPECT_EQ(topology.source, AicpuTopologySource::kOccupyFallback);
+    EXPECT_TRUE(topology.pinned_allowed_cpus.empty());
+    EXPECT_EQ(simpler::a5::pack_aicpu_cpu_die_map(topology), simpler::a5::kUnknownAicpuDieMap);
+
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology, true));
+    ASSERT_EQ(topology.source, AicpuTopologySource::kJsonFallback);
+    AicpuLaunchPlan plan;
+    std::string error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, 0, plan, error)) << error;
+    EXPECT_EQ(plan.allowed_cpus, (std::vector<int32_t>{2, 3, 4, 5}));
+    EXPECT_EQ(plan.effective_active_count, 4);
+    EXPECT_EQ(plan.launch_count, 7);
+    EXPECT_FALSE(build_aicpu_launch_plan(topology, 5, plan, error));
+    const uint32_t map = simpler::a5::pack_aicpu_cpu_die_map(topology);
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 0), -1);
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 2), 0);
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 5), 1);
+
+    occupancy.occupy = 0x3e;
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology, true));
+    EXPECT_EQ(topology.source, AicpuTopologySource::kOccupyFallback);
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950PR_9579", false, raw, topology, true));
+    EXPECT_TRUE(topology.pinned_allowed_cpus.empty());
 }
 
 }  // namespace

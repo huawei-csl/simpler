@@ -300,7 +300,7 @@ class RuntimeBuilder:
         tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
         if tmr_uses_pto or (
             self._arch == "a5"
-            and config_dir.name == "host_build_graph"
+            and config_dir.name in ("host_build_graph", "host_build_graph_aicpu")
             and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
         ):
             from .pto_isa import ensure_pto_isa_root  # noqa: PLC0415
