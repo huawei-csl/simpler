@@ -161,6 +161,9 @@ class _FakeChipRun:
     def done(self) -> bool:
         return True
 
+    def _progress_observation(self) -> bool:
+        return self.done()
+
     def wait(self, timeout: float = -1.0) -> bool:
         self.wait_count += 1
         if self.error is not None:
@@ -365,6 +368,7 @@ def fake_chip_l3(
     install_fake_chip(monkeypatch, script=script, register_error=register_error)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=list(device_ids),
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,

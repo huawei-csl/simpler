@@ -110,6 +110,7 @@ def run_closed_loop_stream(platform: str, device_id: int) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,
@@ -168,6 +169,7 @@ def run_closed_loop_stream(platform: str, device_id: int) -> None:
         worker.close()
 
 
+@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")

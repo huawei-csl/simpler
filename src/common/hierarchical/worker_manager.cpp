@@ -70,6 +70,8 @@ const char *endpoint_kind_name(WorkerEndpointKind kind) {
         return "local_mailbox";
     case WorkerEndpointKind::REMOTE_L3:
         return "remote_l3";
+    case WorkerEndpointKind::REMOTE_L2:
+        return "remote_l2";
     }
     return "unknown";
 }
@@ -1780,6 +1782,8 @@ void WorkerManager::request_peer_cancel(RunId run_id) {
     if (run_id == INVALID_RUN_ID) return;
     for (auto &worker : next_level_threads_)
         worker->request_peer_cancel(run_id);
+    for (auto &worker : sub_threads_)
+        worker->request_peer_cancel(run_id);
 }
 
 void WorkerManager::request_observation(RunId run_id) {
@@ -2683,6 +2687,7 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COMM_INIT:
     case remote_l3::ControlName::ALLOC_DOMAIN:
     case remote_l3::ControlName::RELEASE_DOMAIN:
+    case remote_l3::ControlName::UNMAP_DOMAIN:
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
         return wt->control_remote_domain(control_name, command_bytes, group_target);
@@ -2691,14 +2696,34 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     }
 }
 
+std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
+    int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+) {
+    auto *wt = get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+    if (!wt || wt->caps().kind != WorkerEndpointKind::REMOTE_L2) {
+        throw std::runtime_error("L2 memory control requires a Direct MPI chip endpoint");
+    }
+    switch (control_name) {
+    case remote_l3::ControlName::ALLOC_L2_DEVICE_BUFFER:
+    case remote_l3::ControlName::FREE_REMOTE_BUFFER:
+    case remote_l3::ControlName::COPY_TO_REMOTE:
+    case remote_l3::ControlName::COPY_FROM_REMOTE:
+        return wt->control_remote_domain(control_name, command_bytes, false);
+    default:
+        throw std::runtime_error("invalid L2 memory control");
+    }
+}
+
 std::vector<ControlResult>
 WorkerManager::broadcast_register_all(const void *blob_ptr, size_t blob_size, const uint8_t *digest) {
+    std::vector<WorkerThread *> targets;
     std::vector<ControlResult> results;
-    results.reserve(next_level_threads_.size());
-    for (size_t i = 0; i < next_level_threads_.size(); ++i) {
-        results.push_back(ControlResult{"NEXT_LEVEL", next_level_threads_[i]->worker_id(), true, ""});
+    for (const auto &worker : next_level_threads_) {
+        if (worker->caps().kind == WorkerEndpointKind::REMOTE_L2) continue;
+        targets.push_back(worker.get());
+        results.push_back(ControlResult{"NEXT_LEVEL", worker->worker_id(), true, ""});
     }
-    if (next_level_threads_.empty()) return results;
+    if (targets.empty()) return results;
 
     std::string shm_name = make_shm_name();
     PosixShmHolder shm(shm_name, blob_size);
@@ -2708,11 +2733,11 @@ WorkerManager::broadcast_register_all(const void *blob_ptr, size_t blob_size, co
     // is independent, so N control_register calls run concurrently — latency
     // is 1 × prepare_cost instead of N × prepare_cost.
     std::vector<std::thread> workers;
-    workers.reserve(next_level_threads_.size());
-    for (size_t i = 0; i < next_level_threads_.size(); ++i) {
-        workers.emplace_back([this, i, digest, blob_size, name = shm.name(), &results]() {
+    workers.reserve(targets.size());
+    for (size_t i = 0; i < targets.size(); ++i) {
+        workers.emplace_back([target = targets[i], i, digest, blob_size, name = shm.name(), &results]() {
             try {
-                next_level_threads_[i]->control_register(name.c_str(), blob_size, digest);
+                target->control_register(name.c_str(), blob_size, digest);
             } catch (const std::exception &e) {
                 results[i].ok = false;
                 results[i].error_message = strip_control_prefix(e.what(), "control_register");
@@ -2744,6 +2769,8 @@ std::vector<std::string> WorkerManager::broadcast_unregister_all(const uint8_t *
     std::vector<std::thread> workers;
     workers.reserve(next_level_threads_.size());
     for (size_t i = 0; i < next_level_threads_.size(); ++i) {
+        const auto *worker = next_level_threads_[i].get();
+        if (worker->caps().kind == WorkerEndpointKind::REMOTE_L2) continue;
         workers.emplace_back([this, i, digest, &per_worker]() {
             try {
                 next_level_threads_[i]->control_unregister(digest);

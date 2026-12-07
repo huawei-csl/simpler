@@ -63,6 +63,7 @@
 #include "callable_protocol.h"
 #include "chip_run_lane.h"
 #include "chip_worker.h"
+#include "comm_context.h"
 #include "host/caller_device_buffers.h"
 #include "host/raii_scope_guard.h"
 #include "native_submission_bind.h"
@@ -2195,6 +2196,7 @@ NB_MODULE(_task_interface, m) {
     // silently — struct layouts differ and fields read as garbage.
     m.attr("__build_commit__") = SIMPLER_BUILD_COMMIT;
 
+    nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
 
@@ -2232,6 +2234,10 @@ NB_MODULE(_task_interface, m) {
 
     // --- Constants ---
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
+    m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
+        sizeof(CommContext), offsetof(CommContext, rankId), offsetof(CommContext, windowsIn),
+        offsetof(CommContext, windowsOut)
+    );
     m.attr("MAX_REGISTERED_CALLABLE_IDS") = MAX_REGISTERED_CALLABLE_IDS;
     m.attr("RUNTIME_ENV_RING_COUNT") = RUNTIME_ENV_RING_COUNT;
 #if SIMPLER_HOST_STRACE
@@ -2942,6 +2948,24 @@ NB_MODULE(_task_interface, m) {
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
+        .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
+        .def(
+            "_with_tensor_views",
+            [](const TaskArgs &self, const nb::dict &views) {
+                TaskArgs result = self;
+                for (auto [key, value] : views) {
+                    const size_t index = nb::cast<size_t>(key);
+                    if (index >= static_cast<size_t>(self.tensor_count()))
+                        throw std::out_of_range("TaskArgs tensor index");
+                    const auto view = nb::cast<Tensor>(value);
+                    validate_tensor(view);
+                    check_access_subset(view.buffer.access, self.tag(static_cast<int32_t>(index)));
+                    result.set_tensor(index, view);
+                }
+                return result;
+            },
+            nb::arg("views")
+        )
         .def(
             "with_ccu_bindings",
             [](const TaskArgs &self, nb::list entries) {
@@ -3782,8 +3806,13 @@ NB_MODULE(_task_interface, m) {
         .value("VALIDATED_ONLY", ChipRunPreparationDisposition::VALIDATED_ONLY)
         .value("NATIVE_PREPARED", ChipRunPreparationDisposition::NATIVE_PREPARED);
 
+    nb::class_<ChipRunCancelFlag>(m, "_ChipRunCancelFlag")
+        .def(nb::init<>())
+        .def("request", &ChipRunCancelFlag::request);
+
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
+        .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
         .def("activate", &ChipRun::activate)
         .def(
             "bind_peer_cancel",
@@ -3838,6 +3867,7 @@ NB_MODULE(_task_interface, m) {
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
+        .def_static("_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"))
         .def(
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
@@ -4017,13 +4047,14 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uintptr_t caller_stream) {
+               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel) {
                 return self.submit_chip_run(
-                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream)
+                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
+                    std::move(peer_cancel)
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
+            nb::arg("peer_cancel").none() = nb::none(), nb::call_guard<nb::gil_scoped_release>(),
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
             "successor; otherwise this call drains its predecessor before admitting. With caller_stream, "
@@ -4076,9 +4107,10 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_probe_run_retention",
             [](ChipWorker &self, const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &successor,
-               bool launch_successor, uint32_t boundary_timeout_ms, uint32_t successor_start_timeout_ms,
-               bool use_retained_sync) {
+               uint64_t successor_gate_addr, bool launch_successor, uint32_t boundary_timeout_ms,
+               uint32_t successor_start_timeout_ms, bool use_retained_sync) {
                 RunRetentionProbeConfig config{};
+                config.successor_gate_addr = successor_gate_addr;
                 config.launch_successor = launch_successor ? 1u : 0u;
                 config.boundary_timeout_ms = boundary_timeout_ms;
                 config.successor_start_timeout_ms = successor_start_timeout_ms;
@@ -4105,6 +4137,7 @@ NB_MODULE(_task_interface, m) {
                 out["execution_reason"] = report.execution_reason;
                 out["successor_completion_before_read"] = report.successor_completion_before_read;
                 out["successor_completion_after_read"] = report.successor_completion_after_read;
+                out["successor_gate_rc"] = report.successor_gate_rc;
                 out["successor_started"] = report.successor_started != 0;
                 out["boundary_wait_ns"] = report.boundary_wait_ns;
                 out["successor_start_ns"] = report.successor_start_ns;
@@ -4115,7 +4148,7 @@ NB_MODULE(_task_interface, m) {
                 out["successor_drain_ns"] = report.successor_drain_ns;
                 return out;
             },
-            nb::arg("run"), nb::arg("successor"), nb::arg("launch_successor") = true,
+            nb::arg("run"), nb::arg("successor"), nb::arg("successor_gate_addr"), nb::arg("launch_successor") = true,
             nb::arg("boundary_timeout_ms") = 0, nb::arg("successor_start_timeout_ms") = 0,
             nb::arg("use_retained_sync") = false,
             "Run #2267's late-read retention fixture over a launched predecessor and a prepared successor."
@@ -4423,11 +4456,16 @@ NB_MODULE(_task_interface, m) {
             [](ChipWorker &self, uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids,
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
-               uint32_t ccu_mode) {
+               uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
-                const CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth, ccu_mode};
+                if (rdma_local_ip.size() >= 64 || rdma_local_ip.find('\0') != std::string::npos) {
+                    throw std::invalid_argument("rdma_local_ip must fit the NUL-terminated workspace configuration");
+                }
+                CommWorkspaceConfig config{urma_jetties_per_aiv, urma_sq_depth,  ccu_mode,
+                                           rdma_qp_num,          rdma_base_port, {}};
+                std::memcpy(config.rdma_local_ip, rdma_local_ip.data(), rdma_local_ip.size());
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config
@@ -4437,7 +4475,8 @@ NB_MODULE(_task_interface, m) {
             nb::arg("comm_handle"), nb::arg("allocation_id"), nb::arg("rank_ids"), nb::arg("domain_rank"),
             nb::arg("window_size"), nb::arg("commit_flag_address"), nb::arg("workspace_mask") = 0,
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
-            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED},
+            nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
+            nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "",
             "Collectively allocate a fresh per-rank pool for a subset; returns "
             "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
             "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "
@@ -4528,7 +4567,11 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "comm_global_domain_release", &ChipWorker::comm_global_domain_release, nb::arg("domain_id"),
-            "Release a prepared or imported Global CommDomain."
+            "Release the owner window after the coordinator confirms unmap on every participating rank."
+        )
+        .def(
+            "comm_global_domain_unmap", &ChipWorker::comm_global_domain_unmap, nb::arg("domain_id"),
+            "Revoke peer imports after tasks using the domain have stopped, retaining the owner window."
         )
         .def("comm_barrier", &ChipWorker::comm_barrier, nb::arg("comm_handle"), "Synchronize all ranks.")
         .def(

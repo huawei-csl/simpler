@@ -36,6 +36,12 @@ lane in the phase following a Graph waits for that Graph's shell to reach
 logical completion, even when the submitted DAG has no dependency between the
 two invocations.
 
+The Host assigns these serial invocations the same packed output address range.
+The range's capacity is the maximum `Graph::required_heap` in the run. Each
+shell carries that range and its own execution storage address. AICPU can prepare
+later bindings while kernels in an earlier Graph are using the packed outputs.
+Tensors passed through a Graph boundary retain their caller's storage.
+
 For kernels inside a Graph, every deferred wait (`defer_wait`) must settle
 within that invocation. A deferred wait must never depend on a later Graph
 invocation making progress. Express dependencies between Graph invocations as
@@ -93,15 +99,29 @@ One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples its previous value before publishing its startup report.
 After discovery and calendar initialization, the AICPU leader publishes the next
 even generation with a direct store to SET. The AICPU publishes EXIT to the
-same address with the low bit set. The high bit is set when any core registers
-a real deferred condition. Consumers sample this sticky bit after their waits.
-A lane that sees it invalidates its data cache before subsequent kernels so
-ordinary rows can also observe data changed through asynchronous execution. If discovery fails, it first records that
-EXIT generation for each worker without a validated register window. The Host
+same address with the low bit set. If discovery fails, the AICPU first records
+that EXIT generation for each worker without a validated register window. The Host
 upload clears these per-worker slots before launch. A late worker that first
 samples the current EXIT can acknowledge its matching slot and return. The
 run still reports incomplete retirement for those missing windows.
 The lease outlives every worker using it. START and EXIT use CntNotify.
+The supervisor observes the first lane error and requests shutdown for the
+whole run. On hardware, calendar dependency waits observe only their
+dependencies. Lanes sample EXIT in diagnostic waits and at retirement. On
+runtime-owned Program streams, the host matches the AICPU exception to the
+submitted task and confirms the run's device result before aborting the
+AICore stream. A matched notice stays pending while live readback cannot
+confirm the run's result and the AICore boundary is outstanding. The
+configured waits and the CANN operator watchdog still bound execution
+when the result stays undecided or the run uses external streams.
+Host abort propagation applies to runs on that stream pair without
+physical completion proof. Explicit observation of a completed predecessor
+uses the SDK verdict from its original streams.
+Simulated cores sample EXIT cooperatively because they are host threads.
+The terminal retains a latched failure even if ready rows publish completion
+during retirement. A failed run abandons pending completions. The runtime
+retains their backing while it lacks proof that every worker has stopped.
+An aborted lane can leave its active profiling buffer unpublished.
 When a calendar binds peer notifications, the AICPU samples the subscribed
 workers' DATA_MAIN_BASE values before START. Those registers are reserved for
 peer notification tokens during execution. The AICPU retains the peer group
@@ -128,6 +148,18 @@ in order. Each executable task has its own defer bit within the slot.
    phase exit services registrations for tasks without a polling successor in
    that phase.
 
+The scheduler waits for dependency completion and orders kernel entry after
+observing DONE. A MIX leader can use the barrier before its SSBUF release to
+order its own entry. Its followers order their own release observations at
+entry. For unpredicated rows, the scheduler validates the callable and resolves
+the optional timing slot from the dispatch metadata during binding, before
+waiting for task inputs.
+A kernel that may read cached data written asynchronously must
+invalidate every affected cache line that it may read and wait for that
+maintenance to finish before its first such read. A kernel that knows the input
+range can use `DCCI SINGLE_CACHE_LINE` for those lines, followed by a `DSB`.
+This applies to synchronous consumers and to inputs that reuse a GM address.
+
 Each lane's invocation context contains an SSBUF marker for access to its
 registration scratch. The kernel sets the marker before validating the deferred
 registration context. After the output fence, the scheduler checks the GM
@@ -136,6 +168,19 @@ registration only when the marker is set and clears it on a successful check.
 A single predecessor can have multiple registrations when different blocks or
 roles defer. Each registration has its own owner and can contain up to 64
 signals.
+
+The device URMA implementation requires a run binding. The calendar leaves
+that binding empty during Host publication.
+
+The sending AIV reserves every target of a URMA request before posting its
+first WQE. Each target identifies the domain, the physical queue row, and the
+cumulative SQ basic-block and CQ entry counts. For `PER_PEER`, the row is
+`peer * rows_per_peer + session.qpIdxBase + jetty`. The calendar
+saves the submitting AIV with the group, so a successor on another core can
+check exactly those rows. Observers take a per-row claim while checking CQEs
+and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
+first. When the earlier observer finds its target already reached, it leaves
+the queue counters in place and publishes its own completion credit.
 
 For an independent multi-block consumer with multiple predecessors, the Host
 can assign the dependency checks to distinct consumer lanes. Each assigned lane
@@ -147,6 +192,8 @@ synchronized SPMD retain their per-block entry protocol and dependency checks.
 
 The Host can omit a wait when the calendar proves that the lane has already
 observed the required completion, including through a retained dependency.
+The Host emits input descriptors only for tasks with at least one row that
+reads them.
 Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
@@ -179,7 +226,9 @@ wait events, including the follower's periodic DONE probe, fused producer
 counts, completion and lane retirement. The evaluator predicts completion
 from the latest ready block in a cooperative cohort and uses the measured
 remaining duration from its latest kernel entry. The worker caches the calendar
-with the smallest estimated end time in memory.
+with the smallest estimated end time in memory. The cache retains the placement
+tables and, for a single ordinary phase, peer selections for each hint mode.
+Each bind still resolves addresses and counters for the current invocation.
 
 A repeated Graph in the same submission samples its last matching invocation.
 

@@ -10,6 +10,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,9 @@ from _task_ids import tmr_task as _tmr
 from simpler_setup.tools import containment
 from simpler_setup.tools import swimlane_converter as sc
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
+from simpler_setup.tools.chip_host_context import attach_host_orch
 from simpler_setup.tools.strace_timing import parse_spans, to_host_swimlane
+from simpler_setup.tools.trace_views import split_trace_views
 
 # Every capture names the runtime whose TaskId layout its ids follow — the collector
 # writes it unconditionally, and the decoder refuses a document without it. These
@@ -2168,7 +2171,7 @@ def test_dropped_host_capture_is_visible_and_disables_cross_domain_flows(tmp_pat
         )
 
 
-def test_graph_prepare_phases_create_graph_execution_envelopes(tmp_path):
+def test_graph_prepare_phases_create_independent_execution_tracks(tmp_path):
     out = tmp_path / "trace.json"
     outer_a = 3
     outer_b = 7
@@ -2198,20 +2201,14 @@ def test_graph_prepare_phases_create_graph_execution_envelopes(tmp_path):
 
     with open(out) as f:
         events = json.load(f)["traceEvents"]
-    assert any(
-        event.get("ph") == "M" and event.get("pid") == 5 and event.get("args", {}).get("name") == "Graph Execution"
-        for event in events
-    )
-    graph_events = [event for event in events if event.get("cat") == "graph_execution"]
-    assert [event["args"]["outer_task_id"] for event in graph_events] == [outer_a, outer_b]
-    assert graph_events[0]["args"]["visible_sub_task_count"] == 2
-    assert graph_events[0]["args"]["prepare_slice_count"] == 2
-    assert graph_events[0]["ts"] == 1.0
-    assert graph_events[0]["dur"] == 4.0
-    assert (
-        sum(event.get("cat") == "scheduler" and event.get("name", "").startswith("graph_prepare(") for event in events)
-        == 3
-    )
+    assert not any(event.get("pid") == 5 for event in events)
+    graph_events = [event for event in events if event.get("args", {}).get("stage")]
+    prepare = [e for e in graph_events if e["args"].get("stage") == "prepare_context"]
+    batches = [e for e in graph_events if e["args"].get("stage") == "prepare_batch"]
+    assert len(prepare) == 2
+    assert batches == []
+    assert {e["tid"] for e in prepare + batches} == {30000}
+    assert all(e["pid"] == 2 for e in graph_events)
 
 
 def test_spmd_pred_routes_dependency_to_earliest_slice(tmp_path):
@@ -2797,7 +2794,6 @@ def test_aicpu_worker_lanes_and_full_dummy_ids_follow_runtime_threads(tmp_path):
         and event.get("args", {}).get("name", "").startswith("AICPU_")
     }
     assert aicpu_lanes == {
-        19000: "AICPU_0",
         19001: "AICPU_1",
         19002: "AICPU_2",
         19003: "AICPU_3",
@@ -2808,6 +2804,34 @@ def test_aicpu_worker_lanes_and_full_dummy_ids_follow_runtime_threads(tmp_path):
 
     flow = _first_worker_dependency_flow(out)
     assert [(event["ph"], event["tid"]) for event in flow] == [("s", 19001), ("f", 19002)]
+
+
+def test_host_submissions_do_not_create_device_workers_or_shift_the_device_origin():
+    trace = _trace(
+        [_task_row(7, 0, start=105, end=115, dispatch=104, receive=105)],
+        None,
+        scheduler_phases=[
+            [sched_record(phase="dispatch", start=100, end=104)],
+            [],
+            [],
+            [],
+            [sched_record(phase="graph_localize", task_id=24, start=101, end=103, tasks_processed=1)],
+        ],
+        orchestrator_phases=[[sched_record(phase="orch_submit", task_id=0, start=0, end=1)]],
+        orchestrator_source="host",
+        core_to_thread=[0],
+        runtime_name=HBG_RUNTIME,
+    )
+    host, chip = split_trace_views(trace)
+    assert not any(e.get("args", {}).get("phase") == "alloc" for e in chip["traceEvents"])
+    assert not any(
+        e.get("pid") == 4 and e.get("name") == "thread_name" for e in chip["traceEvents"] if e.get("tid", 0) >= 19000
+    )
+    assert min(e["ts"] for e in chip["traceEvents"] if "ts" in e) == 0
+    kernel = next(e for e in chip["traceEvents"] if e.get("cat") == "event" and e.get("ph") == "X")
+    assert (kernel["ts"], kernel["dur"]) == (5, 10)
+    assert chip["metadata"]["split_view"]["source_time_offset_us"] == 100
+    assert any(e.get("ph") == "X" and e["ts"] == 0 for e in host["traceEvents"])
 
 
 def test_deps_dummy_without_runtime_record_is_not_rendered_as_alloc(tmp_path, capsys):
@@ -3749,3 +3773,69 @@ def test_calendar_l1_keeps_graph_task_identity_and_setup_interval(tmp_path):
     assert worker[0]["args"]["kernel-duration-us"] == pytest.approx(9.0)
     assert worker[0]["args"]["local_setup_us"] == pytest.approx(0.5)
     assert worker[0]["args"]["run_epoch"] == 4
+
+
+def test_single_directory_single_conversion_preserves_host_attachment(tmp_path, monkeypatch):
+    root = tmp_path / "dfx_outputs"
+    directory = _write_hbg_l3_rank(root, 0, host_shift_ns=0, task_id=7)
+    path = directory / "chip_swimlane_records.json"
+    log = directory / "host_clock_alignment.1000.log"
+    lines = [
+        line + " run_id=17 dispatch_id=1 slot_id=0 generation=1 run_epoch=0" if "name=chip.run ts=" in line else line
+        for line in log.read_text().splitlines()
+    ]
+    lines.append(
+        "[STRACE] v=1 pid=1000 tid=1000 inv=1 hid=abc depth=2 name=chip.run.runner_run.aicpu_launch ts=2000 dur=0"
+    )
+    log.write_text("\n".join(lines) + "\n")
+    (directory / "host_phase_records.jsonl").write_text(
+        json.dumps(
+            dict(pid=1000, inv=1, records=[dict(phase="graph_submit", start_ns=1500, end_ns=1800, tid=1000, detail=1)])
+        )
+        + "\n"
+    )
+    single = tmp_path / "single.json"
+    monkeypatch.setattr(sys, "argv", ["converter", str(path), "-o", str(single)])
+    assert sc.main() == 0
+    identity = json.loads(path.read_text())["metadata"]["clock_alignment"]["host_identity"]
+    args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(tmp_path / "merged.json")])
+    sc._generate_l3_trace(args, root)
+    assert json.loads(path.read_text())["metadata"]["clock_alignment"]["host_identity"] == identity
+    assert sc.main() == 0
+    host, chip = split_trace_views(json.loads(single.read_text()))
+    attached = attach_host_orch(host, chip)
+    assert attached["metadata"]["host_orch_context"]["native_identity"] == identity
+
+
+def test_device_orchestrator_regular_submits_do_not_declare_empty_worker_tracks():
+    trace = _trace(
+        [_task_row(7, 0)],
+        None,
+        orchestrator_phases=[[sched_record(phase="orch_submit", task_id=7, start=1, end=2)]],
+        deps_kernel_map={7: [0, -1, -1]},
+        core_to_thread=[0],
+        runtime_name=TMR_RUNTIME,
+    )
+    assert not any(e.get("pid") == 4 and e.get("tid", 0) >= 19000 for e in trace["traceEvents"])
+
+
+@pytest.mark.parametrize(
+    "phase,label",
+    [
+        ("dispatch", "S: Dispatch and completion"),
+        ("graph_publish", "M: Graph preparation"),
+        ("async_poll", "P: Dependency resolution"),
+        ("dummy", "P: Dependency resolution"),
+    ],
+)
+def test_hbg_roles_follow_recorded_phases_without_core_assignment(phase, label):
+    trace = _trace(
+        [],
+        None,
+        scheduler_phases=[[sched_record(phase=phase, task_id=24, start=1, end=2, tasks_processed=1)]],
+        runtime_name=HBG_RUNTIME,
+    )
+    lanes = [
+        e["args"]["name"] for e in trace["traceEvents"] if e.get("name") == "thread_name" and e.get("tid") == 30000
+    ]
+    assert lanes == ["Sched_0 / " + label]

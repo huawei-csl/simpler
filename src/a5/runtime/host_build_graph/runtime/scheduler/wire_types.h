@@ -31,10 +31,9 @@
 #include "common/lane_mask.h"
 #include "scheduler/ssbuf.h"
 #include "invocation_context.h"
+#include "platform_comm/urma_run_binding.h"
+#include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
-
-// Bootstrap marker shared between Host, AICPU and AICore.
-constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 
 namespace simpler::percounter {
 
@@ -66,6 +65,7 @@ struct alignas(128) PercounterCounter {
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
     uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
 };
 static_assert(sizeof(PercounterCounter) == 128);
 
@@ -80,10 +80,12 @@ struct alignas(128) PercounterAsyncCompletion {
     uint64_t completion_add_cmd;
     uint64_t calendar_sample;
     uint64_t calendar_shell_add_cmd;
+    uint32_t urma_sender_plus_one;  // Source AIV; any lane may observe this record.
     alignas(64) DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
 };
 static_assert(sizeof(PercounterAsyncCompletion) == 2176);
 static_assert(offsetof(PercounterAsyncCompletion, calendar_defer_owner) == 0);
+static_assert(offsetof(PercounterAsyncCompletion, urma_sender_plus_one) < 64);
 static_assert(
     std::is_trivially_copyable_v<PercounterAsyncCompletion> && std::is_standard_layout_v<PercounterAsyncCompletion>
 );
@@ -194,7 +196,7 @@ struct alignas(128) PercounterControl {
     uint64_t graph_invocation_count;
     uint64_t graph_invocations_offset;
     uint64_t graph_prepare_offset;
-    uint64_t mix_signal_ready_offset;
+    uint64_t requires_mix_init;
     uint64_t counters_offset;
     uint64_t cluster_count;
     uint64_t aiv_per_cluster;
@@ -222,6 +224,7 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error_claim;
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
+    UrmaRunBindings urma;
 
     // Allocation precedes the corresponding block's completed publication.
     // Both counters are monotone; equality after all blocks ran permits exit.
@@ -239,7 +242,7 @@ static_assert(
 );
 static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
-    "lane_error is read every task; it must not share a line with the counts lanes increment"
+    "the supervisor's error word must not share a line with the counts lanes increment"
 );
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 

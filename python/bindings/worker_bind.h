@@ -45,6 +45,9 @@
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
+#ifdef SIMPLER_NATIVE_MPI
+#include "mpi_direct_progress.h"
+#endif
 
 namespace nb = nanobind;
 
@@ -111,6 +114,7 @@ inline TargetNamespace parse_target_namespace(const std::string &target_namespac
 inline remote_l3::RemoteRegistryTarget parse_remote_registry_target(const std::string &target_registry) {
     if (target_registry == "REMOTE_TASK_DISPATCHER") return remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER;
     if (target_registry == "INNER_L3_WORKER") return remote_l3::RemoteRegistryTarget::INNER_L3_WORKER;
+    if (target_registry == "REMOTE_CHIP_WORKER") return remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER;
     throw std::invalid_argument("unsupported remote registry target: " + target_registry);
 }
 
@@ -192,6 +196,21 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
         sidecar.tensors.push_back(parse_remote_tensor_sidecar(item));
     }
     sidecar.inline_payload = bytes_to_u8_vector(obj.attr("inline_payload"), "remote sidecar inline_payload");
+    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("domain_contexts"))) {
+        DomainContextBinding binding{};
+        auto owner = bytes_to_u8_vector(item.attr("owner_instance_id"), "domain context owner");
+        if (owner.size() != binding.owner_instance_id.size())
+            throw nb::value_error("domain context owner must contain eight bytes");
+        std::memcpy(binding.owner_instance_id.data(), owner.data(), owner.size());
+        binding.domain_id = nb::cast<uint64_t>(item.attr("domain_id"));
+        binding.generation = nb::cast<uint64_t>(item.attr("generation"));
+        binding.domain_rank = nb::cast<uint32_t>(item.attr("domain_rank"));
+        binding.scalar_index = nb::cast<uint32_t>(item.attr("scalar_index"));
+        sidecar.domain_contexts.push_back(binding);
+    }
+    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("host_directions"))) {
+        sidecar.host_directions.push_back(nb::cast<ArgDirection>(item));
+    }
     return sidecar;
 }
 
@@ -271,6 +290,7 @@ inline void mailbox_store_u64(uint64_t addr, uint64_t v) {
 }
 
 inline void bind_worker(nb::module_ &m) {
+    nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
     nb::enum_<MpiDirectTag>(m, "_MpiDirectTag")
@@ -339,6 +359,40 @@ inline void bind_worker(nb::module_ &m) {
         .def_prop_ro("terminal", &MpiDirectTransportHub::terminal)
         .def_prop_ro("all_routes_shutdown", &MpiDirectTransportHub::all_routes_shutdown)
         .def_prop_ro("terminal_error", &MpiDirectTransportHub::terminal_error);
+
+#ifdef SIMPLER_NATIVE_MPI
+    nb::class_<MpiDirectProgress>(m, "_MpiDirectProgress")
+        .def(nb::init<std::shared_ptr<MpiDirectTransportHub>, int, size_t, double>())
+        .def_static("library_version", &MpiDirectProgress::library_version)
+        .def("disable_job_abort", &MpiDirectProgress::disable_job_abort)
+        .def("bootstrap", &MpiDirectProgress::bootstrap, nb::call_guard<nb::gil_scoped_release>())
+        .def("drain", &MpiDirectProgress::drain, nb::call_guard<nb::gil_scoped_release>())
+        .def("fail", &MpiDirectProgress::fail, nb::call_guard<nb::gil_scoped_release>())
+        .def("bind_parent", &MpiDirectProgress::bind_parent)
+        .def(
+            "send_to_parent",
+            [](MpiDirectProgress &progress, int tag, nb::bytes frame, double timeout_s) {
+                const auto *first = reinterpret_cast<const uint8_t *>(frame.c_str());
+                std::vector<uint8_t> bytes(first, first + frame.size());
+                nb::gil_scoped_release release;
+                progress.send_to_parent(tag, std::move(bytes), timeout_s);
+            }
+        )
+        .def(
+            "receive_from_parent",
+            [](MpiDirectProgress &progress, double timeout_s, bool health) -> nb::object {
+                std::optional<std::pair<int, std::vector<uint8_t>>> received;
+                {
+                    nb::gil_scoped_release release;
+                    received = progress.receive_from_parent(timeout_s, health);
+                }
+                if (!received) return nb::none();
+                const auto &[tag, frame] = *received;
+                return nb::make_tuple(tag, nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size()));
+            }
+        )
+        .def("request_scheduler_abort", &MpiDirectProgress::request_scheduler_abort);
+#endif
 
     // --- WorkerType ---
     nb::enum_<WorkerType>(m, "WorkerType").value("NEXT_LEVEL", WorkerType::NEXT_LEVEL).value("SUB", WorkerType::SUB);
@@ -494,7 +548,15 @@ inline void bind_worker(nb::module_ &m) {
         .def("_scope_begin", &Orchestrator::scope_begin)
         .def("_scope_end", &Orchestrator::scope_end)
         .def("_begin_run", &Orchestrator::begin_run, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "_request_parent_cancel", &Orchestrator::request_parent_cancel, nb::arg("run_id"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def("_close_run_submission", &Orchestrator::close_run_submission, nb::arg("run_id"))
+        .def(
+            "_abandon_parent_cancel", &Orchestrator::abandon_parent_cancel, nb::arg("run_id"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def(
             "_fail_run_submission",
             [](Orchestrator &self, RunId run_id, const std::string &message) {
@@ -521,6 +583,7 @@ inline void bind_worker(nb::module_ &m) {
             nb::call_guard<nb::gil_scoped_release>(), "Wait up to timeout_seconds for one run to become terminal."
         )
         .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
+        .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
         .def(
             "_current_run_failed_for_test", &Orchestrator::current_building_run_failed_for_test,
             "Report whether an asynchronous failure has reached the run whose graph is still being built."
@@ -583,7 +646,7 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def(
             "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("depth"),
-            nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1, nb::arg("initial_admission_depth") = 0,
+            nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1,
             "Set run admission depth from the minimum direct-chip runtime capability before init. "
             "`pending_depth` bounds non-terminal logical runs instead, and 0 derives it from `depth`. "
             "`launch_depth` bounds how many runs may have their device work launched at once; 1 keeps a "
@@ -675,19 +738,30 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s) {
+               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+               int32_t remote_worker_level) {
                 nb::gil_scoped_release release;
-                self.add_remote_l3_mpi(worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s);
+                self.add_remote_l3_mpi(
+                    worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s, remote_worker_level
+                );
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
-            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0,
-            "Register a directed MPI-backed REMOTE_L3 endpoint after HELLO READY."
+            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
+            "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
-        // Python lifecycle admission and init-owner affinity are enforced by
-        // Worker before native init/close. Both release the GIL: close may wait
-        // for outbound credit supplied by a Python transport progress thread.
+#ifdef SIMPLER_NATIVE_MPI
+        .def(
+            "set_mpi_direct_progress",
+            [](Worker &self, const std::shared_ptr<MpiDirectProgress> &progress) {
+                self.set_transport_progress(progress);
+            }
+        )
+#endif
+        // Python lifecycle admission and init-owner affinity are enforced by Worker.
+        // Release the GIL while starting and joining the native Scheduler.
         .def("init", &Worker::init, nb::call_guard<nb::gil_scoped_release>(), "Start the Scheduler thread.")
+        .def("stop_dispatch_for_close", &Worker::stop_dispatch_for_close, nb::call_guard<nb::gil_scoped_release>())
         .def("close", &Worker::close, nb::call_guard<nb::gil_scoped_release>(), "Stop the Scheduler thread.")
 
         .def(
@@ -957,6 +1031,22 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"), nb::arg("group_target") = false,
             "Send one Global CommDomain control to a remote L3 endpoint. With group_target, a "
             "group-capable transport delivers the control to every rank of the worker's group."
+        )
+        .def(
+            "remote_l2_memory_control",
+            [](Worker &self, int worker_id, uint32_t control_name, nb::bytes command) {
+                const auto *begin = reinterpret_cast<const uint8_t *>(command.c_str());
+                const std::vector<uint8_t> command_bytes(begin, begin + command.size());
+                std::vector<uint8_t> result;
+                {
+                    nb::gil_scoped_release release;
+                    result = self.remote_l2_memory_control(
+                        worker_id, static_cast<remote_l3::ControlName>(control_name), command_bytes
+                    );
+                }
+                return nb::bytes(reinterpret_cast<const char *>(result.data()), result.size());
+            },
+            nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command")
         )
         .def(
             "broadcast_unregister_all",
@@ -1244,6 +1334,10 @@ inline void bind_worker(nb::module_ &m) {
             layout["OFF_RESPONSE_COUNT"] = OFF_RESPONSE_COUNT;
             layout["OFF_RESPONSE_BYTES"] = OFF_RESPONSE_BYTES;
             layout["OFF_ERROR_BYTES"] = OFF_ERROR_BYTES;
+            layout["OFF_CANCEL_SEQUENCE"] = OFF_CANCEL_SEQUENCE;
+            layout["OFF_FIRST_ERROR_BYTES"] = OFF_FIRST_ERROR_BYTES;
+            layout["OFF_LAUNCHER_EXIT_STATUS"] = OFF_LAUNCHER_EXIT_STATUS;
+            layout["OFF_LAUNCHER_EXITED"] = OFF_LAUNCHER_EXITED;
             layout["RESERVED_OFFSET"] = RESERVED_OFFSET;
             layout["GROUP_STATE_INITIALIZING"] = static_cast<int32_t>(GroupState::INITIALIZING);
             layout["GROUP_STATE_READY"] = static_cast<int32_t>(GroupState::READY);

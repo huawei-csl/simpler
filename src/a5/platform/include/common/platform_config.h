@@ -44,6 +44,8 @@ constexpr int PLATFORM_CORES_PER_BLOCKDIM = 3;
 constexpr int PLATFORM_AIC_CORES_PER_BLOCKDIM = 1;
 constexpr int PLATFORM_AIV_CORES_PER_BLOCKDIM = 2;
 constexpr uint32_t PLATFORM_SSBUF_SIZE = 3 * 1024;
+// Bootstrap marker shared between the Host, AICPU and AICore.
+constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 
 /**
  * Maximum AICPU scheduling threads
@@ -214,15 +216,15 @@ constexpr int PLATFORM_PROF_ORCH_BUFFERS_PER_THREAD = 8;
  * here would allocate 4 MB to hold 11 KB.
  *
  * A bind has one producer per thread that records: the submitting thread plus one
- * per concurrently-recorded Graph Definition. Each claims whole buffers and fills
+ * per concurrently recorded Graph. Each claims whole buffers and fills
  * them alone, so `PLATFORM_HOST_PHASE_BUFFERS` must exceed the producer count or
  * a producer is denied a buffer and its records are dropped. The recorder pool
- * caps itself at GRAPH_MAX_DEFINITIONS (16) threads, so 17 producers is the
+ * caps itself at MAX_RECORDED_GRAPHS_PER_RUN (16) threads, so 17 producers is the
  * ceiling; the buffer count is above that so a producer whose first buffer fills
  * can chain another.
  *
  * Per-buffer capacity is what a producer holds before chaining, not what a bind
- * needs: the widest observed single producer is a 1-Definition workload's lone
+ * needs: the widest observed single producer is a 1-Graph workload's lone
  * recorder at ~1900 records, which chains four 512-record buffers.
  */
 constexpr int PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER = 512;
@@ -492,11 +494,10 @@ constexpr uint32_t REG_SPR_CTRL_OFFSET = 0x0;             // AICore internal CTR
 
 // Exit signal for AICore shutdown
 constexpr uint32_t AICORE_EXIT_SIGNAL = 0x7FFFFFF0;
-// A calendar lifecycle word advances to a new even START token on each launch.
-// EXIT sets the low bit. Async input visibility is sticky in the high bit.
+// A calendar lifecycle word advances the START generation in bits 1–30 on each launch.
+// EXIT sets the low bit.
 constexpr uint32_t AICORE_LIFECYCLE_EXIT_BIT = 1U;
-constexpr uint32_t AICORE_LIFECYCLE_ASYNC_INPUT_BIT = 1U << 31;
-constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = AICORE_LIFECYCLE_ASYNC_INPUT_BIT - 2U;
+constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = 0x7ffffffeU;
 
 // Physical core ID mask for get_coreid()
 constexpr uint32_t AICORE_COREID_MASK = 0x0FFF;

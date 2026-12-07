@@ -11,7 +11,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -64,6 +63,7 @@ class CallArgumentSnapshot;
 
 class ChipRun;
 class ChipRunLane;
+struct ChipRunCancelFlag;
 class RuntimeModule;
 struct ChipRunLaneState;
 
@@ -78,6 +78,12 @@ public:
 // preparation resources have all been released. It supplies no verdict about
 // any other run or about whether the execution environment accepts a retry.
 class RunPreparationRefused : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// The native borrow guard refused a free before releasing the caller allocation.
+class DeviceBufferInUse : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -100,6 +106,7 @@ public:
     };
 
     ChipWorker() = default;
+    static std::shared_ptr<ChipWorker> for_device_group(std::string directory, std::vector<int32_t> device_ids);
     ~ChipWorker();
 
     ChipWorker(const ChipWorker &) = delete;
@@ -312,7 +319,8 @@ public:
     ChipRun submit_chip_run(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, bool framework_owned = false
+        ChipRun *prepared_out = nullptr, bool framework_owned = false,
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
     );
     // Keep out and the stream through the last execution, including when
     // submission fails after preparation. Then call out.finalize_after_last_use().
@@ -429,6 +437,7 @@ public:
     /// retaining every known allocation even if another span is external.
     /// True proves every span's owner; false refuses joined admission but can
     /// still hold references until `release_caller_device_borrow`.
+    /// Other native errors reject admission rather than granting a serial fallback.
     ///
     /// The three `device_*_caller_buffer(s)_ctx` entries are mandatory C ABI,
     /// like the rest of the `device_*_ctx` family: `init` resolves them with
@@ -519,6 +528,7 @@ public:
     );
     uint64_t comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors);
     void comm_global_domain_release(uint64_t domain_id);
+    void comm_global_domain_unmap(uint64_t domain_id);
     void comm_barrier(uint64_t comm_handle);
     void comm_destroy(uint64_t comm_handle);
     void comm_destroy_all();
@@ -528,6 +538,7 @@ public:
     std::optional<ExecutionEnvironment> execution_environment() const { return execution_environment_; }
     unsigned pipeline_depth() const { return pipeline_contract_.pipeline_depth; }
     size_t runtime_slot_count() const { return runtime_bufs_.size(); }
+    int native_prepare_mode() const;
     bool supports_concurrent_native_prepare() const;
 
     /**
@@ -651,13 +662,25 @@ public:
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
 
 private:
-    using CreateDeviceContextFn = void *(*)();
+    struct DeviceGroup {
+        std::string directory;
+        std::vector<int32_t> device_ids;
+    };
+    std::optional<DeviceGroup> device_group_;
     using DestroyDeviceContextFn = void (*)(void *);
     using DeviceMallocCtxFn = void *(*)(void *, size_t);
     using DeviceFreeCtxFn = void (*)(void *, void *);
     using DeviceFreeCallerBufferCtxFn = decltype(&device_free_caller_buffer_ctx);
     using DeviceBorrowCallerBuffersCtxFn = decltype(&device_borrow_caller_buffers_ctx);
     using DeviceReleaseCallerBuffersCtxFn = decltype(&device_release_caller_buffers_ctx);
+    using DeviceRegisterDomainOwnerCtxFn = decltype(&device_register_domain_owner_ctx);
+    using DeviceDomainOwnerRegisteredCtxFn = decltype(&device_domain_owner_registered_ctx);
+    using DeviceBeginDomainReleaseCtxFn = decltype(&device_begin_domain_release_ctx);
+    using DeviceFinishDomainReleaseCtxFn = decltype(&device_finish_domain_release_ctx);
+    using DeviceBeginDomainSessionReleaseCtxFn = decltype(&device_begin_domain_session_release_ctx);
+    using DeviceFinishDomainSessionReleaseCtxFn = decltype(&device_finish_domain_session_release_ctx);
+    using CommQueryDomainAllocationFn = decltype(&comm_query_domain_allocation);
+
     using CopyToDeviceCtxFn = int (*)(void *, void *, const void *, size_t);
     using CopyFromDeviceCtxFn = int (*)(void *, void *, const void *, size_t);
     using GetRuntimeSizeFn = size_t (*)();
@@ -745,6 +768,9 @@ private:
     CommSession *find_comm_session(uint64_t comm_handle);
     CommSession *create_comm_session(void *handle, void *stream, bool is_base);
     int destroy_comm_session(CommSession &session);
+    void release_domain_windows(
+        uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
+    );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
     void clear_comm_sessions();
     void retain_unconfirmed_comm_cleanup() noexcept;
@@ -760,13 +786,20 @@ private:
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
-    CreateDeviceContextFn create_device_context_fn_ = nullptr;
     DestroyDeviceContextFn destroy_device_context_fn_ = nullptr;
     DeviceMallocCtxFn device_malloc_ctx_fn_ = nullptr;
     DeviceFreeCtxFn device_free_ctx_fn_ = nullptr;
     DeviceFreeCallerBufferCtxFn device_free_caller_buffer_ctx_fn_ = nullptr;
     DeviceBorrowCallerBuffersCtxFn device_borrow_caller_buffers_ctx_fn_ = nullptr;
     DeviceReleaseCallerBuffersCtxFn device_release_caller_buffers_ctx_fn_ = nullptr;
+    DeviceRegisterDomainOwnerCtxFn device_register_domain_owner_ctx_fn_ = nullptr;
+    DeviceDomainOwnerRegisteredCtxFn device_domain_owner_registered_ctx_fn_ = nullptr;
+    DeviceBeginDomainReleaseCtxFn device_begin_domain_release_ctx_fn_ = nullptr;
+    DeviceFinishDomainReleaseCtxFn device_finish_domain_release_ctx_fn_ = nullptr;
+    DeviceBeginDomainSessionReleaseCtxFn device_begin_domain_session_release_ctx_fn_ = nullptr;
+    DeviceFinishDomainSessionReleaseCtxFn device_finish_domain_session_release_ctx_fn_ = nullptr;
+    CommQueryDomainAllocationFn comm_query_domain_allocation_fn_ = nullptr;
+
     CopyToDeviceCtxFn copy_to_device_ctx_fn_ = nullptr;
     CopyFromDeviceCtxFn copy_from_device_ctx_fn_ = nullptr;
     GetRuntimeSizeFn get_runtime_size_fn_ = nullptr;
@@ -795,6 +828,7 @@ private:
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
+    decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
@@ -896,6 +930,7 @@ private:
     CommGlobalDomainPrepareFn comm_global_domain_prepare_fn_ = nullptr;
     CommGlobalDomainImportFn comm_global_domain_import_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
+    CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
@@ -906,6 +941,7 @@ private:
     std::vector<CommSession> comm_sessions_;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
     std::unordered_set<uint64_t> global_domain_ids_;
+    std::unordered_set<uint64_t> unmapped_global_domain_ids_;
     uint64_t base_comm_handle_ = 0;
     // Only matching, confirmed stream stop retires a launched CCU generation.
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;
@@ -1031,6 +1067,8 @@ private:
         bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
+    bool progress_native_run_observation(const ChipWorkerNativeRun &run);
+    bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
     void cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();

@@ -117,13 +117,21 @@ void Scheduler::start(const Config &cfg) {
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
-    stop_requested_.store(false, std::memory_order_relaxed);
+    dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
 }
 
+void Scheduler::stop_dispatch_for_close() {
+    // Finish any queue-to-endpoint handoff. Keep progressing existing work
+    // and control replies until the owner has recovered child Host mappings.
+    std::lock_guard<std::mutex> lk(loop_mu_);
+    auto expected = DispatchMode::RUNNING;
+    dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release);
+}
+
 void Scheduler::request_stop() {
-    stop_requested_.store(true, std::memory_order_release);
+    dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -263,6 +271,7 @@ void Scheduler::notify_ready() {
 // =============================================================================
 
 void Scheduler::run() {
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
 #if SIMPLER_HOST_STRACE
     // Iterations that neither drained nor dispatched, since the last iteration
@@ -280,7 +289,12 @@ void Scheduler::run() {
                 return !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
             };
             if (!cfg_.manager->any_busy()) {
-                const auto stall_deadline = reservation_stall_deadline();
+                auto stall_deadline = reservation_stall_deadline();
+                if (cfg_.transport_progress) {
+                    // Local readiness wakes the CV directly. An idle MPI peer has no local wake source.
+                    const auto mpi_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+                    if (!stall_deadline || mpi_deadline < *stall_deadline) stall_deadline = mpi_deadline;
+                }
                 if (stall_deadline.has_value()) {
                     completion_cv_.wait_until(lk, *stall_deadline, ready);
                 } else {
@@ -300,10 +314,12 @@ void Scheduler::run() {
         const uint64_t dispatched_before = dispatched_total_.load(std::memory_order_relaxed);
 #endif
 
+        if (cfg_.transport_progress) cfg_.transport_progress->poll();
+
         // Hold loop_mu_ across the entire slot-touching body so quiescent
         // compaction cannot free TaskSlotStates while on_task_complete or
         // dispatch_ready is still reading them.
-        std::lock_guard<std::mutex> loop_lk(loop_mu_);
+        std::unique_lock<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
 
@@ -327,7 +343,9 @@ void Scheduler::run() {
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
+            dispatch_ready(wake_advanced || drained != 0);
+        }
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -349,7 +367,7 @@ void Scheduler::run() {
 #endif
 
         // Exit when stop requested and all workers idle
-        if (stop_requested_.load(std::memory_order_acquire)) {
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
                 // Final drain
                 while (true) {
@@ -365,7 +383,10 @@ void Scheduler::run() {
                 break;  // loop_lk released on scope exit before exiting run()
             }
         }
+        loop_lk.unlock();
+        if (cfg_.transport_progress) cfg_.transport_progress->post();
     }
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_stopped();
 }
 
 // =============================================================================
@@ -572,6 +593,9 @@ void Scheduler::stage_preparable_run(RunId run_id) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        // Tasks on this worker share their parent run's pipeline lease.
+        // Leave its next task ready until the staged dispatch gives back the slot.
+        if (worker->has_staged_run(run_id)) continue;
         if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
         TaskSlot slot;
         if (!cfg_.ready_next_level_queues->try_pop_single(worker_id, run_id, slot)) continue;

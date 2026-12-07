@@ -106,20 +106,24 @@ public:
     );
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+        int32_t remote_worker_level = 3
     );
+
+    void set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress);
 
     // Start the scheduler thread. Must be called AFTER the parent has forked
     // any child workers — init() spins up threads in the parent that would
     // otherwise be accidentally inherited across fork.
     void init();
 
-    void configure_pipeline_depth(
-        uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1, uint32_t initial_admission_depth = 0
-    ) {
+    void configure_pipeline_depth(uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1) {
         if (initialized_) throw std::logic_error("Worker: configure_pipeline_depth after init");
-        orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
+        orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth);
     }
+
+    // Stop new dispatches while keeping child control endpoints available for terminal recovery.
+    void stop_dispatch_for_close() { scheduler_.stop_dispatch_for_close(); }
 
     // Shut down the Scheduler thread and release resources.
     void close();
@@ -211,6 +215,12 @@ public:
         return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
     }
 
+    std::vector<uint8_t> remote_l2_memory_control(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+    ) {
+        return manager_.control_remote_l2_memory(worker_id, control_name, command_bytes);
+    }
+
     // Device memory on a next-level worker. The Worker is the sole owner of buffer lifecycle; the
     // Python Orchestrator's malloc/free/copy are thin wrappers that route back here. Each resolves
     // the target worker thread and forwards to its control-plane op (CTRL_MALLOC / FREE / COPY).
@@ -279,6 +289,7 @@ private:
     NextLevelReadyQueues ready_next_level_queues_;
     ReadyQueue ready_sub_queue_;
     Orchestrator orchestrator_;
+    std::shared_ptr<SchedulerTransportProgress> transport_progress_;
     Scheduler scheduler_;
     WorkerManager manager_;
 };

@@ -7,3 +7,26 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """WSE capture, swimlane conversion and memory reports."""
+
+PTO_MEMORY_INSTRUCTIONS = frozenset({"TLOAD", "TSTORE", "TSTORE_FP", "MGATHER", "MSCATTER"})
+
+
+def selected_tasks(record, field="selected_tasks"):
+    """Return the requested task IDs, or an empty set for a whole-workload capture."""
+    if field not in record:
+        return frozenset()
+    tasks = record[field]
+    if not isinstance(tasks, list) or not tasks or any(type(t) is not int or not 0 <= t < 2**32 for t in tasks):
+        raise ValueError(f"{field} must contain unsigned 32-bit task IDs")
+    if sorted(set(tasks)) != tasks:
+        raise ValueError(f"{field} must be sorted and unique")
+    return frozenset(tasks)
+
+
+def event_tasks(record):
+    """Task coverage of the exported events within the original capture selection."""
+    acquired = selected_tasks(record)
+    projected = selected_tasks(record, "projected_tasks")
+    if acquired and not projected <= acquired:
+        raise ValueError("projected tasks are outside the acquisition scope")
+    return projected or acquired

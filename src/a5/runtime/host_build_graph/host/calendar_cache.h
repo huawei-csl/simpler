@@ -29,6 +29,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/runtime.h"
+#include "host_log.h"
 #include "scheduler/calendar_wire.h"
 
 namespace simpler::percounter {
@@ -71,6 +72,11 @@ make_bucket_graph_calendar_key(uint64_t graph_id, uint64_t calendar_hash, const 
     CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_BUCKET), graph_id, calendar_hash};
     key.insert(key.end(), signature.begin(), signature.end());
     return key;
+}
+
+inline void append_graph_observation_key(CalendarKey &key, const std::vector<TaskInput> &tasks) {
+    for (const auto &task : tasks)
+        key.push_back(task.observe_cache);
 }
 
 inline uint64_t calendar_fingerprint(const void *data, size_t bytes) {
@@ -189,7 +195,7 @@ inline CalendarKey make_calendar_key(
             key.end(),
             {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
              task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
-             static_cast<uint64_t>(task.graph_invocation), task.has_predicate}
+             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.observe_cache}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);
@@ -201,7 +207,9 @@ inline CalendarKey make_calendar_key(
 }
 
 inline uint64_t calendar_plan_id(const CalendarPlan &plan) {
-    return calendar_fingerprint(plan.bytes.data(), plan.bytes.size());
+    const uint64_t indices = calendar_fingerprint(plan.indices.data(), plan.indices.size() * sizeof(uint32_t));
+    const uint64_t rows = graph_hash_bytes(indices, plan.rows.data(), plan.rows.size() * sizeof(CalendarRow));
+    return graph_hash_bytes(rows, plan.joins.data(), plan.joins.size() * sizeof(CalendarLocalJoin));
 }
 
 inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming &sample, uint64_t cohort_entry) {
@@ -258,15 +266,14 @@ struct CalendarTraining {
             LOG_WARN("A5 calendar: sample readback failed");
             return;
         }
-        calendar_detail::CalendarLayout layout;
         std::vector<uint64_t> cohort_entries;
         if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {
                 return task.sync_start;
             })) {
             calendar_detail::Shape shape;
             if (!calendar_detail::describe(tasks, cluster_count, {}, &shape) ||
-                !calendar_detail::read_calendar_layout(tasks, cluster_count, shape, *baseline, layout) ||
-                layout.rows.size() != records.size()) {
+                !calendar_detail::validate_calendar_layout(tasks, cluster_count, shape, *baseline) ||
+                baseline->rows.size() != records.size()) {
                 LOG_WARN("A5 calendar: could not identify sampled cohort rows");
                 return;
             }
@@ -274,7 +281,7 @@ struct CalendarTraining {
             // Replay a cohort from its latest entry. Early blocks can do work
             // and wait for their peers before that point.
             for (size_t i = 0; i < records.size(); ++i) {
-                const auto task = percounter_order_task_id(layout.rows[i].entry);
+                const auto task = percounter_order_task_id(baseline->rows[i].entry);
                 if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
             }
         }
@@ -282,7 +289,7 @@ struct CalendarTraining {
         size_t deferred_rows = 0;
         for (size_t i = 0; i < order.size(); ++i) {
             const uint64_t cohort_entry =
-                cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(layout.rows[i].entry)];
+                cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(baseline->rows[i].entry)];
             const auto cost = calendar_sample_cost(records[i], cohort_entry);
             if (!cost || order[i] >= costs.size() || costs[order[i]].occupancy_cycles != 0) {
                 LOG_WARN("A5 calendar: incomplete or invalid sample at row=%zu", i);
@@ -332,6 +339,9 @@ struct CalendarTraining {
         auto selected = baseline;
         uint64_t selected_cycles = baseline_cycles;
         const char *selected_variant = "cold";
+        const bool report_ideal = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::DEBUG);
+        std::vector<std::pair<const char *, std::shared_ptr<const CalendarPlan>>> ideal_candidates;
+        if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
         for (const auto &variant : variants) {
             auto candidate = std::make_shared<CalendarPlan>();
             uint64_t predicted = 0;
@@ -347,6 +357,7 @@ struct CalendarTraining {
                 continue;
             }
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", variant.name, predicted, getpid());
+            if (report_ideal) ideal_candidates.emplace_back(variant.name, candidate);
             if (predicted >= selected_cycles) continue;
             selected = std::move(candidate);
             selected_cycles = predicted;
@@ -358,7 +369,17 @@ struct CalendarTraining {
         );
         const auto id = calendar_plan_id(*selected);
         const auto rows = static_cast<uint32_t>(selected->logical_row_by_packed.size());
-        const auto changed = static_cast<unsigned>(selected->bytes != baseline->bytes);
+        const auto same_table = [](const auto &a, const auto &b) {
+            return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+        };
+        const auto changed = static_cast<unsigned>(
+            selected != baseline &&
+            (selected->indices != baseline->indices || !same_table(selected->rows, baseline->rows) ||
+             !same_table(selected->joins, baseline->joins))
+        );
+        if (report_ideal) {
+            report_ideal_candidates(ideal_candidates, costs, training_start);
+        }
         const std::lock_guard<std::mutex> lock(cache->mutex);
         if (cache->plans.try_emplace(key, std::move(selected)).second) {
             LOG_INFO(
@@ -369,6 +390,50 @@ struct CalendarTraining {
                 training_us, calendar_key_kind_name(static_cast<CalendarKeyKind>(key.front())), calendar_key_id(key)
             );
         }
+    }
+
+    void report_ideal_candidates(
+        const std::vector<std::pair<const char *, std::shared_ptr<const CalendarPlan>>> &candidates,
+        const std::vector<CalendarRowCost> &costs, std::chrono::steady_clock::time_point training_start
+    ) const {
+        const auto key_id = calendar_key_id(key);
+        const auto iteration = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(training_start.time_since_epoch()).count()
+        );
+        constexpr auto one_us = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;
+        uint64_t best_zero = UINT64_MAX;
+        uint64_t best_one_us = UINT64_MAX;
+        const char *zero_variant = nullptr;
+        const char *one_us_variant = nullptr;
+        for (const auto &[variant, plan] : candidates) {
+            uint64_t zero = 0;
+            uint64_t gap = 0;
+            if (!evaluate_static_calendar(tasks, cluster_count, *plan, costs, &zero) ||
+                !evaluate_static_calendar(tasks, cluster_count, *plan, costs, &gap, one_us)) {
+                LOG_WARN(
+                    "A5 calendar: ideal replay failed for variant=%s pid=%d key=%016" PRIx64, variant, getpid(), key_id
+                );
+                return;
+            }
+            LOG_DEBUG(
+                "A5 calendar: IDEAL_TRIAL pid=%d key=%016" PRIx64 " iteration=%" PRIu64 " variant=%s plan=%016" PRIx64
+                " zero_cycles=%" PRIu64 " one_us_cycles=%" PRIu64,
+                getpid(), key_id, iteration, variant, calendar_plan_id(*plan), zero, gap
+            );
+            if (zero < best_zero) {
+                best_zero = zero;
+                zero_variant = variant;
+            }
+            if (gap < best_one_us) {
+                best_one_us = gap;
+                one_us_variant = variant;
+            }
+        }
+        LOG_DEBUG(
+            "A5 calendar: IDEAL_BEST pid=%d key=%016" PRIx64 " iteration=%" PRIu64 " candidates=%zu "
+            "zero_variant=%s zero_cycles=%" PRIu64 " one_us_variant=%s one_us_cycles=%" PRIu64,
+            getpid(), key_id, iteration, candidates.size(), zero_variant, best_zero, one_us_variant, best_one_us
+        );
     }
 };
 

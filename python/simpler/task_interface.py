@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 import _task_interface as _ti_module  # pyright: ignore[reportMissingImports]
 from _task_interface import (  # pyright: ignore[reportMissingImports]
+    COMM_CONTEXT_ABI,
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
@@ -234,6 +235,7 @@ _assert_bindings_match_source_tree()
 from .global_comm_domain import GlobalDomainAttachment, GlobalDomainBuffer, GlobalDomainMember  # noqa: E402
 
 __all__ = [
+    "COMM_CONTEXT_ABI",
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
@@ -321,12 +323,13 @@ _REMOTE_BUFFER_EXPORT_TOKEN = object()
 
 
 class RemoteBufferHandle:
-    """A reference to memory on a remote L3 worker.
+    """A reference to memory on a remote worker.
 
     Returned by ``Worker.remote_malloc`` (an *owner* handle) or by
     ``Worker.remote_import`` (an *imported* handle, told apart by
     ``is_imported``). The two are not interchangeable: owner handles are freed
     with ``remote_free``, imported ones with ``remote_release_import``.
+    A Direct MPI L2 handle belongs to the creating Worker and its MPI session.
 
     ``RemoteTensorRef.host_inline`` produces a third form, with
     ``address_space`` of ``HOST_INLINE``: it carries its bytes in the message
@@ -355,6 +358,7 @@ class RemoteBufferHandle:
         "_import_ref_tokens",
         "_owner_handle_ref",
         "_owner_import_ref_token",
+        "_session_owner",
     )
 
     def __init__(  # noqa: PLR0913
@@ -375,6 +379,7 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
+        session_owner: tuple[bytes, int] | None = None,
         _internal_token: object | None = None,
     ) -> None:
         address_space = RemoteAddressSpace(int(address_space))
@@ -398,6 +403,7 @@ class RemoteBufferHandle:
         self._import_ref_tokens: set[object] = set()
         self._owner_handle_ref = owner_handle_ref
         self._owner_import_ref_token = owner_import_ref_token
+        self._session_owner = session_owner
 
         if self._worker_id < 0:
             raise ValueError("RemoteBufferHandle.worker_id must be non-negative")
@@ -434,6 +440,7 @@ class RemoteBufferHandle:
         rkey_or_token: int = 0,
         ub_ldst_va: int = 0,
         released: bool = False,
+        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -449,6 +456,7 @@ class RemoteBufferHandle:
             ub_ldst_va=ub_ldst_va,
             access_flags=3,
             released=released,
+            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -471,6 +479,7 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
+        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -488,6 +497,7 @@ class RemoteBufferHandle:
             released=released,
             owner_handle_ref=owner_handle_ref,
             owner_import_ref_token=owner_import_ref_token,
+            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -777,9 +787,21 @@ class _RemoteTensorSidecar:
 
 
 @dataclass(frozen=True)
+class _DomainContextBinding:
+    owner_instance_id: bytes
+    domain_id: int
+    generation: int
+    domain_rank: int
+    scalar_index: int
+    domain: CommDomainHandle
+
+
+@dataclass(frozen=True)
 class _RemoteTaskArgsSidecar:
     tensors: tuple[_RemoteTensorSidecar | None, ...] = ()
     inline_payload: bytes = b""
+    domain_contexts: tuple[_DomainContextBinding, ...] = ()
+    host_directions: tuple[ArgDirection, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -849,6 +871,7 @@ class RemoteTensorRef:
 class _RemoteTaskArgsStorage:
     sidecars: list[_RemoteTensorSidecar | None]
     inline_payload: bytearray
+    domain_contexts: list[_DomainContextBinding]
 
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
@@ -896,7 +919,7 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
-            storage = _RemoteTaskArgsStorage([], bytearray())
+            storage = _RemoteTaskArgsStorage([], bytearray(), [])
             _REMOTE_TASK_ARGS_STORAGE[args] = storage
         while len(storage.sidecars) < args.tensor_count():
             storage.sidecars.append(None)
@@ -943,6 +966,23 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
+    """Append a domain context scalar, resolved on the target chip at submission."""
+    if not isinstance(domain, CommDomainHandle):
+        raise TypeError("add_domain_context requires a CommDomainHandle")
+    domain._require_ready()
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < len(domain.members):
+        raise ValueError("domain context rank is outside the domain")
+    ref = domain.ref
+    binding = _DomainContextBinding(
+        ref.owner_instance_id, ref.domain_id, ref.generation, rank, self.scalar_count(), domain
+    )
+    storage = _storage_for_remote_task_args(self)
+    self.add_scalar(0)
+    storage.domain_contexts.append(binding)
+
+
+TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
 
@@ -968,7 +1008,7 @@ def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
             _REMOTE_TASK_ARGS_STORAGE.pop(args, None)
             return None
         tensors = tuple(storage.sidecars) + (None,) * missing
-        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload))
+        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload), tuple(storage.domain_contexts))
 
 
 def _remote_access_label(flags: int) -> str:
@@ -1161,12 +1201,15 @@ class CommDomainHandle:
         "workers",
         "contexts",
         "allocation_id",
+        "_global",
         "_domain_size",
         "_allocation_pending",
         "_initializing",
         "_initialization_failed",
         "_domain_ranks",
         "_release_fn",
+        "_run_use_lock",
+        "_run_uses",
         "_release_scope",
         "_use_fn",
         "_released",
@@ -1187,6 +1230,11 @@ class CommDomainHandle:
         "_ccu_registrations",
         "_ccu_registration_lock",
         "_ccu_registration_failed",
+        "_request_scope",
+        "_request_lock",
+        "_request_owner",
+        "_request_required",
+        "_request_error",
     )
 
     def __init__(  # noqa: PLR0913 -- preserve the L3 and legacy L4 constructor keywords
@@ -1219,9 +1267,15 @@ class CommDomainHandle:
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
         self._ccu_registration_failed = False
+        self._request_scope = None
+        self._request_lock = threading.RLock()
+        self._request_owner = None
+        self._request_required = False
+        self._request_error = None
         self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
         self.allocation_id = int(allocation_id)
+        self._global = domain_id is not None
         self._allocation_pending = False
         self._initializing = False
         self._initialization_failed = False
@@ -1229,6 +1283,8 @@ class CommDomainHandle:
         self._domain_ranks = (
             {worker: rank for rank, worker in enumerate(self.workers)} if _domain_ranks is None else dict(_domain_ranks)
         )
+        self._run_use_lock = threading.RLock()
+        self._run_uses: dict[int, Any] = {}
         self._release_fn = _release_fn
         self._release_scope = _release_scope
         self._use_fn = _use_fn
@@ -1244,6 +1300,21 @@ class CommDomainHandle:
         self._freed = False
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
+
+    def request(self) -> contextlib.AbstractContextManager:
+        """Exclusively own a retained domain across copies and multiple Runs.
+
+        Enter outside an orchestration callback, on the thread driving those
+        Runs. Exit waits for this domain's accepted Runs, including on a body
+        exception. Concurrent and nested requests fail immediately. After the
+        first request, further data access requires a request scope.
+        """
+        self._require_ready()
+        if self.borrowed or self._request_scope is None:
+            raise RuntimeError("domain requests require the creating Worker")
+        if not self.retain_after_run:
+            raise RuntimeError("domain requests require retain_after_run=True")
+        return self._request_scope(self)
 
     def get_or_register_ccu(self, callable_handle: CallableHandle, *, ccu_id: int, worker: int):
         """Register a kernel on a domain member without launching it.
@@ -2103,6 +2174,7 @@ class ChipWorker:
         self,
         run,
         successor,
+        successor_gate_addr,
         launch_successor=True,
         boundary_timeout_ms=0,
         successor_start_timeout_ms=0,
@@ -2117,6 +2189,7 @@ class ChipWorker:
         return self._impl._probe_run_retention(
             run,
             successor,
+            int(successor_gate_addr),
             bool(launch_successor),
             int(boundary_timeout_ms),
             int(successor_start_timeout_ms),

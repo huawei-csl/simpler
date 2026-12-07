@@ -101,8 +101,8 @@ manifest's `bin_file` is `null`, and every `bin_size` is `0`.
 `hybrid` deliberately inherits `partial`'s selector semantics; it does not add
 a second mask. `tensormap_and_ringbuffer` registers selection metadata in its
 AICPU per-task table. `host_build_graph` embeds the same mask, ambiguity flags,
-and scalar dtypes in each H2D task image, including cached sub-task
-definitions. The device collector consumes either source identically.
+and scalar dtypes in each H2D task image, including sub-tasks in cached Graphs.
+The device collector consumes either source identically.
 
 ```bash
 # Standalone runner
@@ -189,7 +189,7 @@ gate permit direct slot retirement.
 
 The runtime answers `args_dump_capture_supported_impl = 1`. A5 HBG uses
 resident scheduling with or without argument dumping. Invalid shapes or
-Definition layouts fail preparation under the same input contract; a dump flag
+Graph image layouts fail preparation under the same input contract; a dump flag
 does not select a different execution path.
 
 The copy service uses the existing bounded metadata buffers and payload arena.
@@ -202,8 +202,8 @@ unsettled rather than reading or closing a possibly active producer.
 
 `tests/st/a5/host_build_graph/dump_args` checks intermediate values, native child
 identities, a 73-block Mix child and empty views in FULL, HYBRID and PARTIAL.
-The A5 DFX smoke action explicitly selects these cases when `/run-a5` or a
-scheduled sweep requests its DFX jobs; default PR CI does not acquire an A5.
+A5 simulation runs these cases in HYBRID on affected PRs. Daily runs all
+three modes on A5 hardware.
 See [the boundary and storage contract](../investigations/2026-10-a5-resident-per-task-args-capture.md)
 for memory ownership and failure details.
 

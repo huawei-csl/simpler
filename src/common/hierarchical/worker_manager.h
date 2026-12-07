@@ -528,6 +528,7 @@ enum class WorkerEndpointKind : int32_t {
     LOCAL_MAILBOX = 0,
     REMOTE_L3 = 1,
     MPI_GROUP_MAILBOX = 2,
+    REMOTE_L2 = 3,
 };
 
 struct WorkerEndpointCaps {
@@ -1242,6 +1243,10 @@ public:
     std::vector<uint8_t> control_remote_domain(
         int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes,
         bool group_target = false
+    );
+
+    std::vector<uint8_t> control_remote_l2_memory(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
     );
 
     // Broadcast CTRL_REGISTER for `digest` to every NEXT_LEVEL worker in

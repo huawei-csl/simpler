@@ -22,7 +22,17 @@
 #include "region_plan.h"
 #include "scheduler/calendar_wire.h"
 
-namespace simpler::percounter::range_calendar_detail {
+namespace simpler::percounter {
+
+struct CalendarRow {
+    uint64_t entry;
+    uint32_t local_join;
+    uint32_t reserved{0};
+};
+
+static_assert(sizeof(CalendarRow) == 16);
+
+namespace range_calendar_detail {
 
 struct CalendarFaninAssignment {
     uint16_t begin{0};
@@ -37,6 +47,12 @@ struct CalendarWaitPlan {
     std::vector<uint32_t> row_input_owners;
     // Total credits for each eligible fused fan-in, or zero for ordinary waits.
     std::vector<uint32_t> fused_fanin_credits;
+
+    bool has_dimensions(size_t row_count, size_t task_count) const {
+        return row_waits.size() == row_count && row_assignments.size() == row_count &&
+               row_input_owners.size() == row_count && task_fanins.size() == task_count &&
+               summarized_fanins.size() == task_count;
+    }
 };
 
 inline constexpr size_t calendar_wait_reach_width = std::numeric_limits<uint64_t>::digits;
@@ -511,4 +527,5 @@ inline bool plan_calendar_waits(
     return true;
 }
 
-}  // namespace simpler::percounter::range_calendar_detail
+}  // namespace range_calendar_detail
+}  // namespace simpler::percounter

@@ -37,6 +37,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -71,6 +72,15 @@ struct WorkerDispatch;
  */
 bool claim_for_dispatch(TaskSlotState &s);
 
+class SchedulerTransportProgress {
+public:
+    virtual ~SchedulerTransportProgress() = default;
+    virtual void scheduler_started() noexcept = 0;
+    virtual void scheduler_stopped() noexcept = 0;
+    virtual void poll() noexcept = 0;
+    virtual void post() noexcept = 0;
+};
+
 class Scheduler {
 public:
     struct ReservationStallDiagnostic {
@@ -89,6 +99,7 @@ public:
         ReadyQueue *ready_sub_queue;
         NextLevelReadyQueues *ready_next_level_queues;
         WorkerManager *manager;  // not owned — Scheduler calls manager for dispatch
+        std::shared_ptr<SchedulerTransportProgress> transport_progress;
         // Shared READY routing path owned by Orchestrator.
         std::function<void(TaskSlot)> enqueue_ready_cb;
         // Production workers expose exactly one whole-run FIFO head. Tests
@@ -137,6 +148,7 @@ public:
     };
 
     void start(const Config &cfg);
+    void stop_dispatch_for_close();
     void request_stop();
     void stop();
 
@@ -172,7 +184,8 @@ private:
     uint64_t wake_generation_{0};
 
     std::thread sched_thread_;
-    std::atomic<bool> stop_requested_{false};
+    enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
+    std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
     struct NextLevelGroupDispatchResult {
         std::unordered_set<int32_t> reserved_worker_ids;

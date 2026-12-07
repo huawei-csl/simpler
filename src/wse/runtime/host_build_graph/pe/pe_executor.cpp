@@ -314,7 +314,8 @@ struct WseRun {
     WseRun(
         const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
-        uint32_t level
+        uint32_t level, const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows,
+        size_t global_window_count
     ) :
         expected_tasks(d->expected_tasks),
         swimlane_level(level),
@@ -389,8 +390,11 @@ struct WseRun {
             c->global = {
                 application_base,
                 reinterpret_cast<uint64_t>(&c->access) - application_base,
-                {binding.memory.base, calendar_offset}
+                {binding.memory.base, calendar_offset},
+                dma_ports ? dma_ports[core] : wse::DmaPort{}
             };
+            if (dma_ports)
+                image.objects<wse::DmaDescriptor>(core, wse::DmaSlotsPerCore, WseSectionKind::DMA_DESCRIPTORS);
             c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
             if (c->blocks) {
                 c->access.region_count = region_count;
@@ -440,13 +444,19 @@ struct WseRun {
         std::vector<wse::SramAllocation> used_allocations;
         auto validate_storage = [&](uint64_t address, uint64_t bytes) {
             if (bytes > UINT64_MAX - address) throw std::invalid_argument("WSE tensor address overflow");
+            for (size_t i = 0; i < global_window_count; ++i) {
+                const auto &window = global_windows[i].window;
+                if (address < window.base) continue;
+                const auto offset = address - window.base;
+                if (offset < window.bytes && bytes <= window.bytes - offset) return;
+            }
             bool is_sram = false;
             for (uint32_t i = 0; i < region_count; ++i) {
                 const auto &r = storage[i];
                 if (address < r.base + r.capacity - r.reserve && (address >= r.base || address + bytes > r.base))
                     is_sram = true;
             }
-            if (!is_sram) throw std::invalid_argument("WSE tensor must reside in SRAM");
+            if (!is_sram) throw std::invalid_argument("WSE tensor must reside in application SRAM or global memory");
             for (uint32_t i = 0; i < allocation_count; ++i) {
                 const auto &a = allocations[i];
                 if (address < a.base || address - a.base > a.bytes || bytes > a.bytes - (address - a.base)) continue;
@@ -648,23 +658,28 @@ struct WseRun {
     }
 };
 
-extern "C" WseRun *wse_create_run(
+extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
-    uint32_t swimlane_level, char *error, size_t error_size
+    uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
+    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count
 ) {
     try {
         if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
+        if (global_window_count && !global_windows) throw std::invalid_argument("missing WSE GM window table");
         if (swimlane_level > 4) throw std::invalid_argument("invalid WSE swimlane level");
         if (!binding || !binding->assign) throw std::invalid_argument("missing WSE Host calendar binding");
         const auto &sync = binding->memory;
         if ((sync.capacity && !sync.base) || sync.reserve > sync.capacity || sync.base > UINT64_MAX - sync.capacity ||
             sync.runtime_base != sync.base + sync.capacity - sync.reserve || sync.runtime_base % alignof(uint32_t))
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
-        return new WseRun(d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level);
+        return new WseRun(
+            d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level, dma_ports,
+            global_windows, global_window_count
+        );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
         return nullptr;

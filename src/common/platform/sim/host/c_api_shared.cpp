@@ -313,12 +313,12 @@ static int publish_graph_section(
     }
 }
 
-static void get_graph_definition_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
+static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
     if (runner_ctx == nullptr) return;
     try {
-        static_cast<SimDeviceRunnerBase *>(runner_ctx)->get_graph_definition_staging(pipeline_slot, addr, size);
+        static_cast<SimDeviceRunnerBase *>(runner_ctx)->get_graph_staging(pipeline_slot, addr, size);
     } catch (...) {}
 }
 
@@ -343,8 +343,10 @@ acquire_sm_mirror(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t
     }
 }
 
-static int
-acquire_run_image_staging(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out) {
+static int acquire_run_image_staging(
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
+    [[maybe_unused]] size_t image_reference_count
+) {
     if (addr_out != nullptr) *addr_out = nullptr;
     if (runner_ctx == nullptr) return -1;
     try {
@@ -517,7 +519,8 @@ declare_caller_device_writes(void *runner_ctx, uint64_t run_id, const CallerBuff
             // exactly as wide as what was recorded, so those bytes read as having no declared
             // producer — which is why this is said out loud rather than skipped silently.
             LOG_WARN(
-                "declare_caller_device_writes: %zu of %u produced span(s) name no caller allocation of this "
+                "declare_caller_device_writes: %zu of %u produced span(s) name no caller or native-domain allocation "
+                "of this "
                 "device context; their bytes carry no readable-yet fence for a concurrently preparing run",
                 unresolved, count
             );
@@ -580,7 +583,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
-    .get_graph_definition_staging = get_graph_definition_staging,
+    .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,
     .acquire_sm_mirror = acquire_sm_mirror,
@@ -676,6 +679,79 @@ int device_borrow_caller_buffers_ctx(
         const bool held =
             static_cast<SimDeviceRunnerBase *>(ctx)->borrow_caller_buffers(borrow_id, resolved.data(), resolved.size());
         return held ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_register_domain_owner_ctx(
+    DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count
+) {
+    if (ctx == nullptr || spans == nullptr || count == 0) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        std::vector<CallerDeviceBuffers::Span> views(count);
+        for (uint32_t i = 0; i < count; ++i)
+            views[i] = {spans[i].addr, spans[i].bytes};
+        return static_cast<SimDeviceRunnerBase *>(ctx)->register_domain_buffer_owner(
+                   session, allocation, views.data(), views.size()
+               ) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->has_domain_buffer_owner(session, allocation) ? 1 : 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_session_release(session) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->begin_domain_buffer_release(session, allocation) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+    if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(
+                   session, allocation, confirmed != 0
+               ) ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1351,24 +1427,38 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
 }
 
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    int complete = 0;
+    const int rc = simpler_progress_run_observation(ctx, runtime, &complete);
+    if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    return complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+}
+
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete) {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
     try {
-        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_poll_run");
-        if (state == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
-        if (phase == NativeRunPhase::Prepared) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_progress_run_observation");
+        if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
+        if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (state->execution_retired || (phase == NativeRunPhase::Complete && state->launch_not_started_proven)) {
-            return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+            *complete = 1;
+            return 0;
         }
-        if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        if (state->poll_peer_cancel() != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int cancel_rc = state->poll_peer_cancel();
+        if (cancel_rc != 0) return cancel_rc;
         if (!state->physical_complete) {
             const int rc = state->runner->poll_execution(*state->active_execution);
+            if (rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return 0;
             if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
         }
-        return simpler_wait_run_completion(ctx, runtime) == 0 ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
-                                                                SIMPLER_NATIVE_RUN_POLL_ERROR;
+        const int rc = simpler_wait_run_completion(ctx, runtime);
+        if (rc != 0) return rc;
+        *complete = 1;
+        return 0;
     } catch (...) {
-        return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 
@@ -1627,7 +1717,7 @@ int simpler_run(
 // exists only onboard. So depth-2 pipelining is unreachable here rather than
 // switched off, and every overlap-dependent path in the shared runner base is
 // dead code when built for sim.
-int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return 0; }
+int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 
 // Same reason, one step further on: with no second launched run reachable here,
 // there is never a predecessor to order anything behind. The entry exists so the

@@ -155,6 +155,7 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
     configure_logging("error")
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=st_platform,
         runtime=RUNTIME,
         device_ids=[int(d) for d in st_device_ids[:2]],
@@ -169,7 +170,7 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
         worker.init()
         outputs = [worker.create_buffer(64) for _ in range(2)]
         for output in outputs:
-            output.shm.buf[:] = bytes([0x55]) * 64
+            output.shm.buf[: output.nbytes] = bytes([0x55]) * output.nbytes
 
         def run(orch, _args, config):
             with orch.allocate_domain(

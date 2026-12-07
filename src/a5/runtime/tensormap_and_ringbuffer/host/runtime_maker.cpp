@@ -116,7 +116,7 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
+extern "C" int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_CONCURRENT; }
 
 extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     runtime->dev.ccu_workspace_addr = address;
@@ -743,8 +743,8 @@ static simpler::dfx::scope_stats_runs::Capacities scope_stats_capacities(const R
     return caps;
 }
 
-// The cache owns a host template, not proof that an earlier graph executed.
-// Every run snapshots its image before the backing can be reused or invalidated.
+// The platform owns initialization and backing-lifetime proofs. It may reuse
+// an initialized image or retain a snapshot for ordered publication.
 static int stage_runtime_image(const HostApi *api, void *target, const void *source, size_t bytes) {
     const HostMetadataRegion region{target, source, bytes};
     const int rc = api->stage_launch_metadata(&region, 1);
@@ -804,8 +804,8 @@ static void store_prebuilt_runtime_image(
     );
 }
 
-// The image is arg-independent. A run snapshots it for ordered launch; explicit
-// prewarm publishes immediately. Cache callbacks are best-effort, so the current
+// The image is arg-independent. The platform stages or initializes it for a run;
+// explicit prewarm publishes immediately. Cache callbacks are best-effort, so the current
 // bind receives fresh addresses and layout without requiring a cache round-trip.
 static int build_and_cache_prebuilt_arena(
     const HostApi *api, const ArenaSizingConfig &sizing, StaticArenaPtrs *out_ptrs = nullptr,

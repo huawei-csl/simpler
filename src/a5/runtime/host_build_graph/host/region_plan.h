@@ -51,7 +51,7 @@ struct PercounterLayout {
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
     uint64_t mix_task_count;
-    uint64_t mix_signal_ready_offset;
+    bool requires_mix_init;
     uint64_t graph_invocation_count;
     uint64_t graph_invocations_offset;
     uint64_t graph_prepare_offset;
@@ -87,12 +87,18 @@ struct HostBodyTask {
     bool has_predicate;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    bool observe_cache{false};
+    bool reads_parameter{false};
+    // Lowest internal Graph-heap byte offset accessed by this body task, or UINT64_MAX if none.
+    uint64_t min_internal_offset{UINT64_MAX};
+    CalendarArgumentPrefetch prefetch{};
 };
 
 struct HostGraphTemplate {
     std::vector<HostBodyTask> tasks;
     std::vector<int32_t> fanin_offsets;
     std::vector<int32_t> fanin_indices;
+    uint64_t required_heap{0};
     uint64_t sink_subtask_total{0};
     uint64_t executable_blocks{0};
     uint64_t mix_task_count{0};
@@ -102,6 +108,9 @@ struct HostGraphTemplate {
 struct GraphInvocationInput {
     int64_t shell_task_id;
     uint32_t template_index;
+    // Prefix of this Graph's internal heap [0, shared_output_observe_bytes) already used by
+    // an earlier Graph invocation sharing the same outer packed-output region in this run.
+    uint64_t shared_output_observe_bytes{0};
 };
 
 struct GraphPlanInput {
@@ -141,6 +150,7 @@ inline bool plan_layout(
     next.task_count = task_count;
     next.table_task_count = table_task_count;
     next.mix_task_count = mix_task_count;
+    next.requires_mix_init = mix_task_count != 0 || uses_cluster_input_share;
     next.graph_invocation_count = graph.invocation_count;
     next.graph_templates_bytes = graph.templates_bytes;
     next.async_completion_capacity = defer_rows;
@@ -157,8 +167,6 @@ inline bool plan_layout(
         !PERCOUNTER_RESERVE(table_task_count, uint64_t, sinks_offset) ||
         !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
-        ((mix_task_count != 0 || uses_cluster_input_share) &&
-         !PERCOUNTER_RESERVE(SCHEDULER_CLUSTER_CAPACITY, uint64_t, mix_signal_ready_offset)) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
           !PERCOUNTER_RESERVE(1, PercounterGraphPrepare, graph_prepare_offset) ||
@@ -270,6 +278,8 @@ struct TaskInput {
     // Actual kernels; a dependency-only block uses no kernel but still targets AIV.
     uint32_t active_mask{0};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    // Invalidate scalar L1 data cache before running because this task accesses reused heap memory.
+    bool observe_cache{false};
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
@@ -399,7 +409,7 @@ inline bool build_tables(
     control->counters_offset = layout.counters_offset;
     control->sdma_guards_offset = layout.sdma_guards_offset;
     control->mix_task_count = layout.mix_task_count;
-    control->mix_signal_ready_offset = layout.mix_signal_ready_offset;
+    control->requires_mix_init = layout.requires_mix_init;
     control->graph_invocation_count = layout.graph_invocation_count;
     control->graph_invocations_offset = layout.graph_invocations_offset;
     control->graph_prepare_offset = layout.graph_prepare_offset;
