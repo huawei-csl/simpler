@@ -252,7 +252,7 @@ def _case_runtime_capacity(cls, case, platform):
                 capacity.append((key, True))
             continue
         values = tuple(getattr(env, key))
-        if cls._st_runtime == "host_build_graph":
+        if cls._st_runtime in ("host_build_graph", "host_build_graph_aicpu"):
             if key == "ring_dep_pool" or (key == "ring_heap" and platform.startswith("wse")):
                 continue
             values = (values[0], 0, 0, 0)

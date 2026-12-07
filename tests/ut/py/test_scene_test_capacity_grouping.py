@@ -235,8 +235,9 @@ def test_cmo_request_separates_workers_from_default_sdma():
     assert groups == [{hbg: [default, off]}, {hbg: [cmo]}]
 
 
-def test_hbg_grouping_only_considers_consumed_capacities():
-    hbg = _cls("Hbg")
+@pytest.mark.parametrize("runtime", ["host_build_graph", "host_build_graph_aicpu"])
+def test_hbg_grouping_only_considers_consumed_capacities(runtime):
+    hbg = _cls("Hbg", runtime=runtime)
     first = _case("scalar", runtime_env={"ring_task_window": 128, "ring_heap": 1024})
     second = _case(
         "tail", runtime_env={"ring_task_window": [128, 0, 0, 0], "ring_heap": [1024, 2048, 0, 0], "ring_dep_pool": 4}
@@ -244,7 +245,8 @@ def test_hbg_grouping_only_considers_consumed_capacities():
     third = _case("heap", runtime_env={"ring_task_window": 128, "ring_heap": 2048})
     selected = {hbg: [first, second, third]}
     assert list(_selected_by_capacity(selected, "a5")) == [{hbg: [first, second]}, {hbg: [third]}]
-    assert list(_selected_by_capacity(selected, "wsesim")) == [selected]
+    if runtime == "host_build_graph":
+        assert list(_selected_by_capacity(selected, "wsesim")) == [selected]
 
 
 @pytest.mark.parametrize(

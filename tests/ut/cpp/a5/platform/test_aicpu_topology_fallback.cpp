@@ -22,6 +22,7 @@
 
 #include "aicpu_launch_state_cache.h"
 #include "aicpu_topology_probe.h"
+#include "common/aicpu_die_map.h"
 #include "common/platform_config.h"
 #include "runtime_status/error_codes.h"
 
@@ -897,6 +898,37 @@ TEST(A5AicpuLaunchStateCache, ColdProbeVsClearGenerationGuardPreventsStaleRepopu
         EXPECT_EQ(topo.soc_name, expected_topology.soc_name);
         EXPECT_FALSE(cache.has_cached_topology());
     }
+}
+
+TEST(A5AicpuTopologySelection, OptimizedHbgFallbackPinsOnlyTheMatchingDtSignature) {
+    simpler::a5::AicpuDeviceOccupancy occupancy{};
+    occupancy.occupy = 0xfe;
+    occupancy.occupy_valid = true;
+    const simpler::a5::detail::CpuTopologyData raw{};
+    AicpuTopology topology;
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology));
+    EXPECT_EQ(topology.source, AicpuTopologySource::kOccupyFallback);
+    EXPECT_TRUE(topology.pinned_allowed_cpus.empty());
+    EXPECT_EQ(topology.cpu_die_map, simpler::a5::kUnknownAicpuDieMap);
+
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology, true));
+    ASSERT_EQ(topology.source, AicpuTopologySource::kJsonFallback);
+    AicpuLaunchPlan plan;
+    std::string error;
+    ASSERT_TRUE(build_aicpu_launch_plan(topology, plan, error)) << error;
+    EXPECT_EQ(plan.allowed_cpus, (std::vector<int32_t>{2, 3, 4, 5}));
+    EXPECT_EQ(plan.effective_active_count, 4);
+    EXPECT_EQ(plan.launch_count, 7);
+    const uint32_t map = topology.cpu_die_map;
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 0), -1);
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 2), 0);
+    EXPECT_EQ(simpler::a5::aicpu_die_from_map(map, 5), 1);
+
+    occupancy.occupy = 0x3e;
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950DT_9592", false, raw, topology, true));
+    EXPECT_EQ(topology.source, AicpuTopologySource::kOccupyFallback);
+    ASSERT_TRUE(simpler::a5::detail::build_aicpu_topology(occupancy, "Ascend950PR_9579", false, raw, topology, true));
+    EXPECT_TRUE(topology.pinned_allowed_cpus.empty());
 }
 
 }  // namespace

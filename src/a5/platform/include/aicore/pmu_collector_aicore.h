@@ -32,6 +32,7 @@
 #pragma once
 
 #include "aicore/aicore.h"
+#include "aicore/aicore_profiling_state.h"
 #include "common/platform_config.h"
 #include "common/pmu_profiling.h"
 
@@ -130,4 +131,10 @@ pmu_aicore_record_task(__gm__ PmuAicoreRing *ring, uint64_t reg_base, uint32_t t
     // Flush cache to make data visible to AICPU.
     dcci(slot, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
+}
+
+// The scheduler reads this task's staging slot as soon as it observes FIN.
+__aicore__ __attribute__((always_inline)) static inline void pmu_aicore_finish_task(uint32_t task_id) {
+    pmu_aicore_end();
+    pmu_aicore_record_task(get_aicore_pmu_ring(), get_aicore_pmu_reg_base(), task_id);
 }

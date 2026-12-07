@@ -49,7 +49,7 @@ from typing import Any
 from simpler_setup.tools import containment
 from simpler_setup.tools._runtime_dispatch import (
     CALENDAR_MODEL,
-    HBG_RUNTIME,
+    HBG_RUNTIMES,
     WorkerLaneContext,
     execution_sequence,
     get,
@@ -1458,7 +1458,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         out["scheduler_model"] = scheduler_model
     if scheduler_task_producer is not None:
         out["scheduler_task_producer"] = scheduler_task_producer
-    if scheduler_records and runtime_name == HBG_RUNTIME:
+    if scheduler_records and runtime_name in HBG_RUNTIMES:
         from importlib import import_module  # noqa: PLC0415
 
         scalar_profile = import_module(f"{runtime.__name__}.scalar_profile")
@@ -1470,7 +1470,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             sequence=sequence,
         )
         idle_by_worker = defaultdict(list)
-        if runtime_name == HBG_RUNTIME and level == 3 and not calendar_capture:
+        if runtime_name in HBG_RUNTIMES and level == 3 and not calendar_capture:
             for records, stream in zip(sched_phases_raw, scheduler_stream_metadata):
                 if stream["producer"] == "aicore":
                     for record in records:
@@ -1478,7 +1478,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
                             key = stream["worker_id"]
                             idle_by_worker[key].append((record["start_cycles"], record["end_cycles"]))
         for profile in profiles:
-            if runtime_name == HBG_RUNTIME and level == 3 and not calendar_capture:
+            if runtime_name in HBG_RUNTIMES and level == 3 and not calendar_capture:
                 scalar_profile.apply_l3_detail_policy(profile)
             profile["clock_freq_hz"] = clock_freq_hz
             if idle_by_worker and profile.get("complete"):
@@ -2669,7 +2669,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         task.get("dispatch_time_us", 0) >= 0 and task.get("finish_time_us", 0) > 0 for task in tasks
     )
     worker_scheduler_details = (
-        runtime_name == HBG_RUNTIME and scheduler_task_producer == "aicore" and chip_swimlane_level in (3, 4)
+        runtime_name in HBG_RUNTIMES and scheduler_task_producer == "aicore" and chip_swimlane_level in (3, 4)
     )
     show_scheduler_view = has_scheduler_task_data and not worker_scheduler_details and not calendar_capture
 
@@ -2750,7 +2750,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             for succ in succs:
                 fanin_map[succ].append(pred)
 
-    l2_dependencies = chip_swimlane_level == 2 and runtime_name == HBG_RUNTIME
+    l2_dependencies = chip_swimlane_level == 2 and runtime_name in HBG_RUNTIMES
     source_hints = (
         {
             consumer: ", ".join(f"{task_display(pred)} ({', '.join(sorted(kinds))})" for pred, kinds in sources.items())
@@ -2845,7 +2845,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         tdisp = task_display(task["task_id"])
         task_name = _task_display_name(func_id, func_id_to_name, tdisp, spmd=task["task_id"] in spmd_task_ids)
 
-        if scalar_profiles and runtime_name == HBG_RUNTIME and task.get("reg_task_id") is not None:
+        if scalar_profiles and runtime_name in HBG_RUNTIMES and task.get("reg_task_id") is not None:
             key = (task["execution_sequence"], task["core_id"], task["reg_task_id"])
             block = task.get("block_idx")
             hbg_kernel_labels[key] = task_name if block is None else f"{task_name} [b{block}]"
@@ -3106,7 +3106,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             if is_aicore_scheduler:
                 display_id = worker_id if worker_id is not None else scheduler_id
                 lane_name = f"Scheduler_{display_id}"
-            elif runtime_name == HBG_RUNTIME:
+            elif runtime_name in HBG_RUNTIMES:
                 label = scheduler_role_label(thread_records, assigned_thread_indices, thread_idx, nested_resolve_ids)
                 if label:
                     lane_name += " / " + label
@@ -3163,7 +3163,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
             for record in thread_records:
                 raw_phase = record.get("phase", "unknown")
-                if runtime_name == HBG_RUNTIME and not calendar_capture and raw_phase == "graph_prepare":
+                if runtime_name in HBG_RUNTIMES and not calendar_capture and raw_phase == "graph_prepare":
                     continue
                 phase = runtime.canonical_sched_phase(raw_phase)
                 if phase not in sched_lane_phases:
@@ -3348,7 +3348,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 kernel_labels=hbg_kernel_labels,
             )
         )
-        if runtime_name == HBG_RUNTIME and chip_swimlane_level == 3 and not calendar_capture:
+        if runtime_name in HBG_RUNTIMES and chip_swimlane_level == 3 and not calendar_capture:
             from simpler_setup.tools.hbg.kernel_gaps import kernel_gap_events  # noqa: PLC0415
 
             events.extend(kernel_gap_events(scalar_profiles, scheduler_streams, tasks, fanin_map))
@@ -4081,7 +4081,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         if verbose:
             print(f"  Overhead Analysis: {sum(1 for e in oh if e.get('ph') == 'C')} counter points (8 tracks)")
 
-    if chip_swimlane_level == 2 and runtime_name == HBG_RUNTIME:
+    if chip_swimlane_level == 2 and runtime_name in HBG_RUNTIMES:
         color_tasks = spmd_task_ids | {t["task_id"] for t in tasks if (t.get("block_num") or 0) > 1}
         if calendar_task_events:
             color_tasks.update(
@@ -4089,7 +4089,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
         _group_l2_spmd_kernels(events, color_tasks, task_display)
 
-    if graph_instances and chip_swimlane_level in (1, 2) and runtime_name == HBG_RUNTIME:
+    if graph_instances and chip_swimlane_level in (1, 2) and runtime_name in HBG_RUNTIMES:
         from .hbg.graph_colors import apply_graph_colors  # noqa: PLC0415
 
         apply_graph_colors(
@@ -4127,7 +4127,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         }
     if metadata:
         trace["metadata"] = metadata
-    if runtime_name == HBG_RUNTIME and not calendar_capture:
+    if runtime_name in HBG_RUNTIMES and not calendar_capture:
         integrate_graph_scheduler(
             trace,
             scheduler_phases,
@@ -4136,7 +4136,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             worker_tid_for_task=lambda task: core_to_tid[task["core_id"]],
             scheduler_streams=scheduler_streams,
         )
-    if runtime_name == HBG_RUNTIME and host_context is not None:
+    if runtime_name in HBG_RUNTIMES and host_context is not None:
         metadata["host_orch"] = dict(
             host_context.get("native_invocations") or {}, passes=host_context.get("passes", [])
         )
@@ -4528,7 +4528,7 @@ def capture_dependencies(records_path, companion_dir=None):
 
 
 def _optional_host_context(companion_dir, runtime_name):
-    if runtime_name != HBG_RUNTIME:
+    if runtime_name not in HBG_RUNTIMES:
         return None
     try:
         return capture_context(companion_dir)

@@ -67,3 +67,6 @@ __aicore__ __attribute__((always_inline)) static inline void pmu_aicore_end() {
     write_reg(RegId::CTRL, read_reg(RegId::CTRL) & ~PMU_AICORE_CTRL_ENABLE_BIT);
     pipe_barrier(PIPE_ALL);
 }
+
+// The scheduler reads the frozen counters on the AICPU after FIN.
+__aicore__ __attribute__((always_inline)) static inline void pmu_aicore_finish_task(uint32_t) { pmu_aicore_end(); }

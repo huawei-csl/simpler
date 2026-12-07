@@ -17,6 +17,7 @@
 #include <driver/ascend_hal_base.h>
 
 #include "common/unified_log.h"
+#include "common/aicpu_die_map.h"
 #include "common/kernel_args.h"
 #include "common/core_swimlane_profiling.h"
 #include "common/platform_config.h"
@@ -109,15 +110,27 @@ static void bind_platform_task(KernelArgs *k_args) {
 }
 
 template <class Descriptor>
-static bool valid_launch_image(const Descriptor &desc, const RuntimeLaunchView &view) {
+static void
+configure_launch_image(const Descriptor &desc, const RuntimeLaunchView &view, NativeInvocationEntry &invocation) {
     if constexpr (sizeof(Descriptor) == RUNTIME_LAUNCH_DESCRIPTOR_BYTES) {
-        if (desc.host_total_tasks > 0)
-            return valid_calendar_launch_image(
-                view.execution_image(), view.execution_image_bytes(), desc.gm_sm_ptr_, desc.sm_image_bytes,
-                cache_invalidate_range
-            );
+        if (desc.host_total_tasks > 0 &&
+            !valid_hbg_launch_image(
+                view.execution_image(), view.execution_image_bytes(), desc, cache_invalidate_range
+            )) {
+            invocation.preflight_status = -1;
+            return;
+        }
+        if (desc.prebuilt_arena_base_ != nullptr) {
+            // AICPU schedulers read the immutable task and argument pools from the launch image.
+            invocation.restore_execution_image = [](const void *image, size_t bytes) {
+                return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
+            };
+        } else {
+            invocation.restore_execution_image = [](const void *image, size_t bytes) {
+                return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
+            };
+        }
     }
-    return true;
 }
 
 static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntryArgs &entry_args) {
@@ -133,6 +146,12 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     if (runtime == nullptr) {
         LOG_ERROR("%s", "Invalid runtime_args: null pointer");
         return -1;
+    }
+
+    if (k_args->aicpu_cpu_die_map != simpler::a5::kUnknownAicpuDieMap) {
+        const int32_t die =
+            simpler::a5::aicpu_die_from_map(k_args->aicpu_cpu_die_map, platform_aicpu_affinity_thread_cpu());
+        if (!platform_aicpu_affinity_set_thread_die(die)) return -1;
     }
 
     // Publish the phase-buffer base so the finer preamble/so_load/graph_build/
@@ -194,17 +213,16 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         aicpu_reset_execution_entry,
         aicpu_finish_native_invocation,
         runtime_view.execution_image(),
-        [](const void *image, size_t bytes) {
-            return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
-        },
+        nullptr,
         runtime_view.execution_image_bytes(),
-        rejected_payload || !valid_launch_image(runtime->dev, runtime_view) ? -1 : 0,
+        rejected_payload ? -1 : 0,
         args->dfx_execution_control,
         args->dfx_recording_key,
         args->dfx_enabled_features,
         configure_dfx_execution_aicpu,
         aicpu_finish_dfx_execution
     };
+    if (!rejected_payload) configure_launch_image(runtime->dev, runtime_view, invocation);
     CoreSwimlaneEntry core_swimlane{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,

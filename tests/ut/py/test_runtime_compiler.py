@@ -27,7 +27,8 @@ class _StubToolchain(Toolchain):
 
 
 @pytest.mark.parametrize("trigger_present", [False, True])
-def test_a5_host_export_requires_ccu_trigger(tmp_path, monkeypatch, trigger_present):
+@pytest.mark.parametrize("runtime", ["host_build_graph", "host_build_graph_aicpu"])
+def test_a5_host_export_requires_ccu_trigger(tmp_path, monkeypatch, trigger_present, runtime):
     from simpler_setup import runtime_compiler  # noqa: PLC0415
 
     compiler = runtime_compiler.RuntimeCompiler.__new__(runtime_compiler.RuntimeCompiler)
@@ -37,6 +38,8 @@ def test_a5_host_export_requires_ccu_trigger(tmp_path, monkeypatch, trigger_pres
     binary = tmp_path / "libtest.so"
     binary.write_bytes(b"host")
     (tmp_path / "aicpu_cpu_topo_fallback.json").write_text("{}")
+    profile = tmp_path / "hbg_aicpu_cpu_topo_fallback.json"
+    profile.write_text("{}")
     trigger = tmp_path / "cache/host/ccu_event_trigger.o"
     trigger.parent.mkdir(parents=True)
     if trigger_present:
@@ -44,12 +47,23 @@ def test_a5_host_export_requires_ccu_trigger(tmp_path, monkeypatch, trigger_pres
     monkeypatch.setattr(compiler, "_run_compilation", lambda *args, **kwargs: binary)
     output = tmp_path / "published"
 
+    def compile_host():
+        compiler.compile(
+            "host",
+            [],
+            [],
+            build_dir=str(tmp_path / "cache"),
+            output_dir=output,
+            cmake_defines={"SIMPLER_RUNTIME_NAME": runtime},
+        )
+
     if not trigger_present:
         with pytest.raises(FileNotFoundError):
-            compiler.compile("host", [], [], build_dir=str(tmp_path / "cache"), output_dir=output)
+            compile_host()
         return
 
-    compiler.compile("host", [], [], build_dir=str(tmp_path / "cache"), output_dir=output)
+    compile_host()
+    assert (output / profile.name).is_file() == (runtime == "host_build_graph_aicpu")
     assert (output / "ccu_event_trigger.o").read_bytes() == b"trigger"
     assert (output / "libtest.so").read_bytes() == b"host"
 

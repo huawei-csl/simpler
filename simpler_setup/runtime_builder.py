@@ -307,8 +307,10 @@ class RuntimeBuilder:
         cfg = build_config[target]
         include_dirs = [str((config_dir / p).resolve()) for p in cfg["include_dirs"]]
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
-        tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
-        if tmr_uses_pto or (
+        uses_pto_package = (self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer") or (
+            self._arch == "a5" and config_dir.name == "host_build_graph_aicpu"
+        )
+        if uses_pto_package or (
             self._arch == "a5"
             and config_dir.name == "host_build_graph"
             and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
@@ -317,7 +319,7 @@ class RuntimeBuilder:
 
             pto_root = Path(ensure_pto_isa_root())
             include_dirs.append(str(pto_root / "include"))
-            if tmr_uses_pto:
+            if uses_pto_package:
                 include_dirs.append(str(pto_root / "pkg_inc"))
         return include_dirs, source_dirs
 

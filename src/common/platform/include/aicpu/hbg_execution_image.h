@@ -78,22 +78,30 @@ int32_t restore_hbg_execution_image(const void *packet, size_t packet_bytes, Inv
     return view.finish(invalidate, flush);
 }
 
-// Check the direct Calendar image against the runtime descriptor before
-// writing the shared header. Empty submissions have no task reference.
-template <typename Invalidate>
-bool valid_calendar_launch_image(
-    const void *packet, size_t bytes, const void *working, uint64_t image_bytes, Invalidate invalidate
-) {
+// A direct Calendar image starts at the shared header. The full-arena
+// scheduler also copies its runtime context immediately before that header.
+// Both layouts reference the immutable task storage from the shared header.
+template <typename Descriptor, typename Invalidate>
+bool valid_hbg_launch_image(const void *packet, size_t bytes, const Descriptor &desc, Invalidate invalidate) {
+    const uint64_t sm = reinterpret_cast<uint64_t>(desc.gm_sm_ptr_);
+    uint64_t context_bytes = 0;
+    if (desc.prebuilt_arena_base_ != nullptr) {
+        const uint64_t arena = reinterpret_cast<uint64_t>(desc.prebuilt_arena_base_);
+        if (arena >= sm || desc.prebuilt_runtime_offset_ >= sm - arena) return false;
+        context_bytes = sm - arena - desc.prebuilt_runtime_offset_;
+    }
     HbgExecutionImageView view;
-    if (view.prepare(packet, bytes, invalidate) != 0 || view.source == nullptr || view.target != working ||
-        view.image.bytes != image_bytes || view.image.mutable_prefix_bytes != HBG_SNAPSHOT_HEADER_BYTES ||
-        view.image.reference_count != 1 || image_bytes <= HBG_SNAPSHOT_HEADER_BYTES)
+    if (view.prepare(packet, bytes, invalidate) != 0 || view.source == nullptr ||
+        view.image.working_address != sm - context_bytes || view.image.bytes < context_bytes ||
+        view.image.bytes - context_bytes != desc.sm_image_bytes ||
+        view.image.mutable_prefix_bytes != context_bytes + HBG_SNAPSHOT_HEADER_BYTES ||
+        view.image.reference_count != 1 || desc.sm_image_bytes <= HBG_SNAPSHOT_HEADER_BYTES)
         return false;
     HbgImageReference ref{};
-    invalidate(view.source + image_bytes, sizeof(ref));
-    std::memcpy(&ref, view.source + image_bytes, sizeof(ref));
-    return ref.image_offset == HBG_SNAPSHOT_HEADER_BYTES && ref.device_field_address >= view.image.working_address &&
-           ref.device_field_address - view.image.working_address <= HBG_SNAPSHOT_HEADER_BYTES - sizeof(uint64_t);
+    invalidate(view.source + view.image.bytes, sizeof(ref));
+    std::memcpy(&ref, view.source + view.image.bytes, sizeof(ref));
+    return ref.image_offset == view.image.mutable_prefix_bytes && ref.device_field_address >= sm &&
+           ref.device_field_address - sm <= HBG_SNAPSHOT_HEADER_BYTES - sizeof(uint64_t);
 }
 
 // Calendar readers maintain the immutable tail on their own cores. The AICPU

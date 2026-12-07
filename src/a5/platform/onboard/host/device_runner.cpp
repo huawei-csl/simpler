@@ -102,6 +102,8 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool publish_runtime_chip
 // DeviceRunner Implementation
 // =============================================================================
 
+static constexpr bool kHbgAicpu = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph_aicpu";
+
 DeviceRunner::~DeviceRunner() {
     calendar_faults_.stop();
     finalize();
@@ -342,7 +344,7 @@ int DeviceRunner::query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream
             simpler::a5::AicpuDeviceOccupancy occupancy;
             const int rc = query_aicpu_device_occupancy(occupancy, control_stream);
             if (rc != 0) return rc;
-            if (!simpler::a5::probe_aicpu_topology(static_cast<uint32_t>(device_id_), occupancy, topology))
+            if (!simpler::a5::probe_aicpu_topology(static_cast<uint32_t>(device_id_), occupancy, topology, kHbgAicpu))
                 return PTO_RUNTIME_ERR_INTERNAL;
             return 0;
         },
@@ -532,8 +534,8 @@ int DeviceRunner::prepare_execution(
     // a5-specific: probe the AICPU topology + compute ALLOWED_CPUS for the
     // filter-style gate (see src/common/platform/onboard/aicpu/
     // platform_aicpu_affinity.cpp::platform_aicpu_affinity_gate_filter).
-    // Convention: indices 0..active-2 are scheduler slots and the last slot
-    // is the orchestrator. The reachable pool must fit both roles.
+    // In the HBG AICPU runtime the last slot attaches the host-built arena
+    // and joins the other scheduler threads.
     {
         runtime.set_aicpu_allowed_cpu_count(0);
         const rtStream_t control_stream =
@@ -547,6 +549,7 @@ int DeviceRunner::prepare_execution(
         }
         const auto &topology = launch_state->topology;
         const auto &launch_plan = launch_state->plan;
+        execution->kernel_args.args.aicpu_cpu_die_map = topology.cpu_die_map;
         const auto &allowed = launch_plan.allowed_cpus;
         const int active_aicpu_num = launch_plan.effective_active_count;
         execution->launch_aicpu_num = active_aicpu_num;
@@ -569,7 +572,7 @@ int DeviceRunner::prepare_execution(
                 for (size_t i = 0; i < allowed.size(); ++i) {
                     if (i) dump += ", ";
                     dump += std::to_string(allowed[i]);
-                    if (i + 1 == allowed.size()) dump += "(orch)";
+                    if (!kHbgAicpu && i + 1 == allowed.size()) dump += "(orch)";
                 }
                 if (launch_plan.warn_cpu_topology_unavailable) {
                     LOG_WARN(

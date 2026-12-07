@@ -187,6 +187,35 @@ def test_exclude_level4_keeps_unlevelled_functions():
     assert [item.nodeid for item in items] == ["tests::plain"]
 
 
+@pytest.mark.parametrize("selected", [None, "host_build_graph", "host_build_graph_aicpu"])
+def test_optional_a5_scenes_follow_explicit_runtime_selection(selected):
+    class Calendar:
+        _st_level = SceneTestLevel.CHIP
+        _st_runtime = "host_build_graph"
+        CASES = [{"platforms": ["a5sim"]}]
+
+    class Aicpu(Calendar):
+        _st_runtime = "host_build_graph_aicpu"
+
+    items = [_FakeItem("tests::calendar", cls=Calendar), _FakeItem("tests::aicpu", cls=Aicpu)]
+    config = _FakeConfig(
+        platform="a5sim", level=None, **{"exclude-level": None, "runtime": selected, "enable-chip-swimlane": 0}
+    )
+    root_conftest.pytest_collection_modifyitems(None, config, items)
+    assert [item.cls for item in items] == [Aicpu if selected == Aicpu._st_runtime else Calendar]
+
+
+@pytest.mark.parametrize("selected", [None, "host_build_graph", "host_build_graph_aicpu"])
+def test_optional_a5_runtime_markers_follow_explicit_runtime_selection(selected):
+    items = [
+        _FakeItem(f"tests::{runtime}", markers=[_FakeMarker("runtime", runtime)])
+        for runtime in ("host_build_graph", "host_build_graph_aicpu")
+    ]
+    config = _FakeConfig(platform="a5sim", runtime=selected)
+    root_conftest.pytest_collection_modifyitems(None, config, items)
+    assert [item.nodeid for item in items] == [f"tests::{selected or 'host_build_graph'}"]
+
+
 def test_sorting_uses_function_level_metadata():
     @scene_level(SceneTestLevel.NODE)
     def host_fn():

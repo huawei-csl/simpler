@@ -529,7 +529,7 @@ _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
 # The other reserved word in this gap is a sticky child-to-parent signal.
 # An A5 chip that used Core Swimlane must close its HAL channels serially.
 _OFF_A5_CORE_SWIMLANE_USED = _OFF_SHUTDOWN - 8
-_A5_CORE_SWIMLANE_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
+_A5_CORE_SWIMLANE_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph", "host_build_graph_aicpu"}
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
 # rather than a state word because its fields only mean anything together.
@@ -11681,8 +11681,11 @@ class Worker:
                 if config.workspace_engines not in ((), ("sdma",)):
                     raise ValueError("Host-source domains on a2a3 support only the SDMA workspace")
                 return config
-            if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-                raise ValueError("A5 Host-source domains require tensormap_and_ringbuffer or host_build_graph")
+            if runtime not in ("tensormap_and_ringbuffer", "host_build_graph", "host_build_graph_aicpu"):
+                raise ValueError(
+                    "A5 Host-source domains require tensormap_and_ringbuffer, "
+                    "host_build_graph or host_build_graph_aicpu"
+                )
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
         if config.workspace_engines:
@@ -18643,7 +18646,9 @@ class Worker:
     def scheduler_runtime_mode(self) -> int:
         """L2 only: which device-side scheduler the most recent bind selected.
 
-        A5 ``host_build_graph`` publishes 5 for its AICore calendar.
+        A5 ``host_build_graph`` publishes 5 for its AICore calendar. The A5
+        ``host_build_graph_aicpu`` scheduler publishes 3 for recorded Graphs
+        and 4 for ordinary tasks.
         A zero value means this runtime has not published a scheduler mode.
         Pair it with `scheduler_mode_publish_count` to identify a fresh
         publication.

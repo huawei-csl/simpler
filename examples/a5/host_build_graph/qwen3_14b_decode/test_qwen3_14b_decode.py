@@ -41,5 +41,14 @@ def test_qwen3_14b_decode_host_build_graph(st_platform, st_device_ids, request):
     assert _driver().run(st_device_ids, st_platform, **standalone_pytest_options(request)) == 0
 
 
+@pytest.mark.manual
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime("host_build_graph_aicpu")
+@pytest.mark.device_count(1)
+def test_qwen3_14b_decode_host_build_graph_aicpu(st_platform, st_device_ids, request):
+    options = standalone_pytest_options(request)
+    assert _driver().run(st_device_ids, st_platform, runtime="host_build_graph_aicpu", **options) == 0
+
+
 if __name__ == "__main__":
     sys.exit(_driver().main())

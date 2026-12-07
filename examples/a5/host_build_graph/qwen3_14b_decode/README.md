@@ -29,3 +29,7 @@ valid fixture upload before the first round, and reuses the same addresses for
 every Graph replay. `--skip-golden` skips only torch computation and explicit
 D2H comparison. The thin pytest wrapper remains manual, so the case runs in the
 daily full scene-test sweep and is excluded from per-PR CI.
+
+Both the standalone driver and pytest use Calendar (`host_build_graph`) by default.
+Pass `--runtime host_build_graph_aicpu` to select the optimized AICPU runtime.
+The [A5 scheduler benchmark notes](../../../../src/a5/runtime/BENCHMARKS.md) cover validation and timing for both runtimes.

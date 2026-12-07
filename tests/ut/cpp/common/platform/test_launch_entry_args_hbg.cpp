@@ -897,6 +897,46 @@ struct ImageFixture {
     }
 };
 
+TEST(HbgLaunchImage, FullArenaContextPrecedesTheSharedHeaderAndImmutableStorage) {
+    ImageFixture image;
+    constexpr uint64_t offset = HBG_IMAGE_ALIGNMENT;
+    constexpr uint64_t context = HBG_IMAGE_ALIGNMENT;
+    constexpr uint64_t prefix = context + HBG_SNAPSHOT_HEADER_BYTES;
+    constexpr uint64_t bytes = prefix + HBG_IMAGE_ALIGNMENT;
+    constexpr uint64_t packet_bytes = sizeof(HbgExecutionImage) + bytes + sizeof(HbgImageReference);
+    alignas(64) std::array<unsigned char, offset + prefix> arena{};
+    auto *working = arena.data() + offset;
+    auto *sm = working + context;
+    DeviceRuntimeLaunchDesc desc{};
+    desc.prebuilt_arena_base_ = arena.data();
+    desc.prebuilt_runtime_offset_ = offset;
+    desc.gm_sm_ptr_ = sm;
+    desc.sm_image_bytes = bytes - context;
+    HbgExecutionImage binding{reinterpret_cast<uint64_t>(working), bytes, prefix, 1};
+    HbgImageReference reference{reinterpret_cast<uint64_t>(sm + sizeof(uint64_t)), prefix};
+    std::memcpy(image.header(), &binding, sizeof(binding));
+    std::memset(image.source(), 0x3c, bytes);
+    const auto noop = [](const void *, size_t) {};
+    auto valid = [&] {
+        std::memcpy(image.source() + bytes, &reference, sizeof(reference));
+        return valid_hbg_launch_image(image.header(), packet_bytes, desc, noop);
+    };
+    ASSERT_TRUE(valid());
+    ASSERT_EQ(restore_hbg_execution_image(image.header(), packet_bytes, noop, noop), 0);
+    EXPECT_EQ(std::memcmp(working, image.source(), context), 0);
+    uint64_t storage = 0;
+    std::memcpy(&storage, sm + sizeof(uint64_t), sizeof(storage));
+    EXPECT_EQ(storage, reinterpret_cast<uint64_t>(image.source() + prefix));
+    reference.device_field_address = reinterpret_cast<uint64_t>(working);
+    EXPECT_FALSE(valid());
+    reference.device_field_address = reinterpret_cast<uint64_t>(sm);
+    ++desc.prebuilt_runtime_offset_;
+    EXPECT_FALSE(valid());
+    desc.prebuilt_arena_base_ = nullptr;
+    desc.prebuilt_runtime_offset_ = 0;
+    EXPECT_FALSE(valid());
+}
+
 TEST(CalendarImage, RestoreMaintainsOnlyThePrefixAndReferencesReadByTheInitializer) {
     ImageFixture image;
     image.reset(0x3d);

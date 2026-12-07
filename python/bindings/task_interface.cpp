@@ -5214,13 +5214,11 @@ NB_MODULE(_task_interface, m) {
         )
         .def_prop_ro(
             "scheduler_runtime_mode", &ChipWorker::last_scheduler_runtime_mode,
-            "Which device-side scheduler the most recent bind selected, as a "
-            "SCHEDULER_RUNTIME_MODE_* value: 1 = resident pending, 2 = resident "
-            "ready, 3 = legacy (graph task present), 4 = legacy (unsupported task "
-            "shape). 0 means no selection was ever published -- which is the "
-            "value every runtime other than the a5 host_build_graph one reports, "
-            "because only it selects between schedulers. Latched by the runner: "
-            "the runtime's own copy is cleared when a run releases its bindings."
+            "Device scheduler selected by the most recent bind. A5 host_build_graph "
+            "reports 5 for Calendar. A5 host_build_graph_aicpu reports 3 for "
+            "recorded Graphs and 4 for ordinary tasks. Zero means no selection "
+            "has been published. The runner retains the mode after the run "
+            "releases its bindings."
         )
         .def_prop_ro(
             "scheduler_mode_publish_count", &ChipWorker::scheduler_mode_publish_count,

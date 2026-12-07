@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash DSpark K5 A5 HBG ST
 
-The fixed K5 workload exercises Calendar with the complete DeepSeek target
+The fixed K5 workload exercises Calendar or optimized AICPU with the complete DeepSeek target
 model, draft model and token acceptance on two A5 devices in one UB group.
 It uses EP2/DP2, LM head TP1, 12 active requests per rank and 8192 tokens of
 synthetic history KV per request. Each rank has 12 target experts and four
@@ -56,7 +56,13 @@ process and writes `st-ready.json` under `build/dsv41-hbg` or
 `DSV41_READY_DIR`. The replay checks the receipt and reads the callable
 with cache-only mode.
 
-## Pytest and Calendar analysis
+To prepare the same workload for optimized AICPU, build
+`host_build_graph_aicpu` for A5 and append `--runtime host_build_graph_aicpu`
+to both preparation commands. The AICPU test uses its own default readiness
+receipt. If setting `DSV41_READY_DIR` explicitly, use a separate directory for
+each runtime.
+
+## Pytest and timing analysis
 
 Use TaskQueue to reserve cards from one A5 UB group and run the A5
 architecture precheck inside the allocation. The L3 `SceneTestCase` selects
@@ -70,13 +76,15 @@ python -m pytest "$case_dir" --platform a5 --runtime host_build_graph \
     --manual only --device "${TASK_DEVICE:?}" --max-parallel 1 -p no:xdist -sv
 ```
 
-For an A/B timing run, add `--rounds N`. The replay stages the resident
+For the optimized AICPU arm, pass `--runtime host_build_graph_aicpu` to
+pytest. For an A/B timing run, add `--rounds N`. The replay stages the resident
 tensors once and restores the mutable host inputs before each dispatch.
 The common ST diagnostic policy disables capture for multi-round timing.
 Use the same physical cards, snapshot and toolchain for both builds. Run the
 report command below after releasing the cards. It writes `k5/timing.json`
-with per-rank HostWall, DeviceWall and AICoreWall samples in microseconds,
-plus the median over the slowest rank of each round. The raw samples allow
+with per-rank HostWall and DeviceWall samples in microseconds, plus the
+median over the slowest rank of each round. Calendar also reports AICoreWall.
+The report reads the runtime from the run receipt. The raw samples allow
 both sides of an A/B comparison to apply the same warmup exclusion.
 
 For Core Swimlane hardware capture, add `--enable-core-swimlane` and

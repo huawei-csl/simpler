@@ -14,6 +14,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from ._runtime_dispatch import HBG_RUNTIMES, TMR_RUNTIME
 from .host_correlation import correlate_host_steps
 from .host_execution import chip_execution_events
 from .host_flows import DISPATCH_FIELDS, add_host_flows, parent_task_key
@@ -286,9 +287,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", nargs="+", help="STRACE log files, per-process log directories or - for stdin")
     parser.add_argument("-o", "--output", type=Path, required=True, help="new Perfetto JSON file")
-    parser.add_argument(
-        "--runtime", choices=["host_build_graph", "tensormap_and_ringbuffer"], help="runtime for Host thread labels"
-    )
+    parser.add_argument("--runtime", choices=(*HBG_RUNTIMES, TMR_RUNTIME), help="runtime for Host thread labels")
     parser.add_argument("--run-id", type=int, action="append", default=[], help="native run to include, repeatable")
     parser.add_argument("--native-pid", type=int, help="select one chip worker when run IDs overlap")
     parser.add_argument(

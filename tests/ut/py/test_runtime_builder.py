@@ -37,6 +37,15 @@ class TestRuntimeBuilderDiscovery:
         runtimes = builder.list_runtimes()
         assert "host_build_graph" in runtimes
 
+    def test_a5_aicpu_hbg_is_selectable_only_on_a5_and_opt_in(self):
+        from simpler_setup.platform_info import default_build_runtimes, discover_runtimes  # noqa: PLC0415
+
+        runtime = "host_build_graph_aicpu"
+        assert runtime in discover_runtimes("a5")
+        assert runtime not in default_build_runtimes("a5")
+        assert "host_build_graph" in default_build_runtimes("a5")
+        assert all(runtime not in discover_runtimes(arch) for arch in ("a2a3", "a6", "wse"))
+
     def test_runtime_dir_resolves_to_project_root(self, default_test_platform, test_arch):
         """runtime_dir resolves to src/{arch}/runtime/ under the project root."""
         from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
@@ -1097,9 +1106,19 @@ class TestPlaceBinary:
         assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
 
 
-@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a5", "a5sim"])
+@pytest.mark.parametrize(
+    ("platform", "runtime"),
+    [
+        ("a2a3", "tensormap_and_ringbuffer"),
+        ("a2a3sim", "tensormap_and_ringbuffer"),
+        ("a5", "tensormap_and_ringbuffer"),
+        ("a5sim", "tensormap_and_ringbuffer"),
+        ("a5", "host_build_graph_aicpu"),
+        ("a5sim", "host_build_graph_aicpu"),
+    ],
+)
 @pytest.mark.parametrize("target", ["host", "aicpu", "aicore"])
-def test_tmr_targets_use_pinned_isa_headers(tmp_path, monkeypatch, platform, target):
+def test_runtime_targets_use_pinned_isa_headers(tmp_path, monkeypatch, platform, runtime, target):
     from simpler_setup import pto_isa  # noqa: PLC0415
     from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
@@ -1108,7 +1127,7 @@ def test_tmr_targets_use_pinned_isa_headers(tmp_path, monkeypatch, platform, tar
     builder = RuntimeBuilder.__new__(RuntimeBuilder)
     builder._arch = "a2a3" if platform.startswith("a2a3") else "a5"
     builder.platform = platform
-    config_dir = tmp_path / "tensormap_and_ringbuffer"
+    config_dir = tmp_path / runtime
     config = {target: {"include_dirs": ["runtime"], "source_dirs": [target]}}
     includes, sources = builder._resolve_target_dirs(config_dir, config, target)
     assert includes == [str(config_dir / "runtime"), str(pto_root / "include"), str(pto_root / "pkg_inc")]

@@ -133,10 +133,8 @@ struct KernelArgs {
     uint64_t pmu_run_terminal_bank{0};
     uint64_t dep_gen_run_terminal_bank{0};
     uint64_t scope_stats_run_terminal_bank{0};
-    // 32-bit tail: no interior padding, and no field here is offset-locked.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
-    // Keep the common 256-byte header span; runtime-specific information
-    // is carried only by DeviceRuntimeLaunchDesc.
+    uint32_t aicpu_cpu_die_map{0};      // Packed physical-die hints for the HBG AICPU scheduler.
     uint64_t core_swimlane_execution_control{0};  // Core Swimlane ring pool in GM.
     // Collector-owned routing key shared by every execution of one recording.
     uint64_t dfx_recording_key{0};
@@ -172,6 +170,7 @@ static_assert(
 static_assert(
     offsetof(KernelArgs, args_dump_run_terminal_bank) == 96, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
+static_assert(offsetof(KernelArgs, aicpu_cpu_die_map) == 132, "AICPU die map offset drift");
 static_assert(offsetof(KernelArgs, dfx_recording_key) == 144, "DFX recording key offset drift");
 static_assert(offsetof(KernelArgs, dfx_execution_control) == 152, "DFX execution control offset drift");
 static_assert(offsetof(KernelArgs, force_simt_anchor) == 164, "SIMT anchor offset drift");

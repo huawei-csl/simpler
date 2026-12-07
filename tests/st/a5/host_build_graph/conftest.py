@@ -17,13 +17,6 @@ import pytest
 _CALENDAR_MODE = 5
 
 
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers",
-        "scheduler_mode(kind): assert this test ran on the A5 HBG calendar",
-    )
-
-
 @pytest.fixture(autouse=True)
 def _assert_scheduler_mode(request, st_platform):
     marker = request.node.get_closest_marker("scheduler_mode")

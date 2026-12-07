@@ -35,6 +35,7 @@ CASE_DIR = Path(__file__).resolve().parent
 KERNEL_CONFIG = CASE_DIR / "kernel_config.json"
 PROGRAM = "k5"
 RUNTIME = "host_build_graph"
+AICPU_RUNTIME = "host_build_graph_aicpu"
 
 
 def _exports(path):
@@ -143,7 +144,7 @@ def _compile_incore(compiler, kernel, includes):
             raise ValueError(f"{kernel['source']}: {error}") from error
 
 
-def program_inputs(compiler, isa, config):
+def program_inputs(compiler, isa, config, *, runtime=RUNTIME):
     """Resolve kernel sources and search paths for compilation and read-only cache lookup."""
     cann = Path(compiler.ccec.ascend_home_path)
     spec = json.loads(config.read_text())
@@ -160,16 +161,16 @@ def program_inputs(compiler, isa, config):
                 else str(config.parent / path)
                 for path in unit["extra_include_dirs"]
             ]
-    defaults = _defaults(compiler, isa)
+    defaults = _defaults(compiler, isa, runtime)
     for kernel in spec["incores"]:
         kernel["include_dirs"] = (*defaults, *kernel.get("extra_include_dirs", ()))
-    dirs, units = compiler.get_orchestration_cache_inputs(RUNTIME)
+    dirs, units = compiler.get_orchestration_cache_inputs(runtime)
     inputs = [(path, dirs) for path in [spec["orchestration"]["source"], *units]]
     return spec, inputs
 
 
-def _defaults(compiler, isa):
-    base = compiler.project_root / "src/a5/runtime" / RUNTIME
+def _defaults(compiler, isa, runtime):
+    base = compiler.project_root / "src/a5/runtime" / runtime
     build = load_build_config(base / "build_config.py")
     return [
         str(isa / "include"),
@@ -181,10 +182,10 @@ def _defaults(compiler, isa):
     ]
 
 
-def compile_program(*, cache_only=False, config=KERNEL_CONFIG, program=PROGRAM):
+def compile_program(*, cache_only=False, config=KERNEL_CONFIG, program=PROGRAM, runtime=RUNTIME):
     compiler = KernelCompiler(platform="a5")
     isa = Path(ensure_pto_isa_root())
-    spec, inputs = program_inputs(compiler, isa, config)
+    spec, inputs = program_inputs(compiler, isa, config, runtime=runtime)
     orchestration = spec["orchestration"]
     kernels = spec["incores"]
     native_key = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -202,9 +203,10 @@ def compile_program(*, cache_only=False, config=KERNEL_CONFIG, program=PROGRAM):
     key = compile_artifact_key(
         {
             "program": program,
+            "runtime": runtime,
             "orchestration_entry": orchestration["function_name"],
             "orchestration_signature": orchestration["signature"],
-            "compiler": compiler.compile_cache_token(RUNTIME, ["aic", "aiv"]),
+            "compiler": compiler.compile_cache_token(runtime, ["aic", "aiv"]),
             "kernels": [(kernel["func_id"], kernel["signature"], key) for kernel, key in jobs],
         },
         inputs,
@@ -225,7 +227,7 @@ def compile_program(*, cache_only=False, config=KERNEL_CONFIG, program=PROGRAM):
             raise RuntimeError(f"Missing prepared A5 HBG callable for {program}")
         with ThreadPoolExecutor(max_workers=current_compile_workers()) as executor:
             children = executor.map(compile_kernel, jobs)
-            binary = compiler.compile_orchestration(RUNTIME, orchestration["source"])
+            binary = compiler.compile_orchestration(runtime, orchestration["source"])
             return ChipCallable.build(
                 signature=orchestration["signature"],
                 func_name=orchestration["function_name"],

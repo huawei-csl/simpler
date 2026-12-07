@@ -1534,6 +1534,9 @@ def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimla
         ("a5", "host_build_graph", 1, True),
         ("a5sim", "host_build_graph", 1, False),
         ("a5", "host_build_graph", 0, False),
+        ("a5", "host_build_graph_aicpu", 1, True),
+        ("a5sim", "host_build_graph_aicpu", 1, False),
+        ("a5", "host_build_graph_aicpu", 0, False),
         ("a5", "tensormap_and_ringbuffer", 0, False),
     ],
 )
