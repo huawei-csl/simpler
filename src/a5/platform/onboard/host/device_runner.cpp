@@ -52,6 +52,9 @@
 #include "host/run_boundary.h"
 #include "utils/fatal_shutdown_latch.h"
 
+// Only HBG publishes a per-run AICore calendar.
+extern "C" __attribute__((weak, visibility("hidden"))) int write_runtime_tracr_lanes(Runtime *, const char *);
+
 // dep_gen has two shapes, one per orchestration site, and each runtime provides
 // the strong symbols for the one it uses:
 //   - device orchestration (tensormap_and_ringbuffer): the AICPU writes a ring
@@ -480,12 +483,6 @@ int DeviceRunner::prepare_execution(
     // PMU ring tables — is built by `arm_collectors_for_run` at launch and
     // reaches the device through a refreshed KernelArgs copy.
 
-    rc = tracr_alloc_device_buffers(this, runtime);
-    if (rc != 0) {
-        LOG_ERROR("tracr_alloc_device_buffers failed rc=%d", rc);
-        return rc;
-    }
-
     // a5-specific: probe the AICPU topology + compute ALLOWED_CPUS for the
     // filter-style gate (see src/common/platform/onboard/aicpu/
     // platform_aicpu_affinity.cpp::platform_aicpu_affinity_gate_filter).
@@ -572,6 +569,12 @@ int DeviceRunner::prepare_execution(
         LOG_ERROR("validate_active_callable failed: %d", rc);
         return rc;
     }
+    rc = tracr_alloc_device_buffers(this, runtime);
+    if (rc != 0) {
+        LOG_ERROR("tracr_alloc_device_buffers failed rc=%d", rc);
+        return rc;
+    }
+
     SlotPersistentArgs &slot_args = slot_persistent_args(execution->pipeline_slot);
     rc = init_runtime_args_with_metadata(runtime, execution->kernel_args, slot_args);
     if (rc != 0) return rc;
@@ -827,7 +830,7 @@ int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
     const int wait_rc = poll_boundary_waits(prepared);
     if (wait_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return wait_rc;
     read_device_wall_ns(prepared.pipeline_slot);
-    const int tracr_rc = tracr_store_traces(this, *prepared.runtime);
+    const int tracr_rc = tracr_store_traces(this, *prepared.runtime, write_runtime_tracr_lanes);
     if (tracr_rc != 0) {
         LOG_ERROR("tracr_store_traces failed rc=%d", tracr_rc);
     }
@@ -930,11 +933,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         return DrainOutcome::device_error(discharge_rc, prepared.physical_complete);
     }
 
-    rc = tracr_store_traces(this, *prepared.runtime);
-    if (rc != 0) {
-        LOG_ERROR("tracr_store_traces failed rc=%d", rc);
-        return DrainOutcome::device_error(rc);
-    }
+    const int tracr_rc = tracr_store_traces(this, *prepared.runtime, write_runtime_tracr_lanes);
+    if (tracr_rc != 0) LOG_ERROR("tracr_store_traces failed rc=%d", tracr_rc);
 
     if (prepared.dfx.chip_swimlane_enabled() && prepared.kernel_args.runtime_args_published() &&
         !publish_runtime_chip_swimlane_extensions(prepared.runtime)) {
@@ -955,7 +955,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // by this run's own core count: the runner-wide one describes whichever run
     // launched last, which at depth two is not necessarily this one.
     print_handshake_results(prepared.kernel_args, prepared.num_aicore);
-    return DrainOutcome::device_complete(teardown_rc);
+    return DrainOutcome::device_complete(tracr_rc != 0 ? tracr_rc : teardown_rc);
 }
 
 void DeviceRunner::emit_device_dep_gen_graph(
@@ -1044,6 +1044,7 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
         prepared.kernel_args.abandon_after_device_failure();
         abandon_slot_persistent_args(slot_persistent_args(prepared.pipeline_slot));
     } else {
+        tracr_release_device_buffers(this, *prepared.runtime);
         prepared.kernel_args.release_run_view();
         slot_persistent_args(prepared.pipeline_slot).staged_launch_metadata.clear();
     }

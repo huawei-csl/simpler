@@ -43,6 +43,12 @@ namespace {
 
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
+#ifdef ENABLE_TRACR
+inline constexpr bool tracr_compiled = true;
+#else
+inline constexpr bool tracr_compiled = false;
+#endif
+
 /** How often a spinning lane looks at the lifecycle notification and the error word. */
 inline constexpr uint32_t PERCOUNTER_SPIN_CHECK_INTERVAL = 64;
 // The lifecycle word is shared by all lanes, including ones idle for the entire graph.
@@ -284,7 +290,8 @@ inline __aicore__ bool percounter_run_task(
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS) slot = cfg.task_timing_slots + timing_slot;
     }
     const uint64_t start_time =
-        timing_enabled || slot != nullptr || first_kernel || calendar_timing != nullptr ? get_sys_cnt_aicore() : 0;
+        tracr_compiled || timing_enabled || slot != nullptr || first_kernel || calendar_timing != nullptr ?
+            get_sys_cnt_aicore() : 0;
     if (first_kernel) cfg.work_window.start_cycle = start_time;
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
@@ -302,7 +309,7 @@ inline __aicore__ bool percounter_run_task(
     }
     const uint64_t end_time = get_sys_cnt_aicore();
     cfg.work_window.end_cycle = end_time;
-    const bool continue_execution = on_return(end_time);
+    const bool continue_execution = on_return(start_time, end_time);
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;

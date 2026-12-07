@@ -980,6 +980,16 @@ inline __aicore__ bool percounter_calendar_execute_range(
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return false;
     }
+    __gm__ CalendarTracrInterval *tracr = nullptr;
+    if constexpr (tracr_compiled) {
+        tracr = const_cast<__gm__ CalendarTracrInterval *>(
+            percounter_calendar_table<CalendarTracrInterval>(image, bytes, range.tracr_offset, row_count)
+        );
+        if (tracr == nullptr || range.tracr_offset % alignof(CalendarTracrLine) != 0) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
+    }
     __gm__ CalendarPmuCell *pmu = nullptr;
     if (range.pmu_offset != 0) {
         pmu = const_cast<__gm__ CalendarPmuCell *>(
@@ -1130,6 +1140,10 @@ inline __aicore__ bool percounter_calendar_execute_range(
             );
         };
         if (skip_kernel) {
+            if constexpr (tracr_compiled) {
+                tracr[i].start = 0;
+                tracr[i].end = 0;
+            }
             if (measurement != nullptr) measurement->publication = CalendarPmuPublication::Skipped;
             percounter_memory_barrier();
             if (sample != nullptr) {
@@ -1141,12 +1155,16 @@ inline __aicore__ bool percounter_calendar_execute_range(
             if (has_predicate) call = percounter_prepare_kernel_call(cfg, *dispatch, block, blocks, entry);
             auto *touched = &cfg.ssbuf->contexts[cfg.cluster_lane].value.async_touched;
             bool async_touched = false;
-            const auto on_return = [&](uint64_t end_cycle) __aicore__ {
+            const auto on_return = [&](uint64_t start_cycle, uint64_t end_cycle) __aicore__ {
                 async_touched = percounter_ssbuf_load_field(touched) != 0;
                 if (!async_touched && !capture && measurement == nullptr && !sink) {
                     if (percounter_exit_signalled(cfg, end_cycle)) return false;
                     publish_completion();
                     credited = true;
+                }
+                if constexpr (tracr_compiled) {
+                    tracr[i].start = start_cycle;
+                    tracr[i].end = end_cycle;
                 }
                 return true;
             };
@@ -1251,9 +1269,15 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg) {
             return;
         worker_row_begin += ranges[i].row_count;
     }
-    if (sample_indices == nullptr && cfg.pmu_reg_base == 0) return;
+    if (!tracr_compiled && sample_indices == nullptr && cfg.pmu_reg_base == 0) return;
     // Diagnostic writes must reach GM before retirement, off the phase gates.
     for (uint32_t i = begin; i < end; ++i) {
+        if constexpr (tracr_compiled) {
+            auto *cells = const_cast<__gm__ uint8_t *>(image) + ranges[i].tracr_offset;
+            const uint64_t span = uint64_t{ranges[i].row_count} * sizeof(CalendarTracrInterval);
+            for (uint64_t offset = 0; offset < span; offset += sizeof(CalendarTracrLine))
+                dcci(cells + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
+        }
         const uint32_t sample_span = sample_indices == nullptr ? 0 : sample_indices[i];
         if (sample_span != 0) {
             auto *samples =

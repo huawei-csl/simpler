@@ -25,6 +25,8 @@
 // =============================================================================
 
 Runtime::Runtime() {
+    dev.tracr_data_addr_ = 0;
+    dev.tracr_data_sizes_addr_ = 0;
     // NOTE: host_api is initialized in InitRuntime() (host-only code)
     // because the CApi functions don't exist when compiled for device.
 

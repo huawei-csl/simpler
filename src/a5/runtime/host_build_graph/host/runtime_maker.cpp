@@ -433,6 +433,14 @@ static void release_run_tensor_leases(Runtime *runtime, const HostApi *api) {
     );
 }
 
+#ifdef ENABLE_TRACR
+extern "C" __attribute__((visibility("hidden"))) int write_runtime_tracr_lanes(Runtime *runtime, const char *dir) {
+    const auto publication = runtime->prepared_publication();
+    if (!publication || !publication->write_tracr_lanes) return 0;
+    return publication->write_tracr_lanes(dir, runtime->get_aicpu_thread_num());
+}
+#endif
+
 namespace {
 
 extern "C" bool publish_runtime_chip_swimlane_extensions(Runtime *runtime) noexcept {

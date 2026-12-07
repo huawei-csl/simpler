@@ -448,6 +448,7 @@ private:
             std::vector<MetadataRegion> prerequisites;
             std::vector<std::shared_ptr<const void>> resources;
             std::function<void(const struct HostApi &)> on_execution_complete;
+            std::function<int(const char *, int)> write_tracr_lanes;
         };
         RunImagePublication pending_publication_;
         std::shared_ptr<const RunImagePublication> prepared_publication_;
@@ -497,6 +498,9 @@ public:
     }
     void on_pending_execution_complete(std::function<void(const struct HostApi &)> callback) {
         host_.pending_publication_.on_execution_complete = std::move(callback);
+    }
+    void set_tracr_lane_writer(std::function<int(const char *, int)> writer) {
+        host_.pending_publication_.write_tracr_lanes = std::move(writer);
     }
     using RunImagePublication = HostOnlyState::RunImagePublication;
     void restore_pending_publication(RunImagePublication publication) {

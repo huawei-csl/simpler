@@ -211,3 +211,22 @@ Tasks tagged with `CoreTaskArgs::set_task_timing_slot` record kernel start and
 return with Chip Swimlane disabled. For each slot, the AICPU merges the earliest
 start and latest return across retired lanes. Tasks in Graph bodies contribute
 their own tags. Repeated tags produce one window on the device phase timeline.
+
+### TraCR on A5 hardware
+
+Build with `BUILD_TRACR=ON` and run the case normally. Each executing calendar
+lane contributes a slice on its `AICube_*` or `AIVector_*` channel, alongside
+the existing AICPU channels. This capture is independent of Chip Swimlane.
+Convert a round with `tracr_process ~/ascend/tracr_0 perfetto` and open the
+resulting `perfetto.json`.
+
+Each `Kernel_to_Output_Fence` slice starts at kernel entry and ends after the
+kernel's output fence. Its `extra_id` is the task ID in the bound calendar.
+Dependency waits precede the slice. Deferred logical completion can occur
+after it. Each invocation has its own timing slots, including invocations that
+share a calendar template. Skipped and control rows produce no slice.
+
+The lane writes two device-counter ticks per executed row into its own GM
+storage and flushes the cache lines at retirement. The host converts the
+intervals into TraCR markers after device completion. The calendar reserves
+16 bytes per row, rounded up to a whole cache line for each range.

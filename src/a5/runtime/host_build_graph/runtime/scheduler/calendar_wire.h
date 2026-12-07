@@ -71,6 +71,17 @@ static_assert(sizeof(CalendarRow) == 16);
 static_assert(sizeof(CalendarLocalJoin) == 16);
 static_assert(sizeof(CalendarTiming) == 128);
 
+// One complete kernel interval per row. A skipped row has both ticks zero.
+struct CalendarTracrInterval {
+    uint64_t start;
+    uint64_t end;
+};
+
+struct alignas(64) CalendarTracrLine {
+    CalendarTracrInterval intervals[4];
+};
+static_assert(sizeof(CalendarTracrInterval) == 16 && sizeof(CalendarTracrLine) == 64);
+
 enum class CalendarPmuPublication : uint32_t { Empty, Executed, Skipped };
 
 struct alignas(64) CalendarPmuCell {
@@ -109,6 +120,7 @@ struct alignas(32) CalendarRange {
     uint32_t graph_shell_id;
     uint32_t phase_row_offset;  // Rows on this worker before this range, within this phase.
     uint32_t pmu_offset;        // Optional, per invocation, one cell per packed row.
+    uint32_t tracr_offset{0};   // Optional lane-private array of CalendarTracrInterval.
 };
 
 enum : uint16_t {

@@ -1220,16 +1220,31 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     EXPECT_EQ(range(4).exit_wait_count, 1U);
     EXPECT_NE(range(2).exit_wait_offset, range(4).exit_wait_offset);
 
-    for (uint32_t i = 0; i < header.range_count; ++i)
+    EXPECT_EQ(image.tracr_bytes, 0U);
+    for (uint32_t i = 0; i < header.range_count; ++i) {
         EXPECT_EQ(range(i).pmu_offset, 0U);
+        EXPECT_EQ(range(i).tracr_offset, 0U);
+    }
 
     std::vector<SchedulerTaskMetadata> metadata(outer.size());
     metadata[0].kernel_ids[0] = 13;
-    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image, metadata.data()));
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image, metadata.data(), true, true));
     const auto pmu_header = image.load<CalendarRangeHeader>(0);
     const auto pmu_range = [&](uint32_t i) {
         return image.load<CalendarRange>(pmu_header.range_offset + i * sizeof(CalendarRange));
     };
+    ASSERT_NE(image.tracr_begin, 0U);
+    EXPECT_EQ(image.tracr_begin + image.tracr_bytes, image.bytes.size());
+    uint32_t next = image.tracr_begin;
+    for (uint32_t i = 0; i < pmu_header.range_count; ++i) {
+        const auto traced = pmu_range(i);
+        EXPECT_EQ(traced.tracr_offset, next);
+        EXPECT_EQ(traced.tracr_offset % alignof(CalendarTracrLine), 0U);
+        const auto bytes = traced.row_count * sizeof(CalendarTracrInterval);
+        next += ((bytes + sizeof(CalendarTracrLine) - 1) / sizeof(CalendarTracrLine)) * sizeof(CalendarTracrLine);
+    }
+    EXPECT_EQ(next, image.bytes.size());
+    EXPECT_NE(pmu_range(1).tracr_offset, pmu_range(3).tracr_offset);
     const auto first_pmu = pmu_range(1).pmu_offset;
     const auto second_pmu = pmu_range(3).pmu_offset;
     ASSERT_GT(first_pmu, 0U);

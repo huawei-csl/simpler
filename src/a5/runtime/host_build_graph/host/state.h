@@ -37,6 +37,7 @@
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
+#include "calendar_tracr.h"
 #include "graph_template.h"
 #include "region_plan.h"
 #include "profiling.h"
@@ -190,7 +191,12 @@ inline bool publish_calendar_state(
     const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
 ) {
     if (total_tasks < 0) return false;
-    const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
+    const bool onboard = std::strcmp(get_platform(), "a5") == 0;
+#ifdef ENABLE_TRACR
+    const bool capture_tracr = onboard;
+#else
+    constexpr bool capture_tracr = false;
+#endif
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
     for (int64_t id : inline_completed_task_ids)
@@ -405,7 +411,7 @@ inline bool publish_calendar_state(
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
+                api->pmu_enabled() ? task_metadata.data() : nullptr, onboard, capture_tracr
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return false;
@@ -558,6 +564,9 @@ inline bool publish_calendar_state(
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return false;
         }
+#ifdef ENABLE_TRACR
+        retain_calendar_tracr(*runtime, *api, calendar, device_base + calendar_offset);
+#endif
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
         std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());

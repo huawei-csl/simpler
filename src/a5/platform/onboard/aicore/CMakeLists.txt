@@ -70,6 +70,10 @@ set(AICORE_FLAGS
     ${CMAKE_CUSTOM_INCLUDE_DIR_FLAGS}"
 )
 separate_arguments(AICORE_FLAGS)
+include("${SIMPLER_CMAKE_DIR}/tracr.cmake")
+if(BUILD_TRACR)
+    list(APPEND AICORE_FLAGS "-DENABLE_TRACR")
+endif()
 
 # Step 1: Compile each source file to individual .o files for AIC and AIV
 set(ALL_AIC_OBJECTS "")

@@ -78,7 +78,8 @@ inline std::atomic<int> g_tracr_thread_counter{0};
     X(Running_Task_Single) \
     X(Running_Task_Pair)   \
     X(Resolving)           \
-    X(Release)
+    X(Release)             \
+    X(Kernel_to_Output_Fence)
 
 enum MarkerType {
 #define X(name) name,

@@ -73,6 +73,8 @@ struct RangeCalendarImage {
     };
 
     std::vector<std::byte> bytes;
+    uint32_t tracr_begin{0};
+    uint32_t tracr_bytes{0};
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
     std::vector<ExtraPatch> extras;
@@ -564,7 +566,7 @@ emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &ex
 inline bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
     uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
-    bool enable_peer_hints = true
+    bool enable_peer_hints = true, bool capture_tracr = false
 ) {
     using namespace range_calendar_detail;
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
@@ -807,7 +809,16 @@ inline bool build_range_calendar(
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         image.store(worker_offset + worker * sizeof(uint32_t), index);
-        for (const auto &record : ranges[worker]) {
+        for (auto &record : ranges[worker]) {
+            if (capture_tracr) {
+                // A lane writes and flushes whole private cache lines. Shared row templates have distinct
+                // interval storage for each Graph invocation.
+                constexpr size_t cells_per_line = sizeof(CalendarTracrLine) / sizeof(CalendarTracrInterval);
+                const size_t lines = (uint64_t{record.range.row_count} + cells_per_line - 1) / cells_per_line;
+                record.range.tracr_offset = image.allocate<CalendarTracrLine>(lines);
+                if (record.range.tracr_offset == 0) return false;
+                if (image.tracr_begin == 0) image.tracr_begin = record.range.tracr_offset;
+            }
             const auto offset = static_cast<uint32_t>(ranges_offset + index * sizeof(CalendarRange));
             image.store(offset, record.range);
             if (sampled) image.store(sample_indexes + index * sizeof(uint32_t), record.timing);
@@ -815,6 +826,7 @@ inline bool build_range_calendar(
             ++index;
         }
     }
+    if (image.tracr_begin != 0) image.tracr_bytes = static_cast<uint32_t>(image.bytes.size() - image.tracr_begin);
     image.store(worker_offset + workers * sizeof(uint32_t), index);
     image.store(
         0, CalendarRangeHeader{
