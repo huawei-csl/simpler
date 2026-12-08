@@ -175,6 +175,23 @@ bool detail::build_aicpu_topology(
         out_topology = {};
         return false;
     }
+    std::vector<int32_t> preferred;
+    if (hbg_aicpu_profile && out_topology.soc_name == "Ascend950PR_957b" && device_occupancy.occupy == 0xf8) {
+        preferred = {4, 5, 6, 7};
+    } else if (hbg_aicpu_profile && out_topology.soc_name == "Ascend950DT_9592" && device_occupancy.occupy == 0xfe) {
+        preferred = {2, 3, 6, 7};
+    }
+    if (!preferred.empty()) {
+        const bool all_available = std::all_of(preferred.begin(), preferred.end(), [&](int32_t id) {
+            return std::any_of(
+                out_topology.os_schedulable_cpus.begin(), out_topology.os_schedulable_cpus.end(),
+                [id](const auto &cpu) {
+                    return cpu.cpu_id == id;
+                }
+            );
+        });
+        if (all_available) out_topology.pinned_allowed_cpus = preferred;
+    }
     if (!occupy_only_fallback) {
         out_topology.surviving_cluster_ids = clusters_of(all_cpus);
         out_topology.scheduler_smt_enabled = has_schedulable_smt_pair(out_topology.os_schedulable_cpus);
