@@ -1499,24 +1499,23 @@ TEST_F(HbgBindLedgerTest, MultiTensorA5BindAndValidateCoalesceRetainedTempCopies
 
 TEST_F(HbgBindLedgerTest, A5CoalescedTransferSurvivesRetryAndSlotRetirement) { check_coalesced_transfer(true); }
 
-void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
-    if (std::strcmp(get_platform(), "a5sim") != 0) {
-        GTEST_SKIP() << "A5 HBG coalesced retained-temp transfer";
-    }
+struct TransferStagingStub {
+    std::vector<uint8_t> buf;
+    std::vector<uint8_t> inputs;
+    std::atomic<bool> checked_out{false};
+    int requests{0};
+    int acquires{0};
+    int releases{0};
+};
 
-    struct StagingStub {
-        std::vector<uint8_t> buf;
-        std::atomic<bool> checked_out{false};
-        int acquires{0};
-        int releases{0};
-    } staging_stub;
-
+HostApiOps transfer_staging_ops() {
     HostApiOps ops = fake_ops();
     ops.acquire_host_transfer_staging = [](void *ctx, uint32_t, size_t bytes, size_t alignment,
                                            void **host_out) -> int {
-        auto *s = static_cast<StagingStub *>(ctx);
+        auto *s = static_cast<TransferStagingStub *>(ctx);
         if (host_out != nullptr) *host_out = nullptr;
         if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
+        ++s->requests;
         if (s->checked_out.exchange(true, std::memory_order_acq_rel)) return -1;
         ++s->acquires;
         if (s->buf.size() < bytes) s->buf.assign(bytes, 0xAA);
@@ -1524,11 +1523,20 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
         return 0;
     };
     ops.release_host_transfer_staging = [](void *ctx, uint32_t) {
-        auto *s = static_cast<StagingStub *>(ctx);
+        auto *s = static_cast<TransferStagingStub *>(ctx);
         ++s->releases;
         s->checked_out.store(false, std::memory_order_release);
     };
+    return ops;
+}
 
+void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) {
+        GTEST_SKIP() << "A5 HBG coalesced retained-temp transfer";
+    }
+
+    TransferStagingStub staging_stub;
+    const HostApiOps ops = transfer_staging_ops();
     const HostApi saved_api = api_;
     const auto restore_api = RAIIScopeGuard([&] {
         api_ = saved_api;
@@ -1627,6 +1635,105 @@ void HbgBindLedgerTest::check_coalesced_transfer(bool retry) {
     EXPECT_EQ(in4, in4_orig);
     EXPECT_EQ(reused, std::vector<uint8_t>(out0.size(), 0x77));
 }
+
+class HbgAicpuStagingTest : public HbgBindLedgerTest,
+                            public ::testing::WithParamInterface<bool> {
+protected:
+    void SetUp() override {
+        HbgBindLedgerTest::SetUp();
+        if (std::strcmp(get_platform(), "a5sim") == 0) GTEST_SKIP() << "AICPU host argument layout";
+
+        HostApi::AcquireSplitStaging split = [](void *ctx, uint32_t slot, size_t in_size, size_t retained_size,
+                                                void **input, void **retained) {
+            auto &inputs = static_cast<TransferStagingStub *>(ctx)->inputs;
+            inputs.resize(in_size);
+            *input = inputs.data();
+            size_t capacity = 0;
+            return fake_acquire_retained_temp(ctx, slot, retained_size, retained, &capacity);
+        };
+        api_ = HostApi(&staging_, 0, RegionBanks{0, 0, 0}, &ops_, std::nullopt, GetParam() ? split : nullptr);
+    }
+
+    void check_mixed_uploads(bool staging_busy) {
+        staging_.checked_out = staging_busy;
+        const size_t sizes[] = {1200, 0, 23, 48, 1040, 127, 64};
+        const ArgDirection sig[] = {ArgDirection::IN,    ArgDirection::IN,    ArgDirection::IN, ArgDirection::OUT,
+                                    ArgDirection::INOUT, ArgDirection::INOUT, ArgDirection::IN};
+        ChipStorageTaskArgs args;
+        std::vector<uint8_t> host[std::size(sizes)];
+        for (size_t i = 0; i < std::size(host); ++i) {
+            host[i].assign(sizes[i], 0x11 + i);
+            args.add_tensor(host_tensor(host[i]));
+        }
+
+        Runtime rt;
+        init_runtime(rt);
+        auto cleanup = cleanup_runtime(rt);
+        ASSERT_EQ(bind(rt, args, sig, std::size(sig)), 0);
+        // Two input slices, two INOUT slices and one final input form three uploads.
+        EXPECT_EQ(fake_.copy_count, staging_busy ? 5 : 3);
+        EXPECT_EQ(staging_.requests, 2);
+        EXPECT_EQ(staging_.acquires, staging_busy ? 0 : 2);
+        EXPECT_EQ(staging_.releases, staging_.acquires);
+        EXPECT_EQ(staging_.checked_out.load(), staging_busy);
+
+        auto align = [](uintptr_t addr) {
+            return (addr + kAlign - 1) & ~(kAlign - 1);
+        };
+        uintptr_t input = align(reinterpret_cast<uintptr_t>(staging_.inputs.data()));
+        uintptr_t retained = align(reinterpret_cast<uintptr_t>(fake_.retained_addr));
+        const auto &bound = rt.get_orch_args();
+        ASSERT_EQ(bound.tensor_count(), std::size(host));
+        for (size_t i = 0; i < std::size(host); ++i) {
+            auto *dev = bound.tensor(i).data_as<uint8_t>();
+            if (host[i].empty()) {
+                EXPECT_EQ(dev, nullptr);
+                continue;
+            }
+            ASSERT_NE(dev, nullptr);
+            auto &cursor = GetParam() && sig[i] == ArgDirection::IN ? input : retained;
+            ASSERT_EQ(reinterpret_cast<uintptr_t>(dev), cursor) << "tensor " << i;
+            cursor += align(sizes[i]);
+            if (sig[i] != ArgDirection::OUT) EXPECT_EQ(std::memcmp(dev, host[i].data(), sizes[i]), 0);
+            std::memset(dev, 0x40 + i, sizes[i]);
+        }
+
+        ASSERT_EQ(copy_back_run_outputs_impl(&rt, &api_, 0, 1), 0);
+        EXPECT_EQ(fake_.copy_from_count, 3);
+        for (size_t i = 0; i < std::size(host); ++i) {
+            const uint8_t expected = (sig[i] == ArgDirection::IN ? 0x11 : 0x40) + i;
+            EXPECT_EQ(host[i], std::vector<uint8_t>(sizes[i], expected)) << "tensor " << i;
+        }
+    }
+
+    TransferStagingStub staging_;
+    const HostApiOps ops_ = transfer_staging_ops();
+};
+
+TEST_P(HbgAicpuStagingTest, GroupsAdjacentInputsWithoutMovingDeviceSlices) { check_mixed_uploads(false); }
+
+TEST_P(HbgAicpuStagingTest, BusyStagingPreservesPerTensorCopies) { check_mixed_uploads(true); }
+
+TEST_P(HbgAicpuStagingTest, FailedUploadReleasesStagingAndDiscardsOutputs) {
+    std::vector<uint8_t> first(65, 0x12), second(79, 0x23), output(128, 0x34);
+    ChipStorageTaskArgs args;
+    args.add_tensor(host_tensor(first));
+    args.add_tensor(host_tensor(second));
+    args.add_tensor(host_tensor(output));
+    const ArgDirection sig[] = {ArgDirection::IN, ArgDirection::IN, ArgDirection::OUT};
+    fake_.fail_copy_on = 1;
+    Runtime rt;
+    init_runtime(rt);
+    auto cleanup = cleanup_runtime(rt);
+    EXPECT_EQ(bind(rt, args, sig, std::size(sig)), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_FALSE(rt.has_pending_outputs());
+    EXPECT_EQ(fake_.copy_count, 1);
+    EXPECT_EQ(staging_.acquires, 1);
+    EXPECT_EQ(staging_.releases, 1);
+    EXPECT_FALSE(staging_.checked_out.load());
+}
+
+INSTANTIATE_TEST_SUITE_P(SplitStaging, HbgAicpuStagingTest, ::testing::Bool());
 
 TEST_F(HbgBindLedgerTest, PureDeviceA5BindSkipsRetainedTempSlotAndTransferPlan) {
     if (std::strcmp(get_platform(), "a5sim") != 0) {

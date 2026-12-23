@@ -44,6 +44,8 @@ exist; the subtotal does not measure them. The < 1 ms target for the complete
 control plane cannot be accepted from this subtotal alone.
 
 `args` scales with caller tensor bytes and is excluded from the subtotal.
+Its `h2d` attribute counts logical input tensors. A single upload can carry
+several tensors when the runtime groups copies through pinned staging.
 `host_view_close` stays excluded for historical mapped-view logs, although the
 current bind path has no device mappings to close. The `chip.run.bind` span
 includes `args` and other bind work and ends before `image_stage`. Use it to
@@ -480,6 +482,8 @@ and `heap_plan_us=` is the standalone planner duration measured outside the
 `host_orch` interval. On the `host-orch: heap_plan` timing line, `reused=`
 counts buffers sharing storage within the run. `placement_cache_hit=1` means
 the planner reapplied offsets from a previous bind to the current task image.
+The planner only caches placements for graphs with at least 128 heap buffers.
+A task with several outputs can contribute more than one buffer.
 If allocating the cache key or saving a new placement fails, the planner
 uses the current bind's computed offsets and leaves existing cached entries intact.
 `fallback=1` means the planner kept the raw layout.

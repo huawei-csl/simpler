@@ -108,6 +108,11 @@ runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
 Step 1 packs nonempty `HOST/H2D` tensors into 1024-byte-aligned slices.
+A2/A3 HBG and A5 `host_build_graph_aicpu` can upload adjacent input slices
+together through pinned host staging. Each group uses one buffer and one
+argument direction, preserving the per-buffer order and offsets. Pure
+outputs take a slice without an upload. Oversized inputs and calls without
+pinned staging use direct copies. A failed upload aborts the bind.
 A saved plan keeps the bound entry arguments across commit attempts.
 The successful attempt borrows the accepted descriptors until finalization.
 Output delivery pairs the bound address with the host destination at the

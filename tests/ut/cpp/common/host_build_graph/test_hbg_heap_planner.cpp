@@ -451,6 +451,38 @@ TEST_F(HbgHeapPlannerTest, ParallelTasksNeverAddDependenciesOrAlias) {
     EXPECT_EQ(addr(fourth), HEAP_VIRTUAL_BASE + 3 * kBufferBytes);
 }
 
+TEST_F(HbgHeapPlannerTest, PlacementCacheAdmissionCountsBuffersAcrossMultiOutputTasks) {
+    struct Case {
+        uint32_t tasks;
+        uint32_t extra_outputs;
+        bool cacheable;
+    };
+    const Case cases[] = {{126, 1, false}, {126, 2, true}, {210, 31, true}};
+    static uint64_t repeat_epoch = 0;
+    HeapPlanOptions options{};
+    options.max_host_bytes += 4096 + repeat_epoch++;
+    for (const auto &c : cases) {
+        SCOPED_TRACE(c.tasks + c.extra_outputs);
+        for (int bind = 0; bind < 2; ++bind) {
+            ASSERT_NO_FATAL_FAILURE(begin_graph(orch.sm_header));
+            auto first = produce();
+            auto second = produce({first.task_id()});
+            for (uint32_t i = 0; i < c.tasks - 2; ++i) {
+                CoreTaskArgs args;
+                args.add_output(output);
+                if (i < c.extra_outputs) args.add_output(output);
+                submit(args);
+            }
+            HeapPlanStats stats{};
+            ASSERT_TRUE(plan(stats, options));
+            EXPECT_EQ(stats.buffer_count, c.tasks + c.extra_outputs);
+            EXPECT_FALSE(stats.fell_back_to_raw);
+            EXPECT_EQ(stats.placement_cache_hit, bind == 1 && c.cacheable);
+            EXPECT_EQ(addr(first), addr(second));
+        }
+    }
+}
+
 TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget) {
     // The two producers can run concurrently. The sink can reuse only the one it waits for.
     struct Bind {
@@ -741,8 +773,7 @@ TEST_F(HbgHeapPlannerTest, InterleavedGraphPass1HandlesBoundariesPredicatesShare
         g0_args.set_dependencies(g0_deps, 1);
         auto g0 = submit(g0_args);
 
-        // Interleaved ordinary tasks, including a fanin variant for secondary LRU testing and
-        // >= 256 buffers so the placement is admitted to the cache.
+        // Interleaved ordinary tasks include a fanin variant for secondary LRU testing.
         const TaskId chosen = (dep_variant == 0) ? p0.task_id() : p1.task_id();
         auto mid_reuse = produce({chosen});
         CoreTaskArgs tail_consumer_args;

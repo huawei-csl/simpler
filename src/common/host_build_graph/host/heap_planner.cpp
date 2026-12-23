@@ -486,7 +486,7 @@ std::vector<uint64_t> build_flat_placement_key(
 ) {
     // Small graphs are cheap to pack. Bound each individual retained placement snapshot using
     // the exact same byte accounting as HeapPlacementCache::publish (kMaxEntryBytes = 4 MiB).
-    constexpr size_t min_buffers = 256;
+    constexpr size_t min_buffers = 128;
     constexpr size_t max_bytes = HeapPlacementCache::kMaxEntryBytes;
     constexpr size_t max_words = max_bytes / sizeof(uint64_t);
     const size_t ntasks = static_cast<size_t>(total_tasks);

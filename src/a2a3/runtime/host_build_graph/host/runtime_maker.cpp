@@ -87,6 +87,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
+#include "utils/retained_temp_transfer.h"
 #include "utils/temp_buffer_plan.h"
 #include "utils/program_tensor_args.h"
 #include "prepare_callable_common.h"
@@ -1316,6 +1317,41 @@ extern "C" int bind_callable_to_runtime_impl(
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;
+    // The transfer helper lays out direction bands before copying. Keep one
+    // band per group so each buffer retains its argument-order slice offsets.
+    namespace transfer = simpler::host_transfer;
+    std::vector<transfer::StagedTempArg> staged;
+    RetainedTempBump *active_buffer = nullptr;
+    size_t group_bytes = 0;
+    auto flush_staged = [&]() -> bool {
+        if (staged.empty()) return true;
+        int failed_index = -1;
+        bool bump_missed = false;
+        if (transfer::slice_and_copy_in_retained_temp_args(*active_buffer, api, staged, &failed_index, &bump_missed) !=
+            0) {
+            if (bump_missed && failed_index >= 0 && failed_index < tensor_count) {
+                LOG_ERROR(
+                    "Temporary buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", failed_index,
+                    static_cast<size_t>(orch_args->tensor(failed_index).nbytes()), active_buffer->next_offset(),
+                    active_buffer->capacity()
+                );
+            } else {
+                LOG_ERROR("Failed to copy tensor %d in to the device", failed_index);
+            }
+            return false;
+        }
+        for (const auto &arg : staged) {
+            auto &bound = device_args.tensor(arg.arg_index);
+            bound.buffer.addr = reinterpret_cast<uint64_t>(arg.dev_ptr);
+            always_assert(
+                bound.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window"
+            );
+            LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", arg.arg_index, arg.size, arg.dev_ptr);
+        }
+        staged.clear();
+        group_bytes = 0;
+        return true;
+    };
     for (int i = 0; i < tensor_count; i++) {
         ChipTensor t = orch_args->tensor(i);
 
@@ -1362,41 +1398,50 @@ extern "C" int bind_callable_to_runtime_impl(
 
         const bool read_only = is_read_only_staging_arg(signature, direction_count, i);
         auto &buffer = read_only && staging.execution_input_bytes != 0 ? execution_inputs : bump;
-        void *dev_ptr = buffer.acquire(size);
-        if (dev_ptr == nullptr) {
-            LOG_ERROR(
-                "Temporary buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
-                buffer.next_offset(), buffer.capacity()
-            );
-            return PTO_RUNTIME_ERR_INTERNAL;
+        const bool needs_copy_in = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
+        const bool needs_copy_back = !read_only;
+        const bool groupable =
+            needs_copy_in && api->has_host_transfer_staging() && size <= transfer::kCoalesceMaxTensorBytes;
+        if (!staged.empty() &&
+            (!groupable || active_buffer != &buffer || staged.front().needs_copy_back != needs_copy_back ||
+             RetainedTempBump::align_up(size) > transfer::kCoalesceMaxSpanBytes - group_bytes)) {
+            if (!flush_staged()) return PTO_RUNTIME_ERR_INTERNAL;
         }
-
-        // Pure write-only OUTPUT buffers are never read by the kernel and hold
-        // no meaningful host content, so they need no copy-in — the
-        // kernel defines what it writes and any unwritten bytes are undefined.
-        // IN / INOUT (read-before-write) are copied in H2D. The copy happens here
-        // rather than in copy_in_run_inputs_impl because the orchestrator below
-        // runs on the host and reads these tensors while it builds the graph;
-        // that function documents what makes the earlier copy sound.
-        bool is_pure_output = (signature != nullptr && i < sig_count && signature[i] == ArgDirection::OUT);
-        bool needs_copy_in = !is_pure_output;
         if (needs_copy_in) {
-            int rc = api->copy_to_device(dev_ptr, host_ptr, size);
-            if (rc != 0) {
-                LOG_ERROR("Failed to copy tensor %d in to the device", i);
-                return PTO_RUNTIME_ERR_INTERNAL;
-            }
             h2d_bytes += static_cast<uint64_t>(size);
             ++h2d_tensors;
         }
-        LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
 
         t.address_space = AddressSpace::DEVICE;
         t.transfer = TensorTransfer::NONE;
-        t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
-        always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
+        if (groupable) {
+            active_buffer = &buffer;
+            staged.push_back({i, host_ptr, nullptr, size, true, needs_copy_back});
+            group_bytes += RetainedTempBump::align_up(size);
+            // flush_staged fills these addresses before host orchestration.
+            t.buffer.addr = 0;
+        } else {
+            void *dev_ptr = buffer.acquire(size);
+            if (dev_ptr == nullptr) {
+                LOG_ERROR(
+                    "Temporary buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
+                    buffer.next_offset(), buffer.capacity()
+                );
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            if (needs_copy_in && api->copy_to_device(dev_ptr, host_ptr, size) != 0) {
+                LOG_ERROR("Failed to copy tensor %d in to the device", i);
+                return PTO_RUNTIME_ERR_INTERNAL;
+            }
+            LOG_DEBUG("  ChipTensor %d: %zu bytes at %p", i, size, dev_ptr);
+            t.buffer.addr = reinterpret_cast<uint64_t>(dev_ptr);
+            always_assert(
+                t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window"
+            );
+        }
         device_args.add_tensor(t);
     }
+    if (!flush_staged()) return PTO_RUNTIME_ERR_INTERNAL;
     for (int i = 0; i < scalar_count; i++) {
         device_args.add_scalar(orch_args->scalar(i));
     }
