@@ -21,7 +21,6 @@ Optional benchmark arguments forwarded to `tools/benchmark_rounds.sh`:
 ```text
 /benchmark
 /benchmark -d 4 -n 50
-/benchmark -d 4 -d 6
 /benchmark --serial-orch-sched
 ```
 
@@ -32,17 +31,11 @@ Extra arguments (`-n`, `-r`, `--serial-orch-sched`, etc.) are forwarded to
 
 The `-d` flag specifies NPU device IDs.
 
-**Hard rule: one benchmark process per device at any time.** Never run two benchmark processes on the same `-d` device concurrently — not two runtimes, not baseline + current, nothing. This prevents resource contention and ensures stable measurements.
-
-On a shared hardware host, the complete single or compare run must execute
-inside one `task-submit` allocation. Let that allocation own every device for
-the full sequence; do not submit one job per example or run the script bare.
-
-| `-d` count | Compare mode behavior |
-| ---------- | --------------------- |
-| One device (`-d 4`) | **Sequential**: baseline first, then current, both on the same device. Multiple runtimes also run serially on that device. |
-| Two devices (`-d 4 -d 6`) | **Parallel per-runtime**: for each runtime, baseline on first device and current on second device can run in parallel (different devices). Multiple runtimes still run serially — finish one runtime on both devices before starting the next. |
-| Zero (not specified) | Let `task-submit --device auto` allocate one device (see Step 2) |
+On shared hosts, follow [the submission rules](../../rules/running-onboard.md#required-before-submission).
+Run `task-submit --help` and `task-submit --skill` separately on each host.
+Use one allocation per invocation of one case, including that case's warmup
+and measured rounds. Compare the same case on the same physical device in
+separate allocations. Never run two benchmarks on one device concurrently.
 
 **Defaults** (when not specified): use `benchmark_rounds.sh` defaults (device 0, 100 rounds, a2a3, tensormap_and_ringbuffer).
 
@@ -70,245 +63,26 @@ stages. Label exploratory runs that change the workload or execution semantics
 and keep them separate from acceptance results. If only a phase was measured,
 limit the claim to that phase.
 
-## Step 1: Detect Mode
+## Preparation and execution
 
-```bash
-git fetch upstream main --quiet
-COMMITS_AHEAD=$(git rev-list HEAD --not upstream/main --count 2>/dev/null || echo "0")
-HAS_CHANGES=$(git status --porcelain)
+1. Fetch the target branch and identify the merge base. Record both revisions
+   and their PTO-ISA pins. For each revision use a separate checkout and
+   project-local venv. Build the binding and runtime with
+   `python -m pip install --no-build-isolation -e .` in each checkout.
+2. Use the architecture and runtime case list in `tools/benchmark_rounds.sh`.
+   Prepare each selected case and its inputs before acquiring a device. The
+   script loops over cases, so use its individual case command on shared hosts.
+3. Inspect `task-submit --list` and use the installed help to select a device
+   and timeouts. In each allocation activate the matching venv, confirm the
+   working directory and run the [architecture precheck](../onboard-arch-precheck/SKILL.md)
+   before the case. Use `$TASK_DEVICE` inside the job and isolate
+   `ASCEND_PROCESS_LOG_PATH` for that invocation.
+4. Submit each revision, runtime and case separately. Keep serial TMR and
+   profiling passes separate too. Save the log and exit status for each job.
+5. After device release, compare only complete, successful runs. Remove any
+   temporary worktree created for the comparison after collecting the logs.
 
-if [ "$COMMITS_AHEAD" -eq 0 ] && [ -z "$HAS_CHANGES" ]; then
-  MODE="single"
-else
-  MODE="compare"
-  MERGE_BASE=$(git merge-base upstream/main HEAD)
-fi
-```
-
-## Step 2: Device Isolation
-
-When `task-submit` is available, allocate the requested device IDs or use
-`--device auto`; run the architecture gate as the first command inside that
-allocation, then pass `$TASK_DEVICE` to every benchmark command. Hold one
-allocation for the whole baseline/current sequence. When `task-submit` is
-unavailable, follow
-`.claude/lib/onboard-detection.md` and clearly report that the fallback run is
-unlocked.
-
-Before submitting, inspect the queue:
-
-```bash
-task-submit --list
-```
-
-Remove each `-d` option from the forwarded `BENCH_ARGS` after collecting its
-value in `REQUESTED_DEVICES`. Build the allocation arguments once and reuse
-them for the single `task-submit` call:
-
-```bash
-case "${#REQUESTED_DEVICES[@]}" in
-  0) TASK_SUBMIT_DEVICE_ARGS=(--device auto --device-num 1) ;;
-  1) TASK_SUBMIT_DEVICE_ARGS=(--device "${REQUESTED_DEVICES[0]}") ;;
-  2) TASK_SUBMIT_DEVICE_ARGS=(--device "${REQUESTED_DEVICES[0]},${REQUESTED_DEVICES[1]}") ;;
-  *) echo "ERROR: benchmark accepts at most two -d devices"; exit 1 ;;
-esac
-```
-
-## Step 3: Confirm PTO-ISA Pin
-
-PTO-ISA is selected by the repo-root `pto_isa.pin`. Record the pin in the
-benchmark notes so baseline and current runs can be compared against the same
-source revision:
-
-```bash
-PTO_ISA_PIN=$(tr -d '[:space:]' < pto_isa.pin)
-```
-
-## Step 4: Prepare — Compute Absolute Paths
-
-The Bash tool resets its working directory to the project root on every call. Relative paths like `cd worktree && ...` are fragile and easy to forget. **Compute absolute paths once, then use them everywhere.**
-
-```bash
-PROJECT_ROOT="$(pwd)"                    # e.g. /home/user/simpler
-TIMESTAMP=$(date +%Y%m%d_%H%M%S)
-WORKTREE_ABS="${PROJECT_ROOT}/tmp/worktree_baseline_${TIMESTAMP}"
-PAYLOAD_SCRIPT="${PROJECT_ROOT}/tmp/benchmark_payload_${TIMESTAMP}.sh"
-mkdir -p "${PROJECT_ROOT}/tmp"
-```
-
-Store `PROJECT_ROOT` and `WORKTREE_ABS` as shell variables in every Bash call that needs them (the Bash tool does not persist variables across calls). Use this pattern:
-
-```bash
-# Correct — self-contained, uses absolute path
-WORKTREE_ABS="/home/user/simpler/tmp/worktree_baseline_20260331_102302"
-"${WORKTREE_ABS}/tools/benchmark_rounds.sh" -d 2 ...
-```
-
-**Do NOT use `cd` + relative `./tools/...`** — this is the #1 source of silent errors (running the wrong workspace).
-
-## Step 5: Run Benchmarks
-
-### Single Mode
-
-```bash
-task-submit --timeout 7200 --max-time 7200 "${TASK_SUBMIT_DEVICE_ARGS[@]}" \
-  --run "set -o pipefail && \
-    .claude/skills/onboard-arch-precheck/check.sh '$PLATFORM' && \
-    BENCH_DEVICE=\${TASK_DEVICE%%,*} && \
-    ./tools/benchmark_rounds.sh $BENCH_ARGS -d \$BENCH_DEVICE -r '$RUNTIME' \
-      2>&1 | tee 'tmp/benchmark_${TIMESTAMP}.txt'"
-```
-
-Use `--serial-orch-sched` to run each case once in the default overlapped mode
-and once with `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE=1`, then emit serial-vs-parallel
-Delta/Change tables.
-
-### Compare Mode
-
-Use a **git worktree** for the baseline so the current workspace is never disturbed.
-Prepare the worktree and venv before taking an NPU lock. Steps 5b and 5c below
-are the inner payload of one self-contained shell script; never execute either
-onboard command outside that script's single `task-submit` allocation. Embed
-the computed paths and selected platform/runtime as literal assignments at the
-top of the payload, then map the allocated devices and run the architecture
-check:
-
-```bash
-set -euo pipefail
-
-PROJECT_ROOT="/absolute/path/to/current"
-WORKTREE_ABS="/absolute/path/to/baseline"
-PLATFORM="a2a3"
-RUNTIME="tensormap_and_ringbuffer"
-TIMESTAMP="YYYYmmdd_HHMMSS"
-BENCH_ARGS=("-n" "100")  # all forwarded args except -d/--device and -r/--runtime
-IFS=',' read -r -a LOCKED_DEVICES <<< "$TASK_DEVICE"
-BASELINE_DEVICE="${LOCKED_DEVICES[0]}"
-CURRENT_DEVICE="${LOCKED_DEVICES[1]:-${LOCKED_DEVICES[0]}}"
-"$PROJECT_ROOT/.claude/skills/onboard-arch-precheck/check.sh" "$PLATFORM"
-```
-
-After composing the payload from the sequential or parallel block below,
-submit that script exactly once:
-
-```bash
-task-submit --timeout 7200 --max-time 7200 "${TASK_SUBMIT_DEVICE_ARGS[@]}" \
-  --run "bash '$PAYLOAD_SCRIPT'"
-```
-
-#### CRITICAL: Worktree needs its own build environment
-
-The worktree is a fresh checkout at merge-base — it has **no pre-built runtime binaries** and no compiled nanobind extension. Two things must be built:
-
-1. **Runtime `.so` binaries** (`build/lib/`) — loaded via ctypes by `bindings.py`
-2. **Nanobind `_task_interface` extension** — compiled C++ Python bindings
-
-Pure Python files under `simpler_setup/` (e.g. `scene_test.py`, `kernel_compiler.py`) are resolved via `sys.path` from the worktree when an editable install is active there, so they correctly come from the worktree. But `_task_interface.*.so` is installed into site-packages by `pip install -e .` and is **shared system-wide**. Without isolation, the worktree would use the main workspace's nanobind extension — which may have incompatible API changes.
-
-**Solution: always create a venv in the worktree** (~26s overhead). This builds both the nanobind extension AND runtime binaries, fully isolating the baseline.
-
-#### 5a. Create worktree, venv, and build
-
-Inline the **absolute** worktree path (copy-paste the value, do not rely on shell variables persisting):
-
-```bash
-# Create worktree
-git worktree add "$WORKTREE_ABS" "$MERGE_BASE" --quiet
-
-# Create venv with system site-packages (for torch, numpy, etc.)
-python3 -m venv "${WORKTREE_ABS}/.venv" --system-site-packages
-
-# Install into venv — builds nanobind extension + runtime binaries
-"${WORKTREE_ABS}/.venv/bin/pip" install -e "${WORKTREE_ABS}" -q 2>&1 | tail -3
-```
-
-This gives the worktree its own `_task_interface.*.so` in `.venv/lib/python3.*/site-packages/`, completely independent from the main workspace.
-
-#### 5b. Run baseline
-
-Activate the venv so `benchmark_rounds.sh` (which calls `python3`) picks up the worktree's nanobind extension and Python bindings:
-
-```bash
-# WORKTREE_ABS must be the literal absolute path.
-(
-  cd "$WORKTREE_ABS"
-  source .venv/bin/activate
-  pwd
-  ./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$BASELINE_DEVICE" -r "$RUNTIME" \
-    2>&1 | tee "${PROJECT_ROOT}/tmp/benchmark_baseline_${TIMESTAMP}_${RUNTIME}.txt"
-)
-```
-
-**Always print `pwd` after `cd` to verify you are in the correct directory.** If it does not print the worktree path, something went wrong — do not proceed.
-
-#### 5c. Run current
-
-```bash
-cd "$PROJECT_ROOT"
-./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$CURRENT_DEVICE" -r "$RUNTIME" \
-  2>&1 | tee "tmp/benchmark_current_${TIMESTAMP}_${RUNTIME}.txt"
-```
-
-#### 5d. Cleanup
-
-```bash
-git worktree remove "$WORKTREE_ABS" --force
-```
-
-If `git worktree remove` fails (e.g., cwd was inside the deleted worktree), use:
-
-```bash
-git -C "$PROJECT_ROOT" worktree remove "$WORKTREE_ABS" --force
-```
-
-#### Parallel execution (two devices)
-
-When two devices are available, run baseline and current **for the same runtime** in parallel on separate devices. The venv ensures the worktree has its own nanobind extension, so both workspaces are fully independent.
-
-```bash
-# For each runtime (serially):
-for RUNTIME in "${RUNTIMES_TO_BENCH[@]}"; do
-  # Baseline on device A (from worktree with venv), current on device B (from main) — parallel
-  (cd "$WORKTREE_ABS" && source .venv/bin/activate && pwd && ./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$BASELINE_DEVICE" -r "$RUNTIME") &
-  BASELINE_PID=$!
-  (cd "$PROJECT_ROOT" && ./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$CURRENT_DEVICE" -r "$RUNTIME") &
-  CURRENT_PID=$!
-  PARALLEL_RC=0
-  wait "$BASELINE_PID" || PARALLEL_RC=$?
-  wait "$CURRENT_PID" || PARALLEL_RC=$?
-  if [[ $PARALLEL_RC -ne 0 ]]; then
-    exit "$PARALLEL_RC"
-  fi
-done
-```
-
-**Never launch the next runtime until the current one finishes on all devices.**
-
-#### Sequential execution (one device)
-
-```bash
-# 1. Worktree + venv already created in step 5a
-
-# 2. For each runtime (serially — one device, one process at a time):
-#    Baseline first (from worktree with venv activated in a subshell)
-(
-  cd "$WORKTREE_ABS"
-  source .venv/bin/activate
-  pwd
-  ./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$BASELINE_DEVICE" -r "$RUNTIME" \
-    2>&1 | tee "${PROJECT_ROOT}/tmp/benchmark_baseline_${TIMESTAMP}_${RUNTIME}.txt"
-)
-
-#    Then current (from main workspace, no baseline venv)
-cd "$PROJECT_ROOT"
-./tools/benchmark_rounds.sh "${BENCH_ARGS[@]}" -d "$CURRENT_DEVICE" -r "$RUNTIME" \
-  2>&1 | tee "tmp/benchmark_current_${TIMESTAMP}_${RUNTIME}.txt"
-
-# 3. Cleanup
-git -C "$PROJECT_ROOT" worktree remove "$WORKTREE_ABS" --force
-```
-
-## Step 6: Report Results
+## Report results
 
 Parse every `Avg <Metric>:` field present in the runtime's output. Missing
 runtime-inapplicable columns are not zero measurements and must not be printed.
@@ -365,7 +139,7 @@ show Host and Device as independent rows and summarize regressions separately.
 ```text
 Merge-base: <short SHA>  →  HEAD: <short SHA> (+ uncommitted)
 Args: -d 4 -n 100
-Device: baseline=4, current=4  (or baseline=4, current=6)
+Device: baseline=4, current=4
 
 ### tensormap_and_ringbuffer
 
@@ -415,7 +189,7 @@ If any example shows > 5% regression, highlight it explicitly.
 ## Checklist
 
 - [ ] Mode detected (single vs compare)
-- [ ] Architecture precheck passed and one `task-submit` allocation owns the run
+- [ ] Architecture precheck passed in each case's own `task-submit` allocation
 - [ ] PTO-ISA pinned to CI commit
 - [ ] `PROJECT_ROOT` and `WORKTREE_ABS` absolute paths computed
 - [ ] (Compare mode) Worktree created, venv built with `pip install -e .`
