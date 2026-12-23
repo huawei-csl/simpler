@@ -82,6 +82,8 @@ that ...".
 
 ## Index
 
+- [2026-12 — A5 HBG AICPU subtask completion counters](2026-12-a5-hbg-aicpu-completion.md) found no clear gain from the three changes together. DeepSeek CSA also failed intermittently on the reference build.
+
 - [A5 HBG ordinary entry with a MIX completion proof](2026-11-a5-hbg-ordinary-entry-floor.md) increased the seven-case L0 sum by 0.528%.
 
 Newest first.

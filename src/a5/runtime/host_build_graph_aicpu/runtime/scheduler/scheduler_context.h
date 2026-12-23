@@ -174,8 +174,8 @@ private:
 #endif
 
     // --- Task-execution tracking ---
-    std::atomic<int32_t> completed_tasks_{0};
-    int32_t total_tasks_{0};
+    alignas(64) std::atomic<int32_t> completed_tasks_{0};
+    alignas(64) int32_t total_tasks_{0};
     std::atomic<bool> completed_{false};
     // The active callable's registration-owned object-address table and the
     // number of entries it holds, both bound from the descriptor in the cold
